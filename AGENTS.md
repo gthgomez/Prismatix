@@ -12,6 +12,15 @@ Purpose: sole instruction authority and quick entrypoint for agents working in P
 4. This file
 5. Only the exact implementation files needed for the task
 
+## Project memory
+
+For project intent or handoff context, look up `prismatix` in the Engineering
+Knowledge System Project Registry and open its Start Here record when you have
+owner-authorized access, or use owner-provided portable context. Continue with
+repository guidance when neither is available. Verify current status against
+source and verification evidence.
+Return material findings and their evidence as a proposed handoff.
+
 ## Babel Local Mode
 
 If the user says `use Babel`, `read the Bible`, `use the Babel system`, or asks for prompt-stack assembly, layer routing, or control-plane guidance, treat Babel Local Mode as active.
