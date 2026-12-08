@@ -5,6 +5,15 @@ or nested instruction files. Product facts and architecture belong in
 `docs/PROJECT_CONTEXT.md` and `docs/prismatix_PROJECT_CONTEXT.md`; read the
 relevant context before changing unfamiliar areas.
 
+## Project memory
+
+For project intent or handoff context, look up `prismatix` in the Engineering
+Knowledge System Project Registry and open its Start Here record when you have
+owner-authorized access, or use owner-provided portable context. Continue with
+repository guidance when neither is available. Verify current status against
+source and verification evidence.
+Return material findings and their evidence as a proposed handoff.
+
 ## Project map
 
 - `src/`: React/Vite client, authentication, provider settings, and chat UX.
@@ -47,9 +56,10 @@ relevant context before changing unfamiliar areas.
   `>=22.12.0` and npm 10+. CI currently uses Node 20 and Deno 2.x. These are
   repository-supported versions; do not rely on one agent VM's installed paths
   or patch versions.
-### Babel Local Mode
+## Babel Local Mode
 
-For tasks that require the Babel prompt stack, find the authorized checkout
+When the user asks to use Babel or its Bible, or the task requires prompt-stack
+assembly, layer routing, or control-plane guidance, find the authorized checkout
 that owns `BABEL_BIBLE.md` (`babel-private` in the managed workspace catalog,
 or a user-provided location). Follow its Bible and `PROJECT_CONTEXT.md` to
 resolve the relevant stack. If that checkout is unavailable, report the
