@@ -45,6 +45,7 @@ function chatDeltas(payload: unknown): string[] {
 
 function responsesDeltas(payload: unknown): string[] {
   const data = record(payload);
+  if (data?.type === 'response.incomplete') throw new Error('provider_stream_incomplete');
   if (data?.type === 'error' || data?.type === 'response.failed') throw new Error('provider_stream_failed');
   return data?.type === 'response.output_text.delta' ? text(data.delta) : [];
 }
@@ -134,12 +135,12 @@ export async function dispatchServingRoute(request: StreamRequest) {
     method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error',
   });
   if (route.protocol === 'responses') {
-    let terminal = false;
+    let completed = false;
     return {
-      response, effectiveModelId: route.upstreamId, isComplete: () => terminal,
+      response, effectiveModelId: route.upstreamId, isComplete: () => completed,
       extractDeltas: (payload: unknown) => {
         const type = record(payload)?.type;
-        terminal ||= type === 'response.completed' || type === 'response.incomplete';
+        completed ||= type === 'response.completed';
         return extractDeltas(payload);
       },
     };

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
 import { dispatchServingRoute } from '../../supabase/functions/router/provider_stream.ts';
+import { createNormalizedProxyStream } from '../../supabase/functions/router/sse_normalizer.ts';
 import { createUsageTracker } from '../../supabase/functions/router/usage.ts';
 
 const openAI: ServingRoute = {
@@ -30,6 +31,39 @@ describe('serving protocol dispatch', () => {
     expect(result.extractDeltas({ type: 'response.output_text.delta', delta: 'yes' })).toEqual(['yes']);
     expect(result.extractDeltas({ type: 'response.reasoning_summary_text.delta', delta: 'private' })).toEqual([]);
   });
+  it.each(['response.completed', 'response.incomplete'] as const)(
+    'only finalizes Responses successfully for response.completed (%s)',
+    async (terminalEvent) => {
+      const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(
+        'data: {"type":"response.output_text.delta","delta":"partial"}\n\n' +
+        `data: ${JSON.stringify({ type: terminalEvent })}\n\n`,
+      ));
+      const result = await dispatchServingRoute({ ...request, fetchFn });
+      const onComplete = vi.fn();
+      const onError = vi.fn();
+      const onDelta = vi.fn();
+      const text = new Response(createNormalizedProxyStream({
+        upstreamBody: result.response.body!,
+        extractDeltas: result.extractDeltas,
+        isComplete: result.isComplete,
+        onDelta,
+        onComplete,
+        onError,
+      })).text();
+
+      if (terminalEvent === 'response.completed') {
+        expect(await text).toContain('data: [DONE]');
+        expect(onComplete).toHaveBeenCalledOnce();
+        expect(onError).not.toHaveBeenCalled();
+      } else {
+        await expect(text).rejects.toThrow('provider_stream_incomplete');
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onComplete).not.toHaveBeenCalled();
+      }
+      expect(onDelta).toHaveBeenCalledOnce();
+      expect(onDelta).toHaveBeenCalledWith('partial');
+    },
+  );
   it('uses the Command Code product endpoint and bearer authentication for Messages', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response());
     const route = { ...openAI, provider: 'commandcode' as const, protocol: 'anthropic_messages' as const, upstreamId: 'claude-sonnet-4-6' };
@@ -45,9 +79,9 @@ describe('serving protocol dispatch', () => {
     await expect(dispatchServingRoute({ ...request, fetchFn, getEnv })).rejects.toThrow('provider_fixture_requires_local_stack');
     expect(fetchFn).not.toHaveBeenCalled();
   });
-  it('normalizes Responses usage, including cached input and reasoning subsets', () => {
+  it.each(['response.completed', 'response.incomplete'])('normalizes Responses usage for %s', (type) => {
     const tracker = createUsageTracker('openai', 'responses');
-    tracker.observe({ type: 'response.completed', response: { usage: {
+    tracker.observe({ type, response: { usage: {
       input_tokens: 100, input_tokens_details: { cached_tokens: 60 }, output_tokens: 30,
       output_tokens_details: { reasoning_tokens: 20 },
     } } });
