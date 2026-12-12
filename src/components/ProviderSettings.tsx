@@ -101,17 +101,21 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
         setNotice('The provider rejected this key. Check the key and try again.');
         return true;
       }
-      const ok = await plugins.setKey(id, value, validation);
-      if (ok) {
-        setNotice(validation.status === 'enabled'
-          ? 'Key saved and verified.'
-          : validation.status === 'unknown'
-          ? `Key saved. ${inconclusiveVerificationMessage(id)}`
-          : 'Key saved. Verification is unavailable. Try testing the saved key again.');
+      const result = await plugins.setKey(id, value, validation);
+      if (result.saved) {
+        setNotice(result.verified
+          ? `Key saved and verified. ${result.qualifiedModelCount === 1 ? '1 model is' : `${result.qualifiedModelCount} models are`} ready.`
+          : result.inventoryStatus === 'restricted'
+            ? 'Key saved, but provider access is restricted. Review the provider account.'
+            : result.inventoryStatus === 'unavailable'
+              ? 'Key saved, but model discovery is unavailable. Refresh models to retry.'
+              : result.inventoryStatus === 'verified' && result.qualifiedModelCount === 0
+                ? 'Key saved, but the account has no compatible models for Prismatix yet.'
+                : `Key saved. ${inconclusiveVerificationMessage(id)}`);
       }
       // Only clear the field on success so a failed save never discards the key.
-      if (ok) setDrafts((prev) => ({ ...prev, [id]: '' }));
-      return ok;
+      if (result.saved) setDrafts((prev) => ({ ...prev, [id]: '' }));
+      return result.saved;
     });
 
   return createPortal(
@@ -119,6 +123,21 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       className='provider-settings'
       aria-labelledby={titleId}
       ref={panelRef}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
+        // The native modal makes the page inert, but Tab can still leave
+        // the document. Recompute the ends as cards expand or become busy.
+        const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+          'button, input, a[href], select, textarea, [tabindex]',
+        )).filter((node) => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length);
+        const first = stops[0];
+        const last = stops[stops.length - 1];
+        if (!first || !last) return;
+        if (document.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -137,7 +156,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       </div>
 
       <p className='provider-settings-intro'>
-        Connect and manage your own provider keys. OpenRouter is recommended for access to multiple model providers.
+        Connect and manage your own provider keys. Auto Router can use model routes from your enabled connections.
       </p>
 
       {loading && <div className='provider-settings-note'>Loading providers…</div>}
@@ -158,9 +177,12 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
         }).map((provider) => {
           if (!isProviderId(provider.id)) return null;
           const plugin = getProviderPlugin(provider.id);
-          const isOpencode = provider.id === 'opencode';
-          const canToggle = !isOpencode && provider.hasKey;
+          const isServerManaged = plugin.keyKind === 'server';
+          const canToggle = !isServerManaged && provider.hasKey;
+          const userEnabled = provider.userEnabled ?? provider.enabled;
           const draft = drafts[provider.id] ?? '';
+          const providerRoutes = plugins.routes.filter((route) => route.provider === provider.id);
+          const modelCount = provider.availableModelCount ?? providerRoutes.length;
 
           return (
             <div key={provider.id} className='provider-card'>
@@ -170,20 +192,20 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                   {provider.defaultProvider && (
                     <span className='provider-badge provider-badge--default'>Default</span>
                   )}
-                  {isOpencode && (
+                  {isServerManaged && (
                     <span className='provider-badge provider-badge--setup'>
                       Unavailable
                     </span>
                   )}
                 </div>
 
-                {!isOpencode && (
+                {!isServerManaged && (
                   <label className='provider-toggle'>
                     <input
                       type='checkbox'
                       className='provider-switch'
                       role='switch'
-                      checked={provider.enabled}
+                      checked={userEnabled}
                       disabled={!canToggle || busy !== null}
                       aria-label={`Enable ${provider.label}`}
                       onChange={(e) =>
@@ -192,15 +214,14 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                         )
                       }
                     />
-                    <span>{provider.enabled ? 'On' : 'Off'}</span>
+                    <span>{userEnabled ? 'On' : 'Off'}</span>
                   </label>
                 )}
               </div>
 
-              {isOpencode ? (
+              {isServerManaged ? (
                 <div className='provider-card-note needs-setup'>
-                  OpenCode uses a deployment key and is disabled in BYOK-only mode. Connect your
-                  OpenRouter key to use models available through that provider.
+                  This connection cannot be managed from your account.
                 </div>
               ) : (
                 <>
@@ -226,9 +247,38 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       ? 'Unavailable'
                       : provider.enabled
                       ? plugins.verifiedProviders?.has(provider.id) ? 'Enabled and verified' : 'Enabled · key unverified'
-                      : 'Disabled'}
+                      : userEnabled
+                        ? provider.inventoryStatus === 'verified' ? 'Enabled · no ready models' : 'Enabled · verification required'
+                        : 'Disabled'}
 
                   </div>
+                  <div className='provider-card-note' aria-live='polite'>
+                    {provider.id === 'brave'
+                      ? 'Connecting or testing a key runs one search and may use your Brave quota.'
+                      : provider.inventoryStatus === 'verified'
+                      ? `${provider.qualifiedModelCount ?? providerRoutes.length} of ${modelCount} ${modelCount === 1 ? 'model' : 'models'} ready for chat.`
+                      : provider.inventoryStatus === 'restricted'
+                        ? 'Provider access is restricted. Review this key or provider account.'
+                        : provider.inventoryStatus === 'unavailable'
+                          ? 'Model inventory is temporarily unavailable. Retry refresh to update it.'
+                          : provider.inventoryStatus === 'invalid_revoked'
+                            ? 'This key was rejected. Update it to restore its model inventory.'
+                            : provider.inventoryStatus === 'unverified'
+                              ? 'Verify this key to load available models.'
+                              : providerRoutes.length > 0
+                                ? 'Test the connection to check the listed models.'
+                                : 'No verified model inventory is available yet.'}
+                    {provider.lastSuccessfulRefresh && (
+                      <span> Last refreshed {new Date(provider.lastSuccessfulRefresh).toLocaleString()}.</span>
+                    )}
+                  </div>
+                  {providerRoutes.length > 0 && (
+                    <ul className='provider-card-note provider-route-list' aria-label={`${provider.label} account models`} tabIndex={0}>
+                      {providerRoutes.map((route) => (
+                        <li key={route.id}>{route.name} · {route.upstreamId}</li>
+                      ))}
+                    </ul>
+                  )}
                   <div className='provider-key-row'>
                     <input
                       type='password'
@@ -257,7 +307,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       <button
                         type='button'
                         className='provider-key-test'
-                        disabled={busy !== null}
+                        disabled={busy !== null || (provider.id === 'brave' && !userEnabled && draft.trim().length < 8)}
                         aria-label={`Test connection for ${provider.label}`}
                         onClick={() =>
                           void run(`test:${provider.id}`, async () => {
@@ -276,6 +326,16 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                         }
                       >
                         {busy === `test:${provider.id}` ? 'Testing…' : 'Test'}
+                      </button>
+                    )}
+                    {provider.hasKey && (
+                      <button
+                        type='button'
+                        className='provider-key-test'
+                        disabled={busy !== null}
+                        onClick={() => void run(`refresh:${provider.id}`, () => plugins.refreshInventory(provider.id))}
+                      >
+                        {busy === `refresh:${provider.id}` ? 'Refreshing…' : 'Refresh models'}
                       </button>
                     )}
                     {provider.hasKey && (
@@ -302,7 +362,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                 <button
                   type='button'
                   className='provider-set-default'
-                  disabled={busy !== null || provider.defaultProvider || (!isOpencode && !provider.hasKey)}
+                  disabled={busy !== null || provider.defaultProvider || (plugin.keyKind !== 'server' && (!provider.enabled || provider.inventoryStatus !== 'verified' || (provider.qualifiedModelCount ?? 0) === 0))}
                   onClick={() =>
                     void run(`default:${provider.id}`, () => plugins.setDefault(provider.id))
                   }
@@ -335,7 +395,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       }
                     >
                       <span className='provider-models-toggle-title'>
-                        Models ({activeCount} visible / {allProviderModels.length} in catalog)
+                        Model preferences ({activeCount} visible / {allProviderModels.length} in catalog)
                       </span>
                       <span className='provider-models-toggle-chevron' aria-hidden='true'>
                         {isExpanded ? '▴' : '▾'}
@@ -343,9 +403,10 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                     </button>
 
                     {isExpanded && (
-                      <div className='provider-models-list' role='region' aria-label={`${provider.label} models`}>
+                      <div className='provider-models-list' role='region' aria-label={`${provider.label} catalog preferences`}>
                         <p className='provider-models-help'>
-                          Unchecking a model removes it from quick model pickers. Intelligent Auto Routing can still select it when ideal.
+                          These preferences apply when a model is available to your account.
+                          Hidden models still appear in search and can be selected by Auto Router.
                         </p>
 
                         {providerModels.map((modelId) => {
@@ -416,7 +477,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       </div>
 
       {defaultProvider && (
-        <div className='provider-settings-footnote'>Default gateway: {defaultProvider}</div>
+        <div className='provider-settings-footnote'>Default gateway: {getProviderPlugin(defaultProvider).label}</div>
       )}
     </dialog>,
     document.body,

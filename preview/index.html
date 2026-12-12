@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Prismatix · Offline demo</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--color-bg); color: var(--color-text); font: 1rem/1.5 system-ui, sans-serif; }
+      main { width: min(1120px, 94%); margin: 2rem auto; }
+      h1 { margin: 0; font-size: clamp(1.4rem, 4vw, 2rem); }
+      p { margin: .5rem 0; }
+      button { font: inherit; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Prismatix preview</h1>
+      <p>Explore sample conversations offline. Sign-in and live model calls are unavailable here.</p>
+      <div id="demo"></div>
+    </main>
+    <script type="module" src="./demo.jsx"></script>
+  </body>
+</html>

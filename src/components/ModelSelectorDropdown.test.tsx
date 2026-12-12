@@ -2,6 +2,7 @@ import React, { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCatalogEntry, MODEL_ORDER } from '../modelCatalog';
+import { servingRouteFixture } from '../../tests/helpers/serving-route-fixtures';
 import { PROVIDER_PLUGIN_ORDER, type ProviderId } from '../providerRegistry';
 import type { RouterModel } from '../types';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
@@ -77,6 +78,61 @@ describe('ModelSelectorDropdown', () => {
     act(() => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
     expect(search.value).toBe('');
     expect(onClose).toHaveBeenCalledOnce();
+    container.remove();
+  });
+
+  it('offers Flash thinking only for the account route that accepts it', () => {
+    localStorage.setItem('prismatix.modelSelector.activeTab', 'routing');
+    const container = document.createElement('div');
+    document.body.append(container);
+    const native = servingRouteFixture('google', 'gemini-2.5-flash');
+    const gateway = servingRouteFixture('openrouter', native.upstreamId);
+    const props = makeProps({ routes: [gateway, native], manualModelOverride: gateway.id });
+    const root = renderInto(container, <ModelSelectorDropdown {...props} />);
+    roots.push(root);
+    expect(container.querySelector('.thinking-toggle-container')).toBeNull();
+    act(() => root.render(<ModelSelectorDropdown {...props} manualModelOverride={native.id} />));
+    const buttons = container.querySelectorAll<HTMLButtonElement>('.thinking-toggle-button');
+    expect(buttons[0]?.getAttribute('aria-pressed')).toBe('true');
+    act(() => buttons[1]!.click());
+    expect(props.onGeminiThinkingChange).toHaveBeenCalledWith('high');
+    container.remove();
+  });
+
+  it('groups verified routes by provider and sorts by output price on request', () => {
+    localStorage.setItem('prismatix.modelSelector.activeTab', 'models');
+    localStorage.setItem('prismatix.modelSelector.groupByProvider', 'grouped');
+    const container = document.createElement('div');
+    document.body.append(container);
+    const high = servingRouteFixture('openai', 'direct-model');
+    const low = servingRouteFixture('openrouter', 'google/flash');
+    low.tariff.outputPerMillion = 0.5;
+    const props = makeProps({ routes: [high, low] });
+    roots.push(renderInto(container, <ModelSelectorDropdown {...props} />));
+    expect(container.querySelectorAll('.model-provider-heading')).toHaveLength(2);
+    const price = container.querySelectorAll<HTMLButtonElement>('.model-override-layout-toggle button')[1]!;
+    act(() => price.click());
+    expect(price.getAttribute('aria-pressed')).toBe('true');
+    const first = container.querySelector<HTMLButtonElement>('.model-option')!;
+    expect(first.textContent).toContain('openrouter:google/flash');
+    expect(first.textContent).toContain('$2 input · $0.5 output per 1M tokens');
+    act(() => first.click());
+    expect(props.onModelSelect).toHaveBeenCalledWith(low.id);
+    container.remove();
+  });
+
+  it('offers exact account routes without listing unrelated catalog models', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    roots.push(renderInto(container, <ModelSelectorDropdown {...makeProps({ routes: [{
+      id: 'openai:gpt-4.1', provider: 'openai', upstreamId: 'gpt-4.1', canonicalId: 'gpt-4.1',
+      developer: 'OpenAI', name: 'GPT-4.1 (OpenAI)', protocol: 'responses', contextWindow: 1000,
+      maxOutputTokens: 100, supportsImages: true, supportsTools: true, supportsReasoning: false,
+      tariff: { version: 'test', source: 'test', inputPerMillion: 1, outputPerMillion: 2, billing: 'pay_as_you_go' },
+    }] })} />));
+    act(() => container.querySelector<HTMLButtonElement>('[data-selector-tab="models"]')!.click());
+    expect(container.textContent).toContain('GPT-4.1 (OpenAI)');
+    expect(container.textContent).toContain('openai:gpt-4.1');
     container.remove();
   });
 

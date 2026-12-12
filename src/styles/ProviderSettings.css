@@ -186,6 +186,15 @@ html:has(.provider-settings:modal) {
 .provider-state-line.needs-setup { color: var(--color-content-on-warning); }
 
 .provider-card-note { color: var(--color-text-dim); }
+.provider-route-list {
+  max-height: min(22dvh, 10rem);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding-inline-start: 1.25rem;
+  margin: 0.5rem 0;
+  scrollbar-width: thin;
+}
+.provider-route-list:focus-visible { outline: 2px solid var(--color-focus); }
 
 .provider-card-note.needs-setup { color: var(--color-content-on-warning); }
 
@@ -304,13 +313,16 @@ html:has(.provider-settings:modal) {
 }
 
 .provider-key-row {
-  display: flex;
-  gap: 0.35rem;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
 }
 
+.provider-key-row > button:only-of-type { grid-column: 1 / -1; }
+.provider-key-row > button { padding-inline: 0.375rem; overflow-wrap: normal; }
+
 .provider-key-input {
-  min-height: var(--control-height);
-  flex: 1;
+  grid-column: 1 / -1;
   min-width: 0;
   min-height: var(--control-height);
   border-radius: var(--radius-md);
@@ -350,10 +362,11 @@ html:has(.provider-settings:modal) {
 
   .provider-card-head { align-items: flex-start; gap: 0.5rem; }
   .provider-card-title { flex-wrap: wrap; }
-  .provider-key-row { flex-wrap: wrap; }
-  .provider-key-input { flex-basis: 100%; }
-  .provider-key-save,
-  .provider-key-remove { flex: 1; }
+  .provider-key-input { font-size: 1rem; }
+}
+
+@media (max-width: 560px) {
+  .provider-key-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (forced-colors: active) {

@@ -97,7 +97,13 @@
   min-height: var(--control-height);
 }
 @media (max-width: 640px) {
-  .first-run-input { flex: auto; }
+  .first-run-input { flex: auto; font-size: 1rem; }
+}
+@media (max-height: 480px) and (min-width: 641px) {
+  .first-run-card { padding-block: 0.55rem; }
+  .first-run-welcome { display: none; }
+  .first-run-card .first-run-title { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  .first-run-card .first-run-desc { margin-bottom: 0.5rem; }
 }
 .first-run-input:focus {
   border-color: var(--color-primary, #4ecdc4);

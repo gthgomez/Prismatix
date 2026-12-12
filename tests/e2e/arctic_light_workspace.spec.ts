@@ -1,7 +1,8 @@
 import { test, expect, type Locator } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { PROVIDER_PLUGIN_ORDER, PROVIDER_PLUGINS } from '../../supabase/functions/_shared/provider_registry';
-import { MOCK_USER, setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
+import { MOCK_USER, MOCK_CHAT_ROUTES, selectMockCompareRoutes, setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
+import { servingRouteFixture } from '../helpers/serving-route-fixtures';
 
 type RequestRecord = {
   query: string;
@@ -156,12 +157,13 @@ test('New Chat keeps Chat, Compare and Debate dispatches isolated', async ({ pag
   await workflow.getByRole('button', { name: 'Compare' }).click();
   await expect(workflow.getByRole('button', { name: 'Compare' })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByLabel('Debate profile')).toHaveValue('off');
+  await selectMockCompareRoutes(page);
   await sendPrompt('Compare fixture prompt', true);
   await expect(page.getByText('Mock reply 2')).toBeVisible();
   await expect(page.getByText('Mock reply 3')).toBeVisible();
   expect(routerRequests).toHaveLength(3);
   expect(routerRequests.slice(1).map((request) => request.query)).toEqual(['Compare fixture prompt', 'Compare fixture prompt']);
-  expect(routerRequests.slice(1).map((request) => request.modelOverride)).toEqual(['gemini-3.8-flash', 'gpt-6-sol']);
+  expect(routerRequests.slice(1).map((request) => request.modelOverride)).toEqual(MOCK_CHAT_ROUTES.map((route) => route.id));
   expect(routerRequests.slice(1).every((request) => !request.mode || request.mode === 'off')).toBe(true);
   expect(routerRequests.slice(1).every((request) => request.routingProfile === 'balanced')).toBe(true);
 
@@ -341,7 +343,7 @@ test('New Chat keeps shortcuts and composer tools reachable as the workspace nar
   await signInAsMockUser(page);
   const cards = page.locator('.empty-state-capabilities');
   await expect(cards).toBeVisible();
-  for (const [width, height] of [[1440, 900], [1280, 800], [375, 812], [320, 844]] as const) {
+  for (const [width, height] of [[1440, 900], [1280, 800], [667, 375], [375, 812], [320, 844]] as const) {
     await page.setViewportSize({ width, height });
     await expect.poll(() => page.evaluate(() => {
       const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
@@ -374,6 +376,39 @@ test('New Chat keeps shortcuts and composer tools reachable as the workspace nar
   await expect(page.locator('.messages-list .message')).toHaveCount(0);
 });
 
+test.describe('landscape touch controls', () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  test('keeps shortcuts clear of the search toolbar after rotation', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
+    await signInAsMockUser(page);
+    const cards = page.locator('.empty-state-capabilities');
+    const search = page.getByRole('button', { name: /Search web/i });
+    await expect(cards).toBeVisible();
+    for (const [width, height] of [[667, 375], [640, 360]] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(cards).toBeInViewport({ ratio: 1 });
+      await expect(search).toBeInViewport({ ratio: 1 });
+      expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await search.tap({ trial: true });
+      for (const shortcut of await cards.getByRole('button').all()) {
+        await shortcut.tap({ trial: true });
+      }
+    }
+
+    // At 320px high, scrolling should expose a full row of tappable shortcuts.
+    await page.setViewportSize({ width: 568, height: 320 });
+    await expect(page.getByRole('group', { name: 'Chat workflow' })).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('.composer-model-pill')).toBeInViewport({ ratio: 1 });
+    await cards.scrollIntoViewIfNeeded();
+    await expect(cards).toBeInViewport({ ratio: 1 });
+    await cards.getByRole('button', { name: /Build an app/ }).tap();
+    await expect(page.getByRole('textbox', { name: 'Message Prismatix' })).toHaveValue(/^Help me plan an app/);
+  });
+});
+
 test('phone model picker keeps search, provider filters and keyboard selection reachable', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
@@ -401,12 +436,77 @@ test('phone model picker keeps search, provider filters and keyboard selection r
   await expect(trigger).toBeFocused();
 });
 
+test('provider controls keep readable labels on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await setupAuthenticatedMock(page, { hasProviderKey: true });
+  await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Account menu' }).click();
+  await page.locator('.user-dropdown').getByRole('button', { name: 'Provider plug-ins', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Provider plug-ins' });
+  const actions = dialog.locator('.provider-key-row').first().getByRole('button');
+  await expect(actions).toHaveCount(4);
+  for (const width of [375, 320, 540, 768, 1024]) {
+    await page.setViewportSize({ width, height: 812 });
+    await expect.poll(() => actions.evaluateAll((buttons) => buttons.every((button) => {
+      const text = document.createRange();
+      text.selectNodeContents(button);
+      return text.getClientRects().length === 1 && button.scrollWidth <= button.clientWidth + 1 &&
+        button.getBoundingClientRect().height >= 44;
+    })), `provider action layout at ${width}px`).toBe(true);
+  }
+  await expect(dialog.getByRole('list', { name: 'OpenRouter account models' })).toBeVisible();
+  const close = dialog.getByRole('button', { name: 'Close provider plug-ins' });
+  const preferences = dialog.getByRole('button', { name: /Model preferences/ }).first();
+  await close.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(preferences).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
+  await preferences.click();
+  await expect(dialog.getByRole('region', { name: 'OpenRouter catalog preferences' })).toBeVisible();
+  await close.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(dialog.locator('.provider-models-list :focus')).toHaveCount(1);
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
+});
+
+test('a long account model fits at 320px and preserves the draft through a manual choice and reset', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const route = servingRouteFixture('openrouter', 'developer/research-reasoning-0123456789-abcdefghijklmnopqrstuvwxyz');
+  route.name = 'Research and reasoning with a very long model name';
+  await setupAuthenticatedMock(page, { hasProviderKey: true, routes: [route] });
+  await signInAsMockUser(page);
+  const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
+  await composer.fill('Keep this draft');
+  const trigger = page.locator('.composer-model-pill');
+  await trigger.click();
+  const dialog = page.getByRole('dialog', { name: 'Choose model or routing' });
+  await dialog.getByRole('searchbox').fill('vision');
+  const option = dialog.getByRole('option', { name: /Research and reasoning/ });
+  await expect(option).toContainText(route.id);
+  await expect(option).toContainText('$2 input · $10 output per 1M tokens');
+  const details = option.locator('.composer-model-name, .composer-model-desc, .composer-model-rate');
+  await expect(details).toHaveCount(3);
+  expect(await details.evaluateAll((parts) => parts.every((part) =>
+    part.scrollWidth <= part.clientWidth + 1 && part.scrollHeight <= part.clientHeight + 1))).toBe(true);
+  await option.click();
+  await expect(trigger).toContainText(route.name);
+  await trigger.click();
+  await expect(dialog.getByRole('option', { name: /Research and reasoning/ })).toHaveAttribute('aria-selected', 'true');
+  await dialog.getByRole('option', { name: /Prismatix Smart Router/ }).click();
+  await expect(trigger).toContainText('Auto Router');
+  await expect(composer).toHaveValue('Keep this draft');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test('model picker scrolls long provider filters without triggering shortcuts in a saved chat', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
   await setupAuthenticatedMock(page, { hasProviderKey: true });
   await page.route('**/functions/v1/provider-settings*', async (route) => {
     const ids = PROVIDER_PLUGIN_ORDER.filter((id) => id !== 'brave' && PROVIDER_PLUGINS[id].keyKind === 'byok').slice(-6);
     await route.fulfill({ json: {
+      routes: MOCK_CHAT_ROUTES,
       providers: ids.map((id) => ({
         id, label: id, enabled: true, hasKey: true, status: 'enabled',
         keyLast4: '1234', offeredByDefault: false, defaultProvider: id === 'openrouter',
