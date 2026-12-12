@@ -128,7 +128,10 @@ describe('cost safety: unknown price cannot auto-send', () => {
     expect(explicit.reason).toBe('unknown_pricing');
   });
 
-  it('evaluateAutoSendSafety blocks auto-ineligible models (free tier) only for Auto', () => {
+  it('blocks the free tier for Auto while priced and for all sends after expiry', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date('2026-10-15T12:00:00Z'));
     const auto = evaluateAutoSendSafety({
       isAuto: true,
       modelTier: 'deepseek-v4-flash-free',
@@ -143,6 +146,12 @@ describe('cost safety: unknown price cannot auto-send', () => {
       hasUnknownRate: false,
     });
     expect(explicit.allowed).toBe(true);
+    vi.setSystemTime(new Date('2026-10-16T00:00:00Z'));
+    expect(evaluateAutoSendSafety({
+      isAuto: false,
+      modelTier: 'deepseek-v4-flash-free',
+      hasUnknownRate: false,
+    })).toMatchObject({ allowed: false, reason: 'unknown_pricing' });
   });
 
   it('known-price explicit selection passes the safety gate', () => {

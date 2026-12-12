@@ -8,7 +8,7 @@ import {
   type DebateProfile,
   type DebateTrigger,
 } from './debate_profiles.ts';
-import { resolvePeerChallengers } from '../_shared/model_benchmarks.ts';
+import { isEligibleDebatePeer, resolvePeerChallengers } from '../_shared/model_benchmarks.ts';
 import type { Message, RouterModel } from './router_logic.ts';
 
 export function normalizeDebateProfile(input?: string): DebateProfile {
@@ -204,7 +204,9 @@ export function buildFallbackSequence(
   } else {
     cascade = GENERAL_CHALLENGER_FALLBACKS;
   }
-  const rest = cascade.filter((t) => t !== assignedTier);
+  // Keep the assigned tier for the mandatory preflight check. Only optional
+  // alternatives can be removed when their rate expires.
+  const rest = cascade.filter((t) => t !== assignedTier && isEligibleDebatePeer(t));
   return [assignedTier, ...rest];
 }
 
