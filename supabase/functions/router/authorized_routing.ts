@@ -16,7 +16,12 @@ interface RouteSelectionOptions {
 }
 
 type RouteSelectionFailure = { ok: false; code: string; status: number; message: string };
-type RouteSelectionResult = RouteSelectionFailure | { ok: true; decision: RouteDecision; cost: PreFlightCostResult };
+type RouteSelectionResult = RouteSelectionFailure | {
+  ok: true;
+  decision: RouteDecision;
+  cost: PreFlightCostResult;
+  allowsProvider: (provider: ServingRoute['provider']) => boolean;
+};
 
 export const AUTHORIZED_ROUTING_POLICY = 'account-routes-v1';
 
@@ -56,8 +61,9 @@ export function selectAuthorizedRoute(routes: readonly ServingRoute[], options: 
   if (!modalities.length) return deny('modality_mismatch', 'Choose a model that accepts images or remove the image attachments.', 400);
 
   const codingRequest = analysis.isCodeHeavy || /\b(code|coding|programming|debug|refactor|implementation)\b/i.test(options.params.userQuery);
+  const allowsProvider = (provider: ServingRoute['provider']) => provider !== 'opencode_go' || codingRequest;
   const suitable = modalities.filter((route) =>
-    (route.provider !== 'opencode_go' || codingRequest) &&
+    allowsProvider(route.provider) &&
     (manual || analysis.reasoningDifficulty < 70 || route.supportsReasoning)
   );
   if (!suitable.length) return deny('route_incompatible', 'Your connected routes do not support this request. Choose another provider or model.');
@@ -97,6 +103,7 @@ export function selectAuthorizedRoute(routes: readonly ServingRoute[], options: 
   const rationaleTag = manual ? 'manual-serving-route' : `${AUTHORIZED_ROUTING_POLICY}-${profile}`;
   return {
     ok: true,
+    allowsProvider,
     cost,
     decision: {
       servingRoute: route,

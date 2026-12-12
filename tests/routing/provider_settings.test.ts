@@ -62,6 +62,20 @@ function stubClient(userId: string | null, calls: RpcCall[], config: unknown = n
   };
 }
 
+it('never makes a validation search with a disabled saved Brave key', async () => {
+  const mod = await loadModule(BASE_ENV);
+  const calls: RpcCall[] = [];
+  const fetchFn = vi.fn();
+  const result = await mod.handleProviderSettings(post({ action: 'validate_key', provider: 'brave' }), {
+    getEnv: (k) => BASE_ENV[k],
+    createClient: () => stubClient('signed-in-user', calls),
+    fetchFn,
+  });
+  expect(calls).toEqual([{ fn: 'get_enabled_brave_search_key', params: { p_subject_id: 'signed-in-user' } }]);
+  expect(await result.json()).toMatchObject({ status: 'not_configured' });
+  expect(fetchFn).not.toHaveBeenCalled();
+});
+
 function post(body: unknown): Request {
   return new Request('http://x', {
     method: 'POST',

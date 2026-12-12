@@ -19,6 +19,17 @@ const options = {
 };
 
 describe('authorized route selection', () => {
+  it.each([['hello', false], ['debug this code', true]] as const)(
+    'carries the same Go restriction to secondary routes for %s', (userQuery, allowed) => {
+      const request = { ...options, params: { ...options.params, userQuery } };
+      const go: ServingRoute = { ...gateway, provider: 'opencode_go', id: 'opencode_go:fixture' };
+      const result = selectAuthorizedRoute([openAI], request);
+      if (!result.ok) throw new Error(result.code);
+      expect(result.allowsProvider('openai')).toBe(true);
+      expect(result.allowsProvider('opencode_go')).toBe(allowed);
+      expect(selectAuthorizedRoute([go], request).ok).toBe(allowed);
+    },
+  );
   it.each(['economy', 'balanced', 'capability'] as const)('uses the OpenAI-only inventory in %s mode', (profile) => {
     expect(selectAuthorizedRoute([openAI], { ...options, profile })).toMatchObject({
       ok: true, decision: { provider: 'openai', model: 'gpt-6-sol', servingRoute: openAI },

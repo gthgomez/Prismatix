@@ -571,10 +571,13 @@ export async function handleProviderSettings(
         if (typeof body.apiKey === 'string' && body.apiKey.trim().length >= MIN_KEY_LENGTH) {
           keyToValidate = body.apiKey.trim();
         } else {
-          const { data, error } = await supabase.rpc('get_user_provider_key_material', {
-            p_subject_id: user.id,
-            p_provider: provider,
-          });
+          // Brave validation performs a live search, so it needs dispatch authorization.
+          const { data, error } = provider === 'brave'
+            ? await supabase.rpc('get_enabled_brave_search_key', { p_subject_id: user.id })
+            : await supabase.rpc('get_user_provider_key_material', {
+              p_subject_id: user.id,
+              p_provider: provider,
+            });
           if (error || typeof data !== 'string' || !data) {
             return jsonResponse({ provider, status: 'not_configured', message: 'No key configured' }, 200);
           }

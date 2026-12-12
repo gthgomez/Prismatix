@@ -38,6 +38,7 @@ import { selectAuthorizedRoute } from './authorized_routing.ts';
 import { dispatchServingRoute } from './provider_stream.ts';
 import {
   createProviderResolver,
+  type ProviderResolverConfig,
   ProviderCredentialError,
   ProviderKeyUnavailableError,
   type ProviderResolver,
@@ -1727,7 +1728,7 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const providerResolver = createProviderResolver(userProviderConfig, {
+    const providerAccess: ProviderResolverConfig = {
       globalEnabled: (provider) => inferenceProviderEnabled(provider, getEnv),
       fetchRouteKey: async (provider, revision, routeId) => {
         const { data: ciphertext, error } = await supabaseClient.rpc('get_user_provider_dispatch_key', {
@@ -1736,9 +1737,10 @@ Deno.serve(async (req: Request) => {
         if (error) throw new ProviderKeyUnavailableError(provider);
         return typeof ciphertext === 'string' && ciphertext ? await decryptKey(ciphertext) : null;
       },
-    });
+    };
+    const accountResolver = createProviderResolver(userProviderConfig, providerAccess);
 
-    if (!providerResolver.anyReady()) {
+    if (!accountResolver.anyReady()) {
       return new Response(
         JSON.stringify({
           error: 'provider_key_required',
@@ -1960,7 +1962,7 @@ Deno.serve(async (req: Request) => {
       spendCapUsd ?? Number.POSITIVE_INFINITY,
       ENABLE_SERVER_SPEND_LIMIT ? PER_REQUEST_COST_LIMIT_USD : Number.POSITIVE_INFINITY,
     );
-    const routing = selectAuthorizedRoute(providerResolver.eligibleRoutes(), {
+    const routing = selectAuthorizedRoute(accountResolver.eligibleRoutes(), {
       params: routerParams, contextText, imageCount: imageAttachments.length,
       additionalPromptTokens: estimatedVideoPromptTokens, maximumCostUsd: requestMaximumUsd,
       manual: normalizedOverride, profile: routingProfile, preferredProvider: resolveDefaultProvider(userProviderConfig),
@@ -1971,6 +1973,12 @@ Deno.serve(async (req: Request) => {
         headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
       });
     }
+    // Secondary model selection and credential reads must honor the same
+    // request restrictions as the primary, including coding-only subscriptions.
+    const providerResolver = createProviderResolver(userProviderConfig, {
+      ...providerAccess,
+      globalEnabled: (provider) => providerAccess.globalEnabled(provider) && routing.allowsProvider(provider),
+    });
     const decision = routing.decision;
     let preFlightCost = routing.cost;
 

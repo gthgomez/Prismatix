@@ -253,7 +253,9 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
 
                   </div>
                   <div className='provider-card-note' aria-live='polite'>
-                    {provider.inventoryStatus === 'verified'
+                    {provider.id === 'brave'
+                      ? 'Connecting or testing a key runs one search and may use your Brave quota.'
+                      : provider.inventoryStatus === 'verified'
                       ? `${provider.qualifiedModelCount ?? providerRoutes.length} of ${modelCount} ${modelCount === 1 ? 'model' : 'models'} ready for chat.`
                       : provider.inventoryStatus === 'restricted'
                         ? 'Provider access is restricted. Review this key or provider account.'
@@ -305,7 +307,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       <button
                         type='button'
                         className='provider-key-test'
-                        disabled={busy !== null}
+                        disabled={busy !== null || (provider.id === 'brave' && !userEnabled && draft.trim().length < 8)}
                         aria-label={`Test connection for ${provider.label}`}
                         onClick={() =>
                           void run(`test:${provider.id}`, async () => {
