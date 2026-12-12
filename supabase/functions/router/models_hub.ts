@@ -1,7 +1,7 @@
 // models_hub.ts
 // Multi-plane model hub abstractions: Gateway, Protocol, Family, Role, and Curated Policy.
 
-import { MODEL_TARIFF } from '../_shared/model_tariff.ts';
+import { isPriceExpired, MODEL_TARIFF } from '../_shared/model_tariff.ts';
 import { isHistoricModel } from '../_shared/model_lifecycle.ts';
 
 export type Gateway = 'opencode' | 'direct_fallback';
@@ -67,7 +67,7 @@ function getCuratedPricing(
   fallbackSource = 'opencode-zen-official',
 ): ModelPricing {
   const entry = MODEL_TARIFF[modelKey];
-  if (!entry) {
+  if (!entry || isPriceExpired(entry)) {
     return {
       inputPer1M: 0,
       outputPer1M: 0,

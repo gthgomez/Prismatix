@@ -121,12 +121,14 @@ describe('OpenCode Model Hub & Semantic Routing Migration', () => {
 
   describe('Pricing Registry & Fail-Closed Spend Policy', () => {
     it('accurately prices curated OpenCode models with modern Zen rates', () => {
-      const ds = getPricingForModel('deepseek-v4-flash');
+      const ds = getPricingForModel('deepseek-v4-flash', new Date('2026-10-25T23:59:59Z'));
       expect(ds.inputRatePer1M).toBe(0.44);
       expect(ds.outputRatePer1M).toBe(1.32);
       expect(ds.offPeakInputRatePer1M).toBe(0.22);
       expect(ds.offPeakOutputRatePer1M).toBe(0.66);
       expect(ds.isEligibleForAutoRouting).toBe(true);
+      expect(getPricingForModel('deepseek-v4-flash', new Date('2026-10-26T00:00:00Z')))
+        .toMatchObject({ isExpired: true, isUnknown: true, isEligibleForAutoRouting: false });
 
       const luna = getPricingForModel('gpt-5.6-luna');
       expect(luna.inputRatePer1M).toBe(0.20);
@@ -137,19 +139,19 @@ describe('OpenCode Model Hub & Semantic Routing Migration', () => {
       expect(haiku.outputRatePer1M).toBe(5.00);
 
       const sol = getPricingForModel('gpt-5.6-sol');
-      expect(sol.inputRatePer1M).toBe(5.00);
-      expect(sol.outputRatePer1M).toBe(30.00);
+      expect(sol.inputRatePer1M).toBe(4.00);
+      expect(sol.outputRatePer1M).toBe(20.00);
       expect(sol.longContextThreshold).toBe(272000);
 
       // Base context calculation
       const costBase = calculateEstimatedCostUsd('gpt-5.6-sol', 1000, 500, 1000);
       expect(costBase.isLongContext).toBe(false);
-      expect(costBase.costUsd).toBeCloseTo(0.02, 5);
+      expect(costBase.costUsd).toBeCloseTo(0.014, 5);
 
-      // Long context threshold calculation (> 272k tokens): 300k * $10/M + 1k * $45/M = $3.045
+      // Above 272k tokens: 300k at $8/M + 1k at $30/M = $2.43
       const costLong = calculateEstimatedCostUsd('gpt-5.6-sol', 300000, 1000, 300000);
       expect(costLong.isLongContext).toBe(true);
-      expect(costLong.costUsd).toBeCloseTo(3.045, 3);
+      expect(costLong.costUsd).toBeCloseTo(2.43, 3);
 
       // Grok 4.6 tiered cache reads: base cached read ($0.50/M) vs long-context cached read ($1.00/M)
       const grokBase = calculateEstimatedCostUsd('grok-4.6', 10000, 1000, 10000, 8000);
