@@ -422,8 +422,20 @@ test('provider controls keep readable labels on a phone', async ({ page }) => {
     })), `provider action layout at ${width}px`).toBe(true);
   }
   await expect(dialog.getByRole('list', { name: 'OpenRouter account models' })).toBeVisible();
-  await dialog.getByRole('button', { name: /Model preferences/ }).first().click();
+  const close = dialog.getByRole('button', { name: 'Close provider plug-ins' });
+  const preferences = dialog.getByRole('button', { name: /Model preferences/ }).first();
+  await close.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(preferences).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
+  await preferences.click();
   await expect(dialog.getByRole('region', { name: 'OpenRouter catalog preferences' })).toBeVisible();
+  await close.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(dialog.locator('.provider-models-list :focus')).toHaveCount(1);
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
 });
 
 test('a long account model fits at 320px and preserves the draft through a manual choice and reset', async ({ page }) => {

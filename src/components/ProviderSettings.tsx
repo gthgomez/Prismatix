@@ -123,6 +123,21 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       className='provider-settings'
       aria-labelledby={titleId}
       ref={panelRef}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
+        // The native modal makes the page inert, but Tab can still leave
+        // the document. Recompute the ends as cards expand or become busy.
+        const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+          'button, input, a[href], select, textarea, [tabindex]',
+        )).filter((node) => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length);
+        const first = stops[0];
+        const last = stops[stops.length - 1];
+        if (!first || !last) return;
+        if (document.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
