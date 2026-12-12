@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  buildFallbackSequence,
   parseDebateRequest,
   computeDebateEligibility,
   buildDebateHeaders,
@@ -270,6 +271,39 @@ describe('Debate Mode Orchestration & End-to-End Safety', () => {
       expect(getModelIntelligenceBand('gpt-6-luna')).toBe('balanced');
       expect(getModelIntelligenceBand('gemini-3.8-flash')).toBe('balanced');
       expect(getModelIntelligenceBand('claude-haiku-4-5')).toBe('economy');
+    });
+
+    it('drops expired optional fallbacks without hiding an expired assignment from preflight', ({ onTestFinished }) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      onTestFinished(() => { vi.useRealTimers(); });
+      const alternatives = () => buildFallbackSequence('deepseek-v4-1-flash', 'general');
+      vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+      expect(alternatives()).toContain('gemini-3.8-flash');
+      vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+      expect(alternatives()).toEqual(['deepseek-v4-1-flash', 'gpt-6-luna']);
+      expect(buildFallbackSequence('gemini-3.8-flash', 'general')[0]).toBe('gemini-3.8-flash');
+    });
+
+    it('excludes expired, missing, stale and manual-only rates from peers and every fallback', () => {
+      const paid = { inputRatePer1M: 1, outputRatePer1M: 2, isEligibleForAutoRouting: true };
+      const selection = resolvePeerChallengers({
+        primaryModel: 'gemini-3.8-flash',
+        count: 4,
+        isReady: () => true,
+        tariffMap: {
+          'deepseek-v4-1-flash': paid,
+          'gpt-6-luna': paid,
+          'qwen-3.8-flash': { ...paid, effectiveTo: '2020-01-01' },
+          'glm-5.3-flash': { ...paid, isEligibleForAutoRouting: false },
+          'deepseek-v4-pro': { ...paid, sourceRef: 'openai-pricing', asOfDate: '2020-01-01' },
+        },
+      });
+      const expected = ['deepseek-v4-1-flash', 'gpt-6-luna'];
+      expect([...selection.challengers].sort()).toEqual(expected);
+      for (const tier of expected) {
+        expect(selection.fallbackSequences[tier]?.[0]).toBe(tier);
+        expect([...selection.fallbackSequences[tier]!].sort()).toEqual(expected);
+      }
     });
 
     it('resolves diverse peer challengers from distinct provider families for DeepSeek Flash 4.1', () => {
