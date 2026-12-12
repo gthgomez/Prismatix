@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Genuine existing-installation upgrade: build a database from the ACTUAL
-# current main-branch migration set on a Supabase Postgres image (so pg_cron,
+# main-branch migration history on a Supabase Postgres image (so pg_cron,
 # pg_net and vault exist as they do on a real installation), seed
 # representative historical data - including financial rows the candidate's
 # NOT VALID guards must tolerate - then apply the candidate's new migrations
@@ -27,6 +27,18 @@ cd "$ROOT"
 
 BASE_REF="${BASE_REF:-origin/main}"
 BASE_SHA="$(git rev-parse "$BASE_REF")"
+# On main pushes and app-only PRs the two migration trees are identical.
+# Replay the last real main upgrade, including all migrations from a merge.
+# If the trees differ, retain the normal main-to-candidate check so edits
+# or deletions alone still fail the zero-new-migrations assertion below.
+base_tree="$(git rev-parse "$BASE_SHA:supabase/migrations")"
+candidate_tree="$(git rev-parse HEAD:supabase/migrations)"
+if [[ "$BASE_REF" == origin/main && "$base_tree" == "$candidate_tree" ]]; then
+  last_upgrade="$(git log -1 --first-parent --diff-filter=A --format=%H --no-patch "$BASE_SHA" -- 'supabase/migrations/*.sql')"
+  [[ -n "$last_upgrade" ]] || { echo 'main-upgrade: missing migration history' >&2; exit 1; }
+  BASE_REF="$last_upgrade^1"
+  BASE_SHA="$(git rev-parse --verify "$BASE_REF")"
+fi
 IMAGE="${UPGRADE_DB_IMAGE:-public.ecr.aws/supabase/postgres:17.6.1.158}"
 DB="prismatix-main-upgrade-$$"
 TMP="$(mktemp -d)"
