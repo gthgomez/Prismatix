@@ -14,7 +14,7 @@ test('public demo describes provider routes and saved keys without unsupported s
 
 test('public demo text stays readable on its dark panels in both themes', async ({ page }, testInfo) => {
   await page.goto('/demo');
-  const skip = page.getByRole('button', { name: 'Skip animation and display full response' });
+  const skip = page.getByRole('button', { name: 'Show full response', exact: true });
   if (await skip.isEnabled()) await skip.click();
 
   // `.resume-demo-button` animates color/background over 150ms. Sampling while
@@ -96,7 +96,7 @@ test('public demo text stays readable on its dark panels in both themes', async 
 test('public demo code is readable and keyboard-scrollable on a phone', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/demo');
-  const skip = page.getByRole('button', { name: 'Skip animation and display full response' });
+  const skip = page.getByRole('button', { name: 'Show full response', exact: true });
   if (await skip.isEnabled()) await skip.click();
   const code = page.locator('.demo-formatted-output .code-block-pre');
   await expect(code).toHaveCount(1);
