@@ -321,6 +321,9 @@ describe('Auto excludes non-approved / data-retentive endpoints', () => {
   });
 
   it('evaluateAutoSendSafety blocks auto-send to a non-approved endpoint', () => {
+    // On its last verified day this free endpoint still had a known price.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-15T12:00:00Z'));
     const decision = evaluateAutoSendSafety({
       isAuto: true,
       modelTier: 'deepseek-v4-flash-free',
@@ -330,10 +333,20 @@ describe('Auto excludes non-approved / data-retentive endpoints', () => {
     expect(decision.reason).toBe('auto_not_eligible');
   });
 
+  it.each<RouterModel>(['deepseek-v4-flash', 'deepseek-v4-flash-free', 'mimo-v2.5-free', 'mimo-2.6-flash'])(
+    'rejects expired Zen pricing for %s for manual and automatic sends',
+    (modelTier) => {
+      for (const isAuto of [false, true]) {
+        expect(evaluateAutoSendSafety({ isAuto, modelTier, hasUnknownRate: false }))
+          .toMatchObject({ allowed: false, reason: 'unknown_pricing' });
+      }
+    },
+  );
+
   it('still allows an approved model for automatic routing', () => {
     const decision = evaluateAutoSendSafety({
       isAuto: true,
-      modelTier: 'deepseek-v4-flash',
+      modelTier: 'deepseek-v4-1-flash',
       hasUnknownRate: false,
     });
     expect(decision.allowed).toBe(true);

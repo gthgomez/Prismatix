@@ -6,7 +6,12 @@
 // asOfDate policy: first-party rates carry the audit date; anything else is
 // isEstimated: true until verified.
 
-export const MODEL_TARIFF_VERSION = '2026-11-21-v13' as const;
+export const MODEL_TARIFF_VERSION = '2026-12-11-v14' as const;
+
+// https://opencode.ai/docs/console/models/#pricing and /inference/v1/models.
+// The audit also checks availability. Retired cards retain historical rates
+// only through their effectiveTo date, never a replacement model's price.
+const ZEN_AUDIT = '2026-12-11';
 
 export interface TariffEntry {
   asOfDate?: number | string | boolean;
@@ -101,7 +106,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     outputRatePer1M: 5.0,
     cachedReadRatePer1M: 0.1,
     cachedWriteRatePer1M: 1.25,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -111,7 +116,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     outputRatePer1M: 25.0,
     cachedReadRatePer1M: 0.5,
     cachedWriteRatePer1M: 6.25,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -131,7 +136,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     outputRatePer1M: 10.0,
     cachedReadRatePer1M: 0.2,
     cachedWriteRatePer1M: 2.5,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -172,25 +177,31 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     isEligibleForAutoRouting: true,
   },
   'glm-5.3-flash': {
-    inputRatePer1M: 0.28,
-    outputRatePer1M: 1.10,
-    asOfDate: '2026-10-10',
+    inputRatePer1M: 0.15,
+    outputRatePer1M: 0.50,
+    cachedReadRatePer1M: 0.03,
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
   'qwen-3.8-flash': {
-    inputRatePer1M: 0.30,
-    outputRatePer1M: 1.20,
-    asOfDate: '2026-10-10',
+    inputRatePer1M: 0.15,
+    outputRatePer1M: 0.47,
+    cachedReadRatePer1M: 0.016,
+    cachedWriteRatePer1M: 0.20,
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
+  // Paid MiMo is listed only on Go. End Zen coverage on the last
+  // verified day. The similarly named free endpoint is a different route.
   'mimo-2.6-flash': {
+    effectiveTo: '2026-10-10',
     inputRatePer1M: 0.15,
     outputRatePer1M: 0.60,
-    asOfDate: '2026-10-10',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -198,21 +209,23 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
   // Zen reseller rate card for the V4 Flash tier; conservative routing ceiling
   // (first-party DeepSeek pricing is lower — see deepseek-v4-1-flash).
   'deepseek-v4-flash': {
+    effectiveTo: '2026-10-25', // Zen deprecated this ID on 2026-10-26.
     inputRatePer1M: 0.44,
     outputRatePer1M: 1.32,
     cachedReadRatePer1M: 0.014,
     offPeakInputRatePer1M: 0.22,
     offPeakOutputRatePer1M: 0.66,
     offPeakCachedReadRatePer1M: 0.007,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
   'deepseek-v4-flash-free': {
+    effectiveTo: '2026-10-15', // Unlisted. Limit coverage to the last verified day.
     inputRatePer1M: 0.0,
     outputRatePer1M: 0.0,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-free',
     isEstimated: false,
     isEligibleForAutoRouting: false,
@@ -269,11 +282,14 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
+  // Native global rate and promotion end match Zen. See
+  // https://cloud.google.com/model-garden/pricing (Gemini 3.7 Flash).
   'gemini-3.7-flash': {
-    inputRatePer1M: 1.5,
-    outputRatePer1M: 7.5,
-    cachedReadRatePer1M: 0.05,
-    asOfDate: '2026-10-15',
+    inputRatePer1M: 0.75,
+    outputRatePer1M: 3.75,
+    cachedReadRatePer1M: 0.075,
+    effectiveTo: '2026-12-31', // Published 50% promotion.
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -319,22 +335,24 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     longContextOutputRatePer1M: 1.8,
     longContextCachedReadRatePer1M: 0.04,
     longContextCachedWriteRatePer1M: 0.5,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
+  // Native OpenAI standard and long-context tiers also match Zen.
+  // https://developers.openai.com/api/docs/pricing/ (GPT-5.6 Sol).
   'gpt-5.6-sol': {
-    inputRatePer1M: 5.0,
-    outputRatePer1M: 30.0,
-    cachedReadRatePer1M: 0.5,
-    cachedWriteRatePer1M: 6.25,
+    inputRatePer1M: 4.0,
+    outputRatePer1M: 20.0,
+    cachedReadRatePer1M: 0.4,
+    cachedWriteRatePer1M: 5.0,
     longContextThreshold: 272000,
-    longContextInputRatePer1M: 10.0,
-    longContextOutputRatePer1M: 45.0,
-    longContextCachedReadRatePer1M: 1.0,
-    longContextCachedWriteRatePer1M: 12.5,
-    asOfDate: '2026-10-15',
+    longContextInputRatePer1M: 8.0,
+    longContextOutputRatePer1M: 30.0,
+    longContextCachedReadRatePer1M: 0.8,
+    longContextCachedWriteRatePer1M: 10.0,
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -349,7 +367,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     longContextOutputRatePer1M: 18.0,
     longContextCachedReadRatePer1M: 0.4,
     longContextCachedWriteRatePer1M: 5.0,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -382,7 +400,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     longContextInputRatePer1M: 4.0,
     longContextOutputRatePer1M: 12.0,
     longContextCachedReadRatePer1M: 1.0,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -396,9 +414,10 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     isEligibleForAutoRouting: true,
   },
   'mimo-v2.5-free': {
+    effectiveTo: '2026-10-15', // Unlisted. Limit coverage to the last verified day.
     inputRatePer1M: 0.0,
     outputRatePer1M: 0.0,
-    asOfDate: '2026-10-15',
+    asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-free',
     isEstimated: false,
     isEligibleForAutoRouting: false,
