@@ -331,7 +331,7 @@ test.describe('real backend', () => {
     await initialOpenAICard.getByLabel('OpenAI API key').fill('fixture-openai-provider-key');
     await initialOpenAICard.getByRole('button', { name: 'Connect', exact: true }).click();
     await expect(settings.getByText(/gpt-6\.2-sol/i).first()).toBeVisible({ timeout: 25000 });
-    await expect(settings.getByText(/verified model inventory|discovered models are ready/i).first()).toBeVisible();
+    await expect(initialOpenAICard.getByText(/^[1-9]\d* of \d+ models? ready for chat\./i)).toBeVisible();
     await settings.getByRole('button', { name: 'Close provider plug-ins' }).click();
 
     const picker = page.locator('.composer-model-pill');

@@ -48,7 +48,8 @@ function readStoredTab(): SelectorTab {
 }
 
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
-import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { supportsFlashThinking, type ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { filterAccountRoutes, routeRates } from './accountRouteDisplay';
 
 interface ModelSelectorDropdownProps {
   currentModel: RouterModel;
@@ -97,7 +98,17 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
   const [modelSearch, setModelSearch] = useState('');
   const [showHistoric, setShowHistoric] = useState(false);
   const query = modelSearch.trim().toLowerCase();
-  const matchingRoutes = routes.filter((route) => `${route.name} ${route.developer} ${route.id}`.toLowerCase().includes(query));
+  const matchingRoutes = filterAccountRoutes(routes, query, preferences.hiddenModels);
+  const routeGroups = groupByProvider
+    ? PROVIDER_PLUGIN_ORDER.map((provider) => ({
+        heading: PROVIDER_PLUGINS[provider].label,
+        items: matchingRoutes.filter((route) => route.provider === provider),
+      })).filter(({ items }) => items.length > 0)
+    : [{
+        heading: 'By output price',
+        items: [...matchingRoutes].sort((a, b) =>
+          a.tariff.outputPerMillion - b.tariff.outputPerMillion || a.name.localeCompare(b.name)),
+      }];
   const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
   const selectedRoute = routes.find((route) => route.id === manualModelOverride);
@@ -310,33 +321,36 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
             <div className='dropdown-divider' />
 
             <div className='dropdown-controls-row'>
-              <div
-                className='thinking-toggle-container'
-                title='Applies when a Gemini Flash family model is selected'
-              >
-                <span className='thinking-toggle-label'>Flash thinking</span>
-                <div className='thinking-toggle-buttons'>
-                  <button
-                    type='button'
-                    className={`thinking-toggle-button ${
-                      geminiFlashThinkingLevel === 'low' ? 'active' : ''
-                    }`}
-                    onClick={() => onGeminiThinkingChange('low')}
-                  >
-                    Low
-                  </button>
-                  <button
-                    type='button'
-                    className={`thinking-toggle-button ${
-                      geminiFlashThinkingLevel === 'high' ? 'active' : ''
-                    }`}
-                    onClick={() => onGeminiThinkingChange('high')}
-                  >
-                    High
-                  </button>
+              {(!accountCatalog || supportsFlashThinking(selectedRoute)) && (
+                <div
+                  className='thinking-toggle-container'
+                  title='Applies when a Gemini Flash family model is selected'
+                >
+                  <span className='thinking-toggle-label'>Flash thinking</span>
+                  <div className='thinking-toggle-buttons'>
+                    <button
+                      type='button'
+                      className={`thinking-toggle-button ${
+                        geminiFlashThinkingLevel === 'low' ? 'active' : ''
+                      }`}
+                      onClick={() => onGeminiThinkingChange('low')}
+                      aria-pressed={geminiFlashThinkingLevel === 'low'}
+                    >
+                      Low
+                    </button>
+                    <button
+                      type='button'
+                      className={`thinking-toggle-button ${
+                        geminiFlashThinkingLevel === 'high' ? 'active' : ''
+                      }`}
+                      onClick={() => onGeminiThinkingChange('high')}
+                      aria-pressed={geminiFlashThinkingLevel === 'high'}
+                    >
+                      High
+                    </button>
+                  </div>
                 </div>
-              </div>
-
+              )}
               <div className='debate-toggle-container' title='Debate routing mode'>
                 <span className='debate-toggle-label'>Debate mode</span>
                 <select
@@ -382,6 +396,7 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
               <button
                 type='button'
                 className={groupByProvider ? 'active' : ''}
+                aria-pressed={groupByProvider}
                 onClick={() => setGroupByProvider(true)}
                 title='Organize models under provider headings'
               >
@@ -390,10 +405,11 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
               <button
                 type='button'
                 className={!groupByProvider ? 'active' : ''}
+                aria-pressed={!groupByProvider}
                 onClick={() => setGroupByProvider(false)}
                 title='Models are listed from lower to higher output price'
               >
-                Model order
+                {accountCatalog ? 'By price' : 'Model order'}
               </button>
             </div>
           </div>
@@ -419,6 +435,7 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
           <p className='model-selection-hint' aria-live='polite'>
             {manualModelOverride
               ? `Manual model: ${selectedRoute?.name ?? (selectedCatalogModel ? getCatalogEntry(selectedCatalogModel).shortName : manualModelOverride)}`
+              : accountCatalog ? 'Automatic routing selects a model when you send.'
               : `Automatic routing · currently using ${getCatalogEntry(currentModel).shortName}`}
           </p>
           {selectedCatalogModel && isHistoricModel(selectedCatalogModel) && !showHistoric && (
@@ -427,22 +444,31 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
 
           <div className='model-options-scroll'>
             {matchingRoutes.length > 0 && (
-              <div className='model-provider-group'>
-                <div className='model-provider-heading'>Verified account routes</div>
-                <div className='model-provider-models'>
-                  {matchingRoutes.map((route) => (
-                    <button key={route.id} type='button' className={`model-option ${manualModelOverride === route.id ? 'manual' : ''}`} aria-pressed={manualModelOverride === route.id} onClick={() => onModelSelect(route.id)}>
-                      <span className='option-icon' aria-hidden='true'>↗</span>
-                      <div className='option-info'><span className='option-name'>{route.name}</span>
-                      <span className='option-desc'>{route.id} · {route.protocol}</span>
-                      <span className='option-price'>${route.tariff.inputPerMillion}/$1M in · ${route.tariff.outputPerMillion}/$1M out</span></div>
-                    </button>
-                  ))}
-                </div>
+              <div className='model-options model-options--grouped'>
+                {routeGroups.map(({ heading, items }) => (
+                  <div key={heading} className='model-provider-group'>
+                    <div className='model-provider-heading'>{heading}</div>
+                    <div className='model-provider-models'>
+                      {items.map((route) => (
+                        <button key={route.id} type='button' className={`model-option ${manualModelOverride === route.id ? 'manual' : ''}`} aria-pressed={manualModelOverride === route.id} onClick={() => onModelSelect(route.id)}>
+                          <div className='option-info'>
+                            <span className='option-name'>{route.name}</span>
+                            <span className='option-desc'>{route.id} · {route.protocol}</span>
+                            <span className='option-price'>{routeRates(route)}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
             {accountCatalog && matchingRoutes.length === 0 && (
-              <p className='model-search-empty' role='status'>{query ? 'No connected routes match your search.' : 'Connect a provider with qualified models to choose a route.'}</p>
+              <p className='model-search-empty' role='status'>
+                {query ? 'No connected routes match your search.' : routes.length
+                  ? 'Your models are hidden. Search for a model or change visibility in Provider Settings.'
+                  : 'Connect a provider with qualified models to choose a route.'}
+              </p>
             )}
             {!accountCatalog && (filteredOverrideKeys.length === 0 ? (
               <p className='model-search-empty' role='status'>No models match “{modelSearch}”.</p>

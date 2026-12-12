@@ -104,7 +104,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       const result = await plugins.setKey(id, value, validation);
       if (result.saved) {
         setNotice(result.verified
-          ? `Key saved and verified. ${result.qualifiedModelCount} models are ready.`
+          ? `Key saved and verified. ${result.qualifiedModelCount === 1 ? '1 model is' : `${result.qualifiedModelCount} models are`} ready.`
           : result.inventoryStatus === 'restricted'
             ? 'Key saved, but provider access is restricted. Review the provider account.'
             : result.inventoryStatus === 'unavailable'
@@ -166,6 +166,8 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
           const canToggle = !isServerManaged && provider.hasKey;
           const userEnabled = provider.userEnabled ?? provider.enabled;
           const draft = drafts[provider.id] ?? '';
+          const providerRoutes = plugins.routes.filter((route) => route.provider === provider.id);
+          const modelCount = provider.availableModelCount ?? providerRoutes.length;
 
           return (
             <div key={provider.id} className='provider-card'>
@@ -237,7 +239,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                   </div>
                   <div className='provider-card-note' aria-live='polite'>
                     {provider.inventoryStatus === 'verified'
-                      ? `${provider.qualifiedModelCount ?? 0} of ${provider.availableModelCount ?? 0} discovered models are ready for chat.`
+                      ? `${provider.qualifiedModelCount ?? providerRoutes.length} of ${modelCount} ${modelCount === 1 ? 'model' : 'models'} ready for chat.`
                       : provider.inventoryStatus === 'restricted'
                         ? 'Provider access is restricted. Review this key or provider account.'
                         : provider.inventoryStatus === 'unavailable'
@@ -246,14 +248,16 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                             ? 'This key was rejected. Update it to restore its model inventory.'
                             : provider.inventoryStatus === 'unverified'
                               ? 'Verify this key to load available models.'
-                              : 'No verified model inventory is available yet.'}
+                              : providerRoutes.length > 0
+                                ? 'Test the connection to check the listed models.'
+                                : 'No verified model inventory is available yet.'}
                     {provider.lastSuccessfulRefresh && (
                       <span> Last refreshed {new Date(provider.lastSuccessfulRefresh).toLocaleString()}.</span>
                     )}
                   </div>
-                  {plugins.routes.some((route) => route.provider === provider.id) && (
-                    <ul className='provider-card-note' aria-label={`${provider.label} verified routes`}>
-                      {plugins.routes.filter((route) => route.provider === provider.id).map((route) => (
+                  {providerRoutes.length > 0 && (
+                    <ul className='provider-card-note provider-route-list' aria-label={`${provider.label} account models`} tabIndex={0}>
+                      {providerRoutes.map((route) => (
                         <li key={route.id}>{route.name} · {route.upstreamId}</li>
                       ))}
                     </ul>
@@ -374,7 +378,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       }
                     >
                       <span className='provider-models-toggle-title'>
-                        Models ({activeCount} visible / {allProviderModels.length} in catalog)
+                        Model preferences ({activeCount} visible / {allProviderModels.length} in catalog)
                       </span>
                       <span className='provider-models-toggle-chevron' aria-hidden='true'>
                         {isExpanded ? '▴' : '▾'}
@@ -382,9 +386,10 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                     </button>
 
                     {isExpanded && (
-                      <div className='provider-models-list' role='region' aria-label={`${provider.label} models`}>
+                      <div className='provider-models-list' role='region' aria-label={`${provider.label} catalog preferences`}>
                         <p className='provider-models-help'>
-                          Unchecking a model removes it from quick model pickers. Intelligent Auto Routing can still select it when ideal.
+                          These preferences apply when a model is available to your account.
+                          Hidden models still appear in search and can be selected by Auto Router.
                         </p>
 
                         {providerModels.map((modelId) => {
@@ -455,7 +460,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       </div>
 
       {defaultProvider && (
-        <div className='provider-settings-footnote'>Default gateway: {defaultProvider}</div>
+        <div className='provider-settings-footnote'>Default gateway: {getProviderPlugin(defaultProvider).label}</div>
       )}
     </dialog>,
     document.body,

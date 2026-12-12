@@ -2,6 +2,7 @@ import { test, expect, type Locator } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { PROVIDER_PLUGIN_ORDER, PROVIDER_PLUGINS } from '../../supabase/functions/_shared/provider_registry';
 import { MOCK_USER, MOCK_CHAT_ROUTES, selectMockCompareRoutes, setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
+import { servingRouteFixture } from '../helpers/serving-route-fixtures';
 
 type RequestRecord = {
   query: string;
@@ -342,7 +343,7 @@ test('New Chat keeps shortcuts and composer tools reachable as the workspace nar
   await signInAsMockUser(page);
   const cards = page.locator('.empty-state-capabilities');
   await expect(cards).toBeVisible();
-  for (const [width, height] of [[1440, 900], [1280, 800], [375, 812], [320, 844]] as const) {
+  for (const [width, height] of [[1440, 900], [1280, 800], [667, 375], [375, 812], [320, 844]] as const) {
     await page.setViewportSize({ width, height });
     await expect.poll(() => page.evaluate(() => {
       const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
@@ -400,6 +401,58 @@ test('phone model picker keeps search, provider filters and keyboard selection r
   await trigger.click();
   await dialog.getByRole('button', { name: 'Close model picker' }).click();
   await expect(trigger).toBeFocused();
+});
+
+test('provider controls keep readable labels on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await setupAuthenticatedMock(page, { hasProviderKey: true });
+  await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Account menu' }).click();
+  await page.locator('.user-dropdown').getByRole('button', { name: 'Provider plug-ins', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Provider plug-ins' });
+  const actions = dialog.locator('.provider-key-row').first().getByRole('button');
+  await expect(actions).toHaveCount(4);
+  for (const width of [375, 320, 540, 768, 1024]) {
+    await page.setViewportSize({ width, height: 812 });
+    await expect.poll(() => actions.evaluateAll((buttons) => buttons.every((button) => {
+      const text = document.createRange();
+      text.selectNodeContents(button);
+      return text.getClientRects().length === 1 && button.scrollWidth <= button.clientWidth + 1 &&
+        button.getBoundingClientRect().height >= 44;
+    })), `provider action layout at ${width}px`).toBe(true);
+  }
+  await expect(dialog.getByRole('list', { name: 'OpenRouter account models' })).toBeVisible();
+  await dialog.getByRole('button', { name: /Model preferences/ }).first().click();
+  await expect(dialog.getByRole('region', { name: 'OpenRouter catalog preferences' })).toBeVisible();
+});
+
+test('a long account model fits at 320px and preserves the draft through a manual choice and reset', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const route = servingRouteFixture('openrouter', 'developer/research-reasoning-0123456789-abcdefghijklmnopqrstuvwxyz');
+  route.name = 'Research and reasoning with a very long model name';
+  await setupAuthenticatedMock(page, { hasProviderKey: true, routes: [route] });
+  await signInAsMockUser(page);
+  const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
+  await composer.fill('Keep this draft');
+  const trigger = page.locator('.composer-model-pill');
+  await trigger.click();
+  const dialog = page.getByRole('dialog', { name: 'Choose model or routing' });
+  await dialog.getByRole('searchbox').fill('vision');
+  const option = dialog.getByRole('option', { name: /Research and reasoning/ });
+  await expect(option).toContainText(route.id);
+  await expect(option).toContainText('$2 input · $10 output per 1M tokens');
+  const details = option.locator('.composer-model-name, .composer-model-desc, .composer-model-rate');
+  await expect(details).toHaveCount(3);
+  expect(await details.evaluateAll((parts) => parts.every((part) =>
+    part.scrollWidth <= part.clientWidth + 1 && part.scrollHeight <= part.clientHeight + 1))).toBe(true);
+  await option.click();
+  await expect(trigger).toContainText(route.name);
+  await trigger.click();
+  await expect(dialog.getByRole('option', { name: /Research and reasoning/ })).toHaveAttribute('aria-selected', 'true');
+  await dialog.getByRole('option', { name: /Prismatix Smart Router/ }).click();
+  await expect(trigger).toContainText('Auto Router');
+  await expect(composer).toHaveValue('Keep this draft');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
 test('model picker scrolls long provider filters without triggering shortcuts in a saved chat', async ({ page }) => {

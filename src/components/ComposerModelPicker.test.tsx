@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { ComposerModelPicker, type ComposerModelPickerProps } from './ComposerModelPicker';
+import { servingRouteFixture } from '../../tests/helpers/serving-route-fixtures';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -57,6 +58,28 @@ describe('ComposerModelPicker component', () => {
     expect(pill).not.toBeNull();
     expect(pill.textContent).toContain('Auto Router');
     expect(pill.textContent).toContain('Auto');
+  });
+
+  it('honors hidden and pinned models without inventing account routes', () => {
+    root = createRoot(container);
+    const hidden = servingRouteFixture('google', 'gemini-3.8-flash');
+    const pinned = servingRouteFixture('openai', 'gpt-6-sol');
+    const other = servingRouteFixture('openrouter', 'example/model');
+    const preferences: ComposerModelPickerProps['preferences'] = {
+      ...mockPreferences, hiddenModels: ['gemini-3.8-flash'], favoriteModels: ['gpt-6-sol'],
+    };
+    act(() => root!.render(<ComposerModelPicker {...defaultProps} preferences={preferences} routes={[other, hidden, pinned]} />));
+    act(() => container.querySelector<HTMLButtonElement>('.composer-model-pill')!.click());
+    const options = document.querySelectorAll('.composer-account-route');
+    expect(options).toHaveLength(2);
+    expect(options[0]?.textContent).toContain(pinned.id);
+    const input = document.querySelector<HTMLInputElement>('.composer-model-search-input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'gemini');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('.composer-account-route')).toHaveLength(1);
+    expect(document.querySelector('.composer-account-route')?.textContent).toContain(hidden.id);
   });
 
   it('shows exact account route IDs in its model list', () => {

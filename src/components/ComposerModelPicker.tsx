@@ -19,7 +19,8 @@ import {
 import { useModelCatalogFilter } from '../hooks/useModelCatalogFilter';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import type { DebateSelection } from '../debateMode';
-import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { supportsFlashThinking, type ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { filterAccountRoutes, isPinnedRoute, routeRates } from './accountRouteDisplay';
 
 export interface ComposerModelPickerProps {
   currentModel: RouterModel;
@@ -80,10 +81,9 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       : 'all';
 
   const query = searchQuery.trim().toLowerCase();
-  const matchingRoutes = routes.filter((route) =>
-    (effectiveProviderFilter === 'all' || effectiveProviderFilter === route.provider) &&
-    `${route.name} ${route.developer} ${route.id}`.toLowerCase().includes(query),
-  );
+  const matchingRoutes = filterAccountRoutes(routes, query, hiddenModels)
+    .filter((route) => effectiveProviderFilter === 'all' || effectiveProviderFilter === route.provider)
+    .sort((a, b) => Number(isPinnedRoute(b, favoriteModels)) - Number(isPinnedRoute(a, favoriteModels)));
 
   const {
     filteredModels,
@@ -160,10 +160,10 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
 
   const activeRoute = routes.find((route) => route.id === manualModelOverride);
   const activeEntry = getCatalogEntry(activeRoute?.canonicalId ?? manualModelOverride ?? currentModel);
-  // Flash thinking level applies only when a Gemini Flash family model is selected
   const activeModelId = manualModelOverride ?? currentModel;
-  const isGeminiFlashModel =
-    activeModelId.startsWith('gemini-') && activeModelId.includes('flash');
+  const isGeminiFlashModel = accountCatalog
+    ? supportsFlashThinking(activeRoute)
+    : activeModelId.startsWith('gemini-') && activeModelId.includes('flash');
 
   // Available provider tabs: 'all' + enabled providers that have models
   const providerTabs = useMemo(() => {
@@ -336,11 +336,15 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             <div className='composer-model-list'>
               {matchingRoutes.map((route) => (
                 <button key={route.id} type='button' role='option' aria-selected={manualModelOverride === route.id}
-                  className={`composer-model-item-btn ${manualModelOverride === route.id ? 'is-selected' : ''}`}
+                  className='composer-model-item-btn composer-account-route'
                   onClick={() => { onModelSelect(route.id); handleClose(); }}>
                   <div className='composer-model-details'>
-                    <div className='composer-model-title-row'><span className='composer-model-name'>{route.name}</span></div>
-                    <span className='composer-model-desc'>{route.id} · {route.protocol} · ${route.tariff.inputPerMillion}/$1M in, ${route.tariff.outputPerMillion}/$1M out</span>
+                    <div className='composer-model-title-row'>
+                      <span className='composer-model-name'>{route.name}</span>
+                      {isPinnedRoute(route, favoriteModels) && <span aria-label='Pinned' role='img'>★</span>}
+                    </div>
+                    <span className='composer-model-desc'>{route.id} · {route.protocol}</span>
+                    <span className='composer-model-rate'>{routeRates(route)}</span>
                   </div>
                 </button>
               ))}
@@ -388,8 +392,12 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         )}
 
         {/* Grouped or Filtered Models */}
-        {accountCatalog && matchingRoutes.length === 0 && query && (
-          <div className='composer-model-empty' role='status'>No connected routes match your search.</div>
+        {accountCatalog && matchingRoutes.length === 0 && (
+          <div className='composer-model-empty' role='status'>
+            {query ? 'No connected routes match your search.' : routes.length
+              ? 'No visible models. Search by name or change your provider filter.'
+              : 'Connect a provider in settings to choose a model.'}
+          </div>
         )}
         {!accountCatalog && (filteredModels.length === 0 ? (
           <div className='composer-model-empty' role='status'>
@@ -443,6 +451,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           title={
             manualModelOverride
               ? `Model locked to ${activeRoute?.name ?? activeEntry.name} (Click to switch)`
+              : accountCatalog ? 'Automatic routing selects a model when you send.'
               : `Automatic routing active (Currently ${activeEntry.name})`
           }
           disabled={disabled}

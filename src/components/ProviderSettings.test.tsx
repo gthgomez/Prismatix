@@ -151,7 +151,7 @@ describe('ProviderSettings', () => {
     });
     await act(async () => { document.body.querySelector<HTMLButtonElement>('.provider-key-save')!.click(); });
     expect(plugins.setKey).toHaveBeenCalled();
-    expect(document.body.querySelector('.provider-settings-notice')?.textContent).toContain('Key saved and verified. 1 models are ready.');
+    expect(document.body.querySelector('.provider-settings-notice')?.textContent).toContain('Key saved and verified. 1 model is ready.');
     expect(document.body.querySelector('.provider-settings-notice')?.textContent).not.toContain('synthetic-private-key');
     container.remove();
   });

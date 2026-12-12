@@ -35,6 +35,11 @@ export interface ServingRoute {
   tariff: RouteTariff;
 }
 
+/** Only the native adapter for this upstream ID accepts the Flash budget toggle. */
+export function supportsFlashThinking(route: ServingRoute | undefined): boolean {
+  return route?.protocol === 'google_generate_content' && route.upstreamId === 'gemini-2.5-flash';
+}
+
 export function servingRouteId(provider: InferenceProviderId, upstreamId: string): string {
   return `${provider}:${upstreamId}`;
 }

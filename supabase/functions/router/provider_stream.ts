@@ -1,5 +1,5 @@
 import { trustedInferenceEndpoint } from '../_shared/provider_endpoint.ts';
-import type { ServingRoute } from '../_shared/serving_routes.ts';
+import { supportsFlashThinking, type ServingRoute } from '../_shared/serving_routes.ts';
 import {
   buildAnthropicStreamPayload,
   buildGoogleStreamPayload,
@@ -114,7 +114,7 @@ export async function dispatchServingRoute(request: StreamRequest) {
       break;
     case 'google_generate_content':
       body = buildGoogleStreamPayload(decision, messages, images, false, request.geminiThinkingLevel ?? 'high');
-      if (route.upstreamId === 'gemini-2.5-flash' && request.geminiThinkingLevel) {
+      if (supportsFlashThinking(route) && request.geminiThinkingLevel) {
         // Gemini 2.5 uses a token budget, while newer families use thinking levels.
         const thinkingBudget = request.geminiThinkingLevel === 'low' ? 0 : Math.min(1024, Math.floor(outputCap / 2));
         body.generationConfig = { maxOutputTokens: outputCap, thinkingConfig: { thinkingBudget } };

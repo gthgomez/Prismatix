@@ -3,7 +3,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { resolveDefaultProvider, type RawUserProviderConfig } from '../_shared/provider_registry.ts';
 import { inferenceProviderEnabled, qualificationProviderBase, trustedInferenceEndpoint } from '../_shared/provider_endpoint.ts';
-import type { ServingRoute } from '../_shared/serving_routes.ts';
+import { supportsFlashThinking, type ServingRoute } from '../_shared/serving_routes.ts';
 import { checkOpenCodeGoAllowance } from '../_shared/opencode_allowance.ts';
 import {
   countImageTokens,
@@ -862,7 +862,7 @@ export async function callProviderStream(
       sessionId: meter === 'unmetered' ? undefined : meter.execution.conversation_id ?? undefined,
       geminiThinkingLevel: geminiFlashThinkingLevel,
     });
-    if (route.protocol === 'google_generate_content' && route.upstreamId === 'gemini-2.5-flash') {
+    if (supportsFlashThinking(route)) {
       return { ...result, effectiveGeminiFlashThinkingLevel: geminiFlashThinkingLevel };
     }
     return result;

@@ -990,13 +990,13 @@
 
 .option-icon { font-size: 1.25rem; }
 .option-info { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 1px; }
+.option-info, .model-selection-hint { overflow-wrap: anywhere; }
 .option-name { font-weight: 600; font-size: 0.85rem; color: var(--color-text); }
 .option-desc { font-size: 0.68rem; color: var(--color-text-dim); }
 .option-price {
-  font-size: 0.65rem;
+  font-size: 0.75rem;
   color: var(--color-text-dim);
   font-variant-numeric: tabular-nums;
-  opacity: 0.85;
   line-height: 1.4;
 }
 
@@ -2097,6 +2097,23 @@
   border: 1px solid var(--color-border-subtle);
   background: rgba(0, 188, 212, 0.04);
   transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.composer-account-route {
+  flex: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+.composer-account-route:hover { background: var(--color-surface-hover); }
+.composer-account-route[aria-selected='true'] {
+  border-color: var(--color-primary);
+  background: var(--color-surface-selected);
+  box-shadow: inset 3px 0 var(--color-primary);
+}
+.composer-account-route .composer-model-rate {
+  font-family: inherit;
+  color: var(--color-text-dim);
+  font-variant-numeric: tabular-nums;
 }
 
 .composer-auto-route-card:hover {
@@ -4447,6 +4464,30 @@
   .arctic-new-chat .arctic-hero-mark { display: none; }
   .arctic-new-chat .empty-state-hero-title { margin-top: 0.75rem; }
   .arctic-new-chat .arctic-mode-switch { margin-top: 0; }
+}
+
+/* Keep the mode, connection status and shortcuts together on a landscape phone. */
+@media (max-height: 480px) {
+  @container chat (min-width: 600px) {
+    .arctic-new-chat .arctic-mode-switch { min-height: 48px; padding: 2px; }
+    .arctic-new-chat .arctic-mode-button { min-height: 44px; }
+    .arctic-new-chat .empty-state > .arctic-provider-unknown-status { margin-top: 0.3rem; padding-block: 0.15rem; }
+    .arctic-new-chat .empty-state-hero-title,
+    .arctic-new-chat .empty-state > p:not(.arctic-provider-unknown-status),
+    .arctic-new-chat .capability-card-desc { display: none; }
+    .arctic-new-chat .empty-state-capabilities {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.4rem;
+      margin-top: 0.4rem;
+    }
+    .arctic-new-chat .capability-card { min-height: 46px; padding: 0.35rem; }
+    .arctic-new-chat .capability-card-header { margin: 0; gap: 0.35rem; flex-direction: row; align-items: center; }
+    .arctic-new-chat .capability-card-title { font-size: 0.83rem; }
+    .arctic-new-chat .capability-card-icon { width: 28px; height: 28px; }
+    .arctic-new-chat .input-row { min-height: 0; grid-template-rows: auto 48px; padding-block: 0.25rem; }
+    .arctic-new-chat .chat-input { min-height: 40px; }
+    .arctic-new-chat .chat-input-container { padding-bottom: calc(0.3rem + env(safe-area-inset-bottom)); }
+  }
 }
 
 @container chat (max-width: 370px) {
