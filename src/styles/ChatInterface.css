@@ -4468,10 +4468,12 @@
 
 /* Keep the mode, connection status and shortcuts together on a landscape phone. */
 @media (max-height: 480px) {
-  @container chat (min-width: 600px) {
+  @container chat (min-width: 540px) {
+    .arctic-new-chat .chat-container.is-empty:not(.provider-setup-blocked) .chat-messages { padding-block: 0.25rem; }
+    .arctic-new-chat .routing-intelligence-bar { padding-block: 0.1875rem; }
     .arctic-new-chat .arctic-mode-switch { min-height: 48px; padding: 2px; }
     .arctic-new-chat .arctic-mode-button { min-height: 44px; }
-    .arctic-new-chat .empty-state > .arctic-provider-unknown-status { margin-top: 0.3rem; padding-block: 0.15rem; }
+    .arctic-new-chat .empty-state > .arctic-provider-unknown-status { margin-top: 0.3rem; padding-block: 0.15rem; text-wrap: balance; }
     .arctic-new-chat .empty-state-hero-title,
     .arctic-new-chat .empty-state > p:not(.arctic-provider-unknown-status),
     .arctic-new-chat .capability-card-desc { display: none; }
@@ -4485,8 +4487,17 @@
     .arctic-new-chat .capability-card-title { font-size: 0.83rem; }
     .arctic-new-chat .capability-card-icon { width: 28px; height: 28px; }
     .arctic-new-chat .input-row { min-height: 0; grid-template-rows: auto 48px; padding-block: 0.25rem; }
-    .arctic-new-chat .chat-input { min-height: 40px; }
+    .arctic-new-chat .chat-input { min-height: 44px; }
+    /* The autosize handler may have measured the empty draft before rotation. */
+    .arctic-new-chat .chat-input:placeholder-shown { max-height: 44px; }
     .arctic-new-chat .chat-input-container { padding-bottom: calc(0.3rem + env(safe-area-inset-bottom)); }
+  }
+  @container chat (540px <= width < 640px) {
+    .arctic-new-chat .input-row { grid-template-columns: 44px minmax(0, 1fr) auto 52px; }
+    .arctic-new-chat .composer-model-bar { grid-area: 2 / 3; max-width: 34cqi; margin: 0; }
+    .arctic-new-chat .composer-pill-badge,
+    .arctic-new-chat .capability-card-icon { display: none; }
+    .arctic-new-chat .capability-card-header { justify-content: center; }
   }
 }
 

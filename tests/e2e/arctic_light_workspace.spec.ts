@@ -376,6 +376,39 @@ test('New Chat keeps shortcuts and composer tools reachable as the workspace nar
   await expect(page.locator('.messages-list .message')).toHaveCount(0);
 });
 
+test.describe('landscape touch controls', () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  test('keeps shortcuts clear of the search toolbar after rotation', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
+    await signInAsMockUser(page);
+    const cards = page.locator('.empty-state-capabilities');
+    const search = page.getByRole('button', { name: /Search web/i });
+    await expect(cards).toBeVisible();
+    for (const [width, height] of [[667, 375], [640, 360]] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(cards).toBeInViewport({ ratio: 1 });
+      await expect(search).toBeInViewport({ ratio: 1 });
+      expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await search.tap({ trial: true });
+      for (const shortcut of await cards.getByRole('button').all()) {
+        await shortcut.tap({ trial: true });
+      }
+    }
+
+    // At 320px high, scrolling should expose a full row of tappable shortcuts.
+    await page.setViewportSize({ width: 568, height: 320 });
+    await expect(page.getByRole('group', { name: 'Chat workflow' })).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('.composer-model-pill')).toBeInViewport({ ratio: 1 });
+    await cards.scrollIntoViewIfNeeded();
+    await expect(cards).toBeInViewport({ ratio: 1 });
+    await cards.getByRole('button', { name: /Build an app/ }).tap();
+    await expect(page.getByRole('textbox', { name: 'Message Prismatix' })).toHaveValue(/^Help me plan an app/);
+  });
+});
+
 test('phone model picker keeps search, provider filters and keyboard selection reachable', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
