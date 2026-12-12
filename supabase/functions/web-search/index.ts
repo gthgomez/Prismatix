@@ -145,9 +145,8 @@ export async function handleWebSearch(req: Request): Promise<Response> {
   // 3. Resolve Brave API key
   let apiKey = body.overrideApiKey?.trim();
   if (!apiKey) {
-    const { data: ciphertext, error: keyErr } = await client.rpc('get_user_provider_key_material', {
+    const { data: ciphertext, error: keyErr } = await client.rpc('get_enabled_brave_search_key', {
       p_subject_id: user.id,
-      p_provider: 'brave',
     });
 
     if (keyErr || !ciphertext || typeof ciphertext !== 'string') {

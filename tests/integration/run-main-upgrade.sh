@@ -269,6 +269,32 @@ apply_migration_file '20990101000000' '20990101000000_failing_fixture.sql' "$TMP
 repaired_rows="$(sql -tA -c "select count(*) from public.upgrade_atomicity_probe")"
 [[ "$repaired_rows" == '1' ]] || fail 'forward repair did not preserve its committed data'
 
+# A saved search credential must stop authorizing requests when disabled.
+sql -q <<'SQL'
+begin;
+do $$
+declare
+  subject constant uuid := '11111111-1111-4111-8111-111111111111';
+begin
+  if has_function_privilege('anon', 'public.get_enabled_brave_search_key(uuid)', 'execute')
+     or has_function_privilege('authenticated', 'public.get_enabled_brave_search_key(uuid)', 'execute')
+     or not has_function_privilege('service_role', 'public.get_enabled_brave_search_key(uuid)', 'execute') then
+    raise exception 'Unexpected search dispatch privileges';
+  end if;
+  insert into prismatix_internal.user_provider_keys(subject_id,provider,enabled,key_ciphertext)
+  values(subject,'brave',true,'fixture');
+  if public.get_enabled_brave_search_key(subject) is distinct from 'fixture'
+     or public.get_enabled_brave_search_key(gen_random_uuid()) is not null then
+    raise exception 'Search dispatch must resolve only the caller''s enabled key';
+  end if;
+  update prismatix_internal.user_provider_keys set enabled=false where subject_id=subject and provider='brave';
+  if public.get_enabled_brave_search_key(subject) is not null then
+    raise exception 'Disabled search key still available';
+  end if;
+end $$;
+rollback;
+SQL
+
 # The replayed historical scheduler must not have completed a production call.
 # pg_net preserves failed/queued requests; a row pointing at production is only
 # acceptable here because network=none made delivery impossible, but the
