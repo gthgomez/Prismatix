@@ -334,18 +334,103 @@ test('saved-chat model picker stays hittable outside the compact scrolling heade
   await page.screenshot({ path: `${evidenceDir}/model-picker-390x844-dismissed.png`, animations: 'disabled' });
 });
 
-test('desktop New Chat shows the starter cards above the composer', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
+test('New Chat keeps shortcuts and composer tools reachable as the workspace narrows', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
   await signInAsMockUser(page);
   const cards = page.locator('.empty-state-capabilities');
   await expect(cards).toBeVisible();
-  const bounds = await page.evaluate(() => ({
-    cardsBottom: document.querySelector('.empty-state-capabilities')!.getBoundingClientRect().bottom,
-    messagesBottom: document.querySelector('.chat-messages')!.getBoundingClientRect().bottom,
-    composerTop: document.querySelector('.chat-input-container')!.getBoundingClientRect().top,
-  }));
-  expect(bounds.cardsBottom).toBeLessThanOrEqual(Math.min(bounds.messagesBottom, bounds.composerTop) + 1);
+  for (const [width, height] of [[1440, 900], [1280, 800], [375, 812], [320, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    await expect.poll(() => page.evaluate(() => {
+      const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      const bottom = Math.min(rect('.chat-messages').bottom, rect('.chat-input-container').top);
+      return rect('.empty-state-capabilities').bottom <= bottom + 1;
+    }), `starter cards at ${width}px`).toBe(true);
+    // The shell measures the new viewport height in its resize handler.
+    const covered = () => page.locator('.capability-card, .composer-tool-btn, .composer-model-pill').evaluateAll((buttons) =>
+      buttons.filter((button) => {
+        const box = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return !button.contains(hit);
+      }).map((button) => button.getAttribute('aria-label') ?? button.textContent),
+    );
+    await expect.poll(covered, `unreachable controls at ${width}px`).toEqual([]);
+    if (width <= 375) {
+      const header = await page.locator('.chat-header').boundingBox();
+      expect(header!.height).toBeLessThan(80);
+    }
+  }
+  const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
+  const starter = cards.getByRole('button', { name: /Build an app/ });
+  await composer.fill('Keep my notes');
+  await starter.click();
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue(/^Keep my notes\n\nHelp me plan an app/);
+  const draft = await composer.inputValue();
+  await starter.click();
+  await expect(composer).toHaveValue(draft);
+  await expect(page.locator('.messages-list .message')).toHaveCount(0);
+});
+
+test('phone model picker keeps search, provider filters and keyboard selection reachable', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
+  await signInAsMockUser(page);
+  await expect(page.locator('.arctic-provider-unknown-status')).toBeVisible();
+  await expect(page.locator('.capability-card')).toHaveCount(4);
+  const trigger = page.locator('.composer-model-pill');
+  const dialog = page.getByRole('dialog', { name: 'Choose model or routing' });
+  await trigger.click();
+  await expect(dialog).toBeVisible();
+  expect(await dialog.evaluate((el) => el.matches(':modal') && el.scrollWidth <= el.clientWidth)).toBe(true);
+  const filter = dialog.getByRole('button', { name: 'All', exact: true });
+  await expect(filter).toBeInViewport({ ratio: 1 });
+  await expect.poll(async () => (await filter.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  await dialog.getByRole('searchbox').fill('missing route');
+  await expect(dialog.getByRole('status')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Clear search' }).click();
+  await expect(dialog.getByRole('searchbox')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(dialog.getByRole('option').first()).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await dialog.getByRole('button', { name: 'Close model picker' }).click();
+  await expect(trigger).toBeFocused();
+});
+
+test('model picker scrolls long provider filters without triggering shortcuts in a saved chat', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await setupAuthenticatedMock(page, { hasProviderKey: true });
+  await page.route('**/functions/v1/provider-settings*', async (route) => {
+    const ids = ['openrouter', 'openai', 'anthropic', 'google', 'nvidia', 'deepinfra'];
+    await route.fulfill({ json: {
+      providers: ids.map((id) => ({
+        id, label: id, enabled: true, hasKey: true, status: 'enabled',
+        keyLast4: '1234', offeredByDefault: false, defaultProvider: id === 'openrouter',
+      })),
+      defaultProvider: 'openrouter',
+    } });
+  });
+  await signInAsMockUser(page);
+  await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
+  const transcript = page.locator('.messages-list .message').first();
+  await expect(transcript).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.locator('.composer-model-pill').click();
+  const dialog = page.getByRole('dialog', { name: 'Choose model or routing' });
+  const filters = dialog.getByRole('group', { name: 'Filter by provider' });
+  await expect(filters.getByRole('button')).toHaveCount(7);
+  expect(await filters.evaluate((bar) => bar.scrollWidth > bar.clientWidth &&
+    Array.from(bar.children).every((tab) => tab.scrollWidth <= tab.clientWidth))).toBe(true);
+  await filters.getByRole('button').last().click();
+  await page.keyboard.press('Control+Shift+f');
+  await page.keyboard.press('Control+Shift+o');
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Search conversation history' })).toHaveCount(0);
+  await expect(transcript).toBeVisible();
 });
 
 test('compact-height New Chat keeps the welcome heading intact and starter cards scroll-reachable', async ({ page }, testInfo) => {

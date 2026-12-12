@@ -296,24 +296,22 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
               )}
             </div>
           )}
-        </div>
-
-        {/* Integrated Composer Model & Routing Bar */}
-        <div className='composer-model-bar'>
-          <ComposerModelPicker
-            currentModel={currentModel}
-            manualModelOverride={manualModelOverride}
-            enabledProviders={enabledProviders}
-            preferences={preferences}
-            inputRef={inputRef}
-            geminiFlashThinkingLevel={geminiFlashThinkingLevel}
-            debateSelection={debateSelection}
-            onModelSelect={onModelSelect}
-            onClearOverride={onClearOverride}
-            onGeminiThinkingChange={onGeminiThinkingChange}
-            onOpenProviderSettings={onOpenProviderSettings}
-            disabled={isStreaming || isSendPending}
-          />
+          <div className='composer-model-bar'>
+            <ComposerModelPicker
+              currentModel={currentModel}
+              manualModelOverride={manualModelOverride}
+              enabledProviders={enabledProviders}
+              preferences={preferences}
+              inputRef={inputRef}
+              geminiFlashThinkingLevel={geminiFlashThinkingLevel}
+              debateSelection={debateSelection}
+              onModelSelect={onModelSelect}
+              onClearOverride={onClearOverride}
+              onGeminiThinkingChange={onGeminiThinkingChange}
+              onOpenProviderSettings={onOpenProviderSettings}
+              disabled={isStreaming || isSendPending}
+            />
+          </div>
         </div>
 
         {showPromptStarters && (

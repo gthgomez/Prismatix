@@ -39,6 +39,7 @@ for (const viewport of viewports) {
 
     const card = page.locator('.first-run-card');
     await expect(card).toHaveCSS('overflow-y', 'visible');
+    await expect(card.getByText('Your key is encrypted when saved', { exact: false })).toBeVisible();
     const demoLink = card.getByRole('link', { name: 'Try the public demo' });
     await demoLink.scrollIntoViewIfNeeded();
     await expect(demoLink).toBeInViewport();

@@ -1,5 +1,8 @@
-.chat-container.is-empty .chat-messages:has(.first-run-card) {
-  align-content: start;
+.chat-container.is-empty.provider-setup-blocked .chat-messages:has(.first-run-card) {
+  align-content: safe center;
+}
+.empty-state .first-run-card > p {
+  max-width: none;
 }
 .first-run-card {
   max-width: 42rem;
@@ -153,6 +156,9 @@
   border-color: var(--color-primary, #4ecdc4);
 }
 .first-run-demo-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
   color: var(--color-text-dim, #94a3b8);
   font-size: 0.8rem;
   text-decoration: underline;
@@ -164,7 +170,7 @@
 .chat-container.is-empty.provider-setup-blocked .chat-messages:has(.first-run-card) .first-run-card {
   width: 100%;
   margin: 0.2rem auto 0.4rem;
-  padding: 0.9rem 1rem;
+  padding: clamp(1rem, 3cqi, 1.75rem);
 }
 
 
