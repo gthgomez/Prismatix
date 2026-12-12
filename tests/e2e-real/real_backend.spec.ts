@@ -347,7 +347,7 @@ test.describe('real backend', () => {
 
     const beforeAuto = await stubChatRequestCount();
     await picker.click();
-    await page.getByRole('button', { name: /Prismatix Smart Router/ }).click();
+    await page.getByRole('option', { name: /Prismatix Smart Router/ }).click();
     await sendPrompt(page, `OpenAI automatic route ${Date.now()}`);
     await expect(page.getByText(STUB_TEXT, { exact: true })).toHaveCount(2, { timeout: 25000 });
     await expect(page.getByText(/\$\S+ final/)).toHaveCount(2, { timeout: 25000 });

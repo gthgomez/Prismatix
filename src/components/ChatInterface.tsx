@@ -3308,7 +3308,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const handleCapabilityCardClick = (card: CapabilityPillar) => {
-    setInput(card.prompt);
+    setInput((draft) => {
+      if (!draft.trim()) return card.prompt;
+      return draft.endsWith(card.prompt) ? draft : `${draft}\n\n${card.prompt}`;
+    });
     if (card.isDebate) selectWorkspaceMode('debate');
     else if (card.isCompare) selectWorkspaceMode('compare');
     else selectWorkspaceMode('chat');
@@ -3324,7 +3327,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog.provider-settings[open]')) return;
+      if (document.querySelector('dialog.provider-settings[open], dialog.composer-model-popover[open]')) return;
       const activeTag = (document.activeElement?.tagName || '').toLowerCase();
       const isInputFocused =
         activeTag === 'input' ||
@@ -4081,7 +4084,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                   )}
                   <img className='arctic-hero-mark' src='/prismatix-arctic-mark.svg' alt='' />
                   <h2 className="empty-state-hero-title">What can I help you with?</h2>
-                  <p>Ask anything. Prismatix chooses a suitable model automatically, or let you choose the workflow.</p>
+                  <p>Choose a model or let Prismatix pick one for you.</p>
                   <div className='empty-state-capabilities'>
                 {CAPABILITY_PILLARS.map((card) => (
                   <button

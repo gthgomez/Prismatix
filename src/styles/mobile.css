@@ -246,7 +246,6 @@ body {
   }
 
   /* Popovers turn into responsive bottom sheets on phones */
-  .composer-model-popover,
   .metadata-popover,
   .cost-intelligence-popover {
     position: fixed !important;
