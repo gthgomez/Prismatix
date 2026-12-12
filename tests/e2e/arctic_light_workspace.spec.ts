@@ -1,5 +1,6 @@
 import { test, expect, type Locator } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
+import { PROVIDER_PLUGIN_ORDER, PROVIDER_PLUGINS } from '../../supabase/functions/_shared/provider_registry';
 import { MOCK_USER, setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
 
 type RequestRecord = {
@@ -404,7 +405,7 @@ test('model picker scrolls long provider filters without triggering shortcuts in
   await page.setViewportSize({ width: 1100, height: 800 });
   await setupAuthenticatedMock(page, { hasProviderKey: true });
   await page.route('**/functions/v1/provider-settings*', async (route) => {
-    const ids = ['openrouter', 'openai', 'anthropic', 'google', 'nvidia', 'deepinfra'];
+    const ids = PROVIDER_PLUGIN_ORDER.filter((id) => id !== 'brave' && PROVIDER_PLUGINS[id].keyKind === 'byok').slice(-6);
     await route.fulfill({ json: {
       providers: ids.map((id) => ({
         id, label: id, enabled: true, hasKey: true, status: 'enabled',
