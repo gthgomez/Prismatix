@@ -2,6 +2,8 @@
 // Deterministic mock fixtures for authenticated Playwright testing without paid API calls.
 
 import { expect, type Page } from '@playwright/test';
+import type { ServingRoute } from '../../../supabase/functions/_shared/serving_routes.ts';
+import { servingRouteFixture } from '../../helpers/serving-route-fixtures.ts';
 
 export const MOCK_USER = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -24,8 +26,28 @@ export const MOCK_SESSION = {
   user: MOCK_USER,
 };
 
+export const MOCK_CHAT_ROUTES = [
+  { ...servingRouteFixture('openrouter', 'google/gemini-3.8-flash'), name: 'Gemini 3.8 Flash', canonicalId: 'gemini-3.8-flash', developer: 'Google' },
+  { ...servingRouteFixture('openrouter', 'openai/gpt-6-sol'), name: 'GPT-6 Sol', canonicalId: 'gpt-6-sol', developer: 'OpenAI' },
+];
+
+export async function selectMockCompareRoutes(page: Page) {
+  const toggle = page.getByRole('button', { name: 'Routing details', exact: true });
+  if (await toggle.isVisible()) await toggle.click();
+  const panel = page.getByRole('complementary', { name: 'Routing details' });
+  const summary = panel.getByText('Model options', { exact: true });
+  if (!await summary.evaluate((element) => element.closest('details')?.open)) await summary.click();
+  await panel.getByLabel('Model A').selectOption(MOCK_CHAT_ROUTES[0]!.id);
+  await panel.getByLabel('Model B').selectOption(MOCK_CHAT_ROUTES[1]!.id);
+  const close = panel.getByRole('button', { name: 'Close routing details' });
+  if (await close.isVisible()) await close.click();
+}
+
 export interface MockAppOptions {
   hasProviderKey?: boolean;
+  routes?: ServingRoute[];
+  authSession?: typeof MOCK_SESSION;
+  additionalAuthStorageKeys?: string[];
   conversations?: Array<{ id: string; title: string; last_activity_at: string; project_id?: string | null }>;
   messages?: Array<{
     id: string;
@@ -49,6 +71,7 @@ export interface MockAppOptions {
 
 export async function setupAuthenticatedMock(page: Page, options: MockAppOptions = {}) {
   const hasKey = options.hasProviderKey ?? true;
+  const routes = options.routes ?? MOCK_CHAT_ROUTES;
   const conversations = options.conversations ?? [
     {
       id: 'c1111111-1111-4111-8111-111111111111',
@@ -97,7 +120,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
   // Inject session into all common Supabase storage keys before page scripts run.
   // Include host-derived local keys so reload keeps the authorized shell without
   // requiring another interactive sign-in.
-  await page.addInitScript((sessionData) => {
+  await page.addInitScript(({ sessionData, additionalKeys }) => {
     const raw = JSON.stringify(sessionData);
     const seedKeys = [
       'sb-mock-auth-token',
@@ -106,6 +129,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
       'sb-127-auth-token',
       'sb-127.0.0.1-auth-token',
       'sb-localhost-auth-token',
+      ...additionalKeys,
     ];
     for (const key of seedKeys) {
       window.localStorage.setItem(key, raw);
@@ -116,7 +140,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
         window.localStorage.setItem(key, raw);
       }
     }
-  }, MOCK_SESSION);
+  }, { sessionData: options.authSession ?? MOCK_SESSION, additionalKeys: options.additionalAuthStorageKeys ?? [] });
 
   // Mock Supabase Auth API
   await page.route('**/auth/v1/user*', async (route) => {
@@ -160,6 +184,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
+            routes,
             providers: [
               {
                 id: 'openrouter',
@@ -182,6 +207,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
+        routes: hasKey ? routes : [],
         providers: [
           {
             id: 'openrouter',
@@ -241,11 +267,15 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
     const filtered = convId
       ? messages.filter((m) => m.conversation_id === convId.replace(/^eq\./, ''))
       : messages;
+    const order = url.searchParams.get('order');
+    const rows = order?.startsWith('created_at.desc')
+      ? [...filtered].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      : filtered;
 
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify(filtered),
+      body: JSON.stringify(rows),
     });
   });
 
@@ -272,7 +302,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ today: 0 }),
+      body: JSON.stringify({ today: 0, thisWeek: 0, thisMonth: 0, allTime: 0, lastMessageCost: 0, messageCount: 0 }),
     });
   });
 
@@ -298,19 +328,21 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
   });
 
   // Mock User Preferences REST API (Wave 2)
+  let savedPreferences = {
+    user_id: MOCK_USER.id,
+    preferences: {
+      routingProfile: 'balanced',
+      theme: 'dark',
+      webSearchEnabled: false,
+    },
+    updated_at: '2026-11-15T00:00:00Z',
+  };
   await page.route('**/rest/v1/user_preferences*', async (route) => {
+    if (route.request().method() === 'POST') savedPreferences = route.request().postDataJSON();
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({
-        user_id: MOCK_USER.id,
-        preferences: {
-          routingProfile: 'balanced',
-          theme: 'dark',
-          webSearchEnabled: false,
-        },
-        updated_at: new Date().toISOString(),
-      }),
+      body: JSON.stringify(savedPreferences),
     });
   });
 

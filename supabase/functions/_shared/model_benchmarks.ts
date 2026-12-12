@@ -2,7 +2,7 @@
 // Single source of truth for model intelligence scores, rankings, and peer tier bands.
 // Used by the Prismatix Router for deterministic Auto and Manual Debate Mode pairing.
 
-import { MODEL_TARIFF, type TariffEntry } from './model_tariff.ts';
+import { isLegacyPriceStale, isPriceExpired, MODEL_TARIFF, type TariffEntry } from './model_tariff.ts';
 
 export const BENCHMARK_REGISTRY_VERSION = '2026-10-19-v1' as const;
 
@@ -324,6 +324,18 @@ export function calculateBlendedCostPer1M(
   return (inRate + 2 * outRate) / 3;
 }
 
+// A debate preflight prices every potential fallback, including alternatives
+// that may never be dispatched. Never offer an expired or manual-only rate.
+export function isEligibleDebatePeer(
+  modelTier: string,
+  tariffMap: Record<string, TariffEntry> = MODEL_TARIFF,
+  now: Date = new Date(),
+): boolean {
+  const price = tariffMap[modelTier];
+  return !!price && price.isEligibleForAutoRouting !== false &&
+    !isPriceExpired(price, now) && !isLegacyPriceStale(price, now);
+}
+
 export interface ResolvePeerChallengersParams {
   primaryModel: string;
   count?: number;
@@ -359,8 +371,10 @@ export function resolvePeerChallengers(
   const primaryScore = primaryMeta.benchmarkScore;
   const primaryFamily = primaryMeta.family;
 
-  // Collect all catalog models with benchmark metadata
-  const allEntries = Object.values(MODEL_BENCHMARKS);
+  const now = new Date();
+  const allEntries = Object.values(MODEL_BENCHMARKS).filter(({ modelTier }) =>
+    isEligibleDebatePeer(modelTier, tariffMap, now)
+  );
 
   // Helper to score cost
   const getCost = (tier: string) => calculateBlendedCostPer1M(tier, tariffMap);

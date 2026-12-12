@@ -36,22 +36,14 @@ export type RouterModel =
   | 'gemini-2.5-flash'
   | 'gemini-3.1-pro';
 
-export type RouterProvider =
-  | 'opencode'
-  | 'openrouter'
-  | 'anthropic'
-  | 'openai'
-  | 'google'
-  | 'nvidia'
-  | 'deepinfra'
-  | 'brave'
-  | 'other';
+export type RouterProvider = import('../supabase/functions/_shared/provider_registry').ProviderId | 'other';
 
 export type ProviderKeyStatus =
   | 'not_configured'
   | 'enabled'
   | 'disabled'
   | 'invalid_revoked'
+  | 'restricted'
   | 'unavailable'
   | 'unknown';
 
@@ -60,17 +52,23 @@ export interface ProviderState {
   id: import('../supabase/functions/_shared/provider_registry').ProviderId;
   label: string;
   enabled: boolean;
+  userEnabled?: boolean;
   hasKey: boolean;
   keyLast4: string | null;
   offeredByDefault: boolean;
   defaultProvider: boolean;
   status?: ProviderKeyStatus;
   statusMessage?: string;
+  inventoryStatus?: import('../supabase/functions/_shared/serving_routes.ts').InventoryStatus | 'not_configured';
+  lastSuccessfulRefresh?: string | null;
+  availableModelCount?: number;
+  qualifiedModelCount?: number;
 }
 
 export interface ProviderSettingsPayload {
   providers: ProviderState[];
-  defaultProvider: import('../supabase/functions/_shared/provider_registry').ProviderId;
+  defaultProvider: import('../supabase/functions/_shared/provider_registry').ProviderId | null;
+  routes: import('../supabase/functions/_shared/serving_routes.ts').ServingRoute[];
 }
 
 export type RouteRole =
@@ -142,6 +140,18 @@ export interface MessageCost {
   promptTokens?: number;
   completionTokens?: number;
   durationMs?: number;
+  /**
+   * Provenance of the component costs/tokens. A settled total with
+   * `unavailable` means the breakdown was not recorded; the token fields must
+   * not be presented as confirmed usage. Absent on legacy live messages.
+   */
+  breakdownSource?: 'confirmed' | 'estimated' | 'unavailable';
+  /** Authoritative ledger components, present only when `confirmed`. */
+  breakdown?: {
+    inputUsd: number;
+    outputUsd: number;
+    thinkingUsd: number;
+  };
 }
 
 export interface Message {
@@ -151,6 +161,10 @@ export interface Message {
   content: string | unknown[]; // Supports multimodal content
   timestamp: number;
   model?: RouterModel;
+  /** Raw router model id unknown to this client; never use it for price lookup. */
+  reportedModel?: string;
+  /** Route selection rationale retained without asserting an unknown model tier. */
+  routeRationale?: string;
   provider?: RouterProvider;
   modelId?: string;
   modelOverride?: string;
@@ -184,10 +198,13 @@ export interface Message {
     snippet: string;
   }>;
   comparisonResults?: {
-    modelA: { model: RouterModel; content: string; cost?: number; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean };
-    modelB: { model: RouterModel; content: string; cost?: number; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean };
+    modelA: { model: string; content: string; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
+    modelB: { model: string; content: string; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
     preferred?: 'A' | 'B';
+    preferencePending?: boolean;
   };
+  compareGroupId?: string;
+  compareGroupChild?: 'A' | 'B';
   metadata?: Record<string, unknown>;
 }
 

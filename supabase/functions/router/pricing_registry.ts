@@ -4,6 +4,7 @@ import {
   MODEL_TARIFF,
   MODEL_TARIFF_VERSION,
   isPriceExpired,
+  isLegacyPriceStale,
 } from '../_shared/model_tariff.ts';
 
 export {
@@ -31,6 +32,7 @@ export interface ModelPricing {
   isEstimated: boolean;
   isUnknown?: boolean;
   isExpired?: boolean;
+  isStale?: boolean;
   effectiveFrom?: string;
   effectiveTo?: string;
   isEligibleForAutoRouting?: boolean;
@@ -60,16 +62,40 @@ export const PRICING_REGISTRY: Record<string, ModelPricing> =
 // Go subscription usage has different rates from Zen pay-as-you-go. Use peak
 // rates for admission and accounting so off-peak usage is never underestimated.
 const GO_RATES: Record<string, [number, number]> = {
-  'deepseek-v4-flash': [0.30, 1.20],
   'deepseek-v4-pro': [1.32, 3.96],
   'deepseek-v4-1-flash': [0.30, 1.20],
-  'glm-5.3-flash': [0.15, 0.50],
-  'qwen-3.8-flash': [0.15, 0.47],
-  'mimo-2.6-flash': [0.14, 0.28],
+};
+
+// Audited separately at https://opencode.ai/inference/go/v1/models.
+// Paid MiMo remains available here after its Zen price expired.
+const goFlashAudit = {
+  asOfDate: '2026-12-11',
+  effectiveTo: '2027-02-09', // Require a new audit after 60 days.
+  sourceRef: 'https://opencode.ai/inference/go/v1/models',
+  isEstimated: true,
+  isEligibleForAutoRouting: true,
+};
+const GO_FLASH_RATES: Record<string, ModelPricing> = {
+  'glm-5.3-flash': {
+    ...goFlashAudit,
+    inputRatePer1M: 0.15, outputRatePer1M: 0.50, cachedReadRatePer1M: 0.03,
+  },
+  'qwen-3.8-flash': {
+    ...goFlashAudit,
+    inputRatePer1M: 0.15, outputRatePer1M: 0.47, cachedReadRatePer1M: 0.016, cachedWriteRatePer1M: 0.20,
+  },
+  'mimo-2.6-flash': {
+    ...goFlashAudit,
+    inputRatePer1M: 0.14,
+    outputRatePer1M: 0.28,
+    cachedReadRatePer1M: 0.0028,
+    isEligibleForAutoRouting: false,
+  },
 };
 let useGoPricing = false;
 export function configureOpenCodePricing(baseUrl: string): void {
-  useGoPricing = baseUrl.replace(/\/$/, '') === 'https://opencode.ai/zen/go/v1';
+  const base = baseUrl.replace(/\/$/, '');
+  useGoPricing = base === 'https://opencode.ai/zen/go/v1' || base === 'https://opencode.ai/inference/go/v1';
 }
 
 
@@ -79,7 +105,12 @@ export function configureOpenCodePricing(baseUrl: string): void {
  * routing is strictly forbidden and no live rate is ever returned.
  */
 export function getPricingForModel(model: string, now: Date = new Date(), goPricing = useGoPricing): ModelPricing {
-  const existing = PRICING_REGISTRY[model];
+  const registry = goPricing && Object.prototype.hasOwnProperty.call(GO_FLASH_RATES, model)
+    ? GO_FLASH_RATES
+    : PRICING_REGISTRY;
+  const existing = Object.prototype.hasOwnProperty.call(registry, model)
+    ? registry[model]
+    : undefined;
   if (existing) {
     if (isPriceExpired(existing, now)) {
       // Expired price: same fail-closed posture as an unknown model, plus an
@@ -92,6 +123,18 @@ export function getPricingForModel(model: string, now: Date = new Date(), goPric
         isEstimated: true,
         isUnknown: true,
         isExpired: true,
+        isEligibleForAutoRouting: false,
+      };
+    }
+    if (isLegacyPriceStale(existing, now)) {
+      return {
+        inputRatePer1M: 0.0,
+        outputRatePer1M: 0.0,
+        asOfDate: 'stale',
+        sourceRef: 'stale-fail-closed',
+        isEstimated: true,
+        isUnknown: true,
+        isStale: true,
         isEligibleForAutoRouting: false,
       };
     }

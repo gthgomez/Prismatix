@@ -57,7 +57,7 @@ test('normal mocked sign-in downloads chat only after authentication', async ({ 
   await page.route('**/functions/v1/provider-settings*', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
-    body: JSON.stringify({ providers: [], defaultProvider: 'openrouter' }),
+    body: JSON.stringify({ providers: [], routes: [], defaultProvider: null }),
   }));
   await page.route('**/rest/v1/**', async (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
   await page.goto('/');
@@ -72,7 +72,7 @@ test('normal mocked sign-in downloads chat only after authentication', async ({ 
 test('reset deep link remains on reset UI without loading chat code', async ({ page }, testInfo) => {
   const assets = await watchScriptResponses(page, testInfo.project.use.baseURL);
   await page.goto('/reset-password?type=recovery');
-  await expect(page.getByRole('heading', { name: 'Reset Password' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Reset your password' })).toBeVisible();
   await expect(page.getByRole('alert')).toContainText(/invalid or expired/i);
   expect(assets.some((item) => /ChatInterface/i.test(item.url))).toBe(false);
 });

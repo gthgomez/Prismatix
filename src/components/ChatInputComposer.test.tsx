@@ -53,6 +53,7 @@ describe('ChatInputComposer', () => {
     currentModel: 'gemini-3.8-flash' as const,
     debateSelection: 'off' as const,
     enabledProviders: new Set(['opencode' as const]),
+    routes: [],
     preferences: {
       favoriteModels: ['gemini-3.8-flash' as const],
       hiddenModels: [],
@@ -102,6 +103,25 @@ describe('ChatInputComposer', () => {
     const sendBtn = container.querySelector<HTMLButtonElement>('.send-button')!;
     expect(sendBtn.disabled).toBe(true);
     expect(sendBtn.getAttribute('aria-label')).toBe(SEND_BLOCKED_TITLES.empty);
+  });
+
+  it('explains that a saved disabled provider needs enabling in settings', () => {
+    const onOpenProviderSettings = vi.fn();
+    root = render(
+      <ChatInputComposer
+        {...defaultProps}
+        providerSetupBlocked
+        providerSetupNeedsEnable
+        onOpenProviderSettings={onOpenProviderSettings}
+      />,
+    );
+
+    const status = container.querySelector('.provider-setup-composer-status');
+    expect(status?.textContent).toContain('Sending is paused. Enable a provider in Provider Settings to send. Your draft stays here.');
+    const settingsButton = status?.querySelector<HTMLButtonElement>('button');
+    expect(settingsButton?.textContent).toBe('Provider Settings');
+    act(() => settingsButton?.click());
+    expect(onOpenProviderSettings).toHaveBeenCalledOnce();
   });
 
   it('shows stop button and streaming status during active generation', () => {

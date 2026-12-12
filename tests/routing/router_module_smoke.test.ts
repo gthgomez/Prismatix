@@ -29,7 +29,7 @@ describe('Router Production Module Graph & Smoke Tests', () => {
     expect(final.finalUsd).toBeGreaterThan(0);
     expect(final.hasUnknownRate).toBe(false);
 
-    const breakdown = calculateCostBreakdown('deepseek-v4-flash', {
+    const breakdown = calculateCostBreakdown('deepseek-v4-1-flash', {
       promptTokens: 1000,
       completionTokens: 200,
       reasoningTokens: 0,
@@ -44,7 +44,7 @@ describe('Router Production Module Graph & Smoke Tests', () => {
     expect(isDeepSeekOffPeak(peakDate)).toBe(false);
 
     const peakCost = calculateEstimatedCostUsd(
-      'deepseek-v4-flash',
+      'deepseek-v4-1-flash',
       1_000_000,
       1_000_000,
       1_000_000,
@@ -52,8 +52,8 @@ describe('Router Production Module Graph & Smoke Tests', () => {
       0,
       peakDate,
     );
-    // Peak rate: $0.44 input + $1.32 output = $1.76
-    expect(peakCost.costUsd).toBeCloseTo(1.76, 3);
+    // Peak rate: $0.30 input + $1.20 output = $1.50
+    expect(peakCost.costUsd).toBeCloseTo(1.50, 3);
     expect(peakCost.isOffPeak).toBe(false);
 
     // Off-peak date: Wednesday 12:00 UTC — outside both peak windows
@@ -62,7 +62,7 @@ describe('Router Production Module Graph & Smoke Tests', () => {
     expect(isDeepSeekOffPeak(offPeakDate)).toBe(true);
 
     const offPeakCost = calculateEstimatedCostUsd(
-      'deepseek-v4-flash',
+      'deepseek-v4-1-flash',
       1_000_000,
       1_000_000,
       1_000_000,
@@ -70,13 +70,13 @@ describe('Router Production Module Graph & Smoke Tests', () => {
       0,
       offPeakDate,
     );
-    // Off-peak rate: $0.22 input + $0.66 output = $0.88
-    expect(offPeakCost.costUsd).toBeCloseTo(0.88, 3);
+    // Off-peak rate: $0.15 input + $0.60 output = $0.75
+    expect(offPeakCost.costUsd).toBeCloseTo(0.75, 3);
     expect(offPeakCost.isOffPeak).toBe(true);
   });
 
   it('calculates long-context cached write rate doubling on GPT-5.6 Sol', () => {
-    // Base context (<= 272k): cached write is $6.25/M
+    // Base context (<= 272k): cached write is $5/M
     const baseCost = calculateEstimatedCostUsd(
       'gpt-5.6-sol',
       100_000,
@@ -85,11 +85,9 @@ describe('Router Production Module Graph & Smoke Tests', () => {
       0,
       100_000, // 100k cached write
     );
-    // Uncached input (100k): $0.50, Output (1k): $0.03, Cached write (100k * $6.25/M): $0.625
-    // Total = $0.50 + $0.03 + $0.625 = $1.155
-    expect(baseCost.breakdown?.cachedWriteCost).toBeCloseTo(0.625, 4);
+    expect(baseCost.breakdown?.cachedWriteCost).toBeCloseTo(0.50, 4);
 
-    // Long context (> 272k): cached write doubles to $12.50/M
+    // Long context (> 272k): cached write doubles to $10/M
     const longCost = calculateEstimatedCostUsd(
       'gpt-5.6-sol',
       300_000,
@@ -98,9 +96,9 @@ describe('Router Production Module Graph & Smoke Tests', () => {
       0,
       300_000, // 300k cached write
     );
-    // Cached write (300k * $12.50/M): $3.75
+    // Cached write (300k * $10/M): $3.00
     expect(longCost.isLongContext).toBe(true);
-    expect(longCost.breakdown?.cachedWriteCost).toBeCloseTo(3.75, 3);
+    expect(longCost.breakdown?.cachedWriteCost).toBeCloseTo(3.00, 3);
   });
 
   it('verifies OpenAI Responses adapter builds structured messages for text-only and multimodal', async () => {

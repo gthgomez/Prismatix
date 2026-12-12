@@ -11,6 +11,8 @@ import type { ReactNode } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { User } from '@supabase/supabase-js';
+import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { servingRouteFixture } from '../../tests/helpers/serving-route-fixtures.ts';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -25,7 +27,7 @@ vi.mock('../services/conversationService', async (importOriginal) => {
   return {
     ...actual,
     listConversations: vi.fn(async () => [
-      { id: 'conv-1', title: 'First Conversation', updated_at: '2026-10-01T00:00:00Z', created_at: '2026-10-01T00:00:00Z' },
+      { id: 'conv-1', title: 'First Conversation', lastActivityAt: '2026-10-01T00:00:00Z', projectId: null },
     ]),
     loadConversation: vi.fn(async () => []),
     signAttachment: vi.fn(async () => null),
@@ -42,6 +44,7 @@ vi.mock('../smartFetch', async (importOriginal) => {
 });
 
 const providerPlugins = vi.hoisted(() => ({
+  routes: [] as ServingRoute[],
   providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }],
   defaultProvider: 'openrouter',
   enabledProviders: new Set(['openrouter']),
@@ -50,13 +53,15 @@ const providerPlugins = vi.hoisted(() => ({
   verificationStatus: 'verified',
   verificationLoading: false,
   verifyEnabledProviders: vi.fn(async () => true),
+  validateKey: vi.fn(async () => ({ provider: 'openrouter', status: 'unknown', clientAccountGeneration: 0 })),
   invalidateVerification: vi.fn(),
   loading: false,
   error: null,
   refresh: vi.fn(async () => {}),
   setEnabled: vi.fn(async () => true),
-  setKey: vi.fn(async () => true),
+  setKey: vi.fn(async () => ({ saved: true, verified: true, inventoryStatus: 'verified', availableModelCount: 1, qualifiedModelCount: 1 })),
   removeKey: vi.fn(async () => true),
+  refreshInventory: vi.fn(async () => true),
   setDefault: vi.fn(async () => true),
 }));
 
@@ -66,6 +71,8 @@ vi.mock('../hooks/useProviderPlugins', () => ({
 
 import { ChatInterface } from './ChatInterface';
 import { askPrismatix } from '../smartFetch';
+import { loadConversation } from '../services/conversationService';
+import { getFinanceStore } from '../services/financeTracker';
 
 const TEST_USER = {
   id: 'user-1111-2222-3333-444444444444',
@@ -85,6 +92,11 @@ function flushPromises() {
   return new Promise((resolve) => setTimeout(resolve, 30));
 }
 
+function setTextareaValue(input: HTMLTextAreaElement, value: string): void {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function createSseStream(textChunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
@@ -99,12 +111,67 @@ function createSseStream(textChunks: string[]): ReadableStream<Uint8Array> {
   });
 }
 
+function createSettledReceiptStream(text: string, settledUsd: number): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const events = [
+    { type: 'content_block_delta', delta: { text } },
+    {
+      type: 'receipt',
+      executionId: 'exec-unreported-model',
+      status: 'completed',
+      terminalOutcome: 'ok',
+      settlement: { state: 'settled', committedUsd: settledUsd, pendingCalls: 0 },
+      transcript: { saved: true },
+      calls: [{ stage: 'baseline', participant: 'openrouter', attemptNumber: 1, servedModel: null, costStatus: 'settled', totalCost: settledUsd }],
+    },
+  ];
+  return new ReadableStream({
+    start(controller) {
+      for (const event of events) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+}
+
+function createInterruptedSettledReceiptStream(text: string, settledUsd: number): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const events = [
+    { type: 'content_block_delta', delta: { text } },
+    {
+      type: 'receipt',
+      executionId: 'exec-interrupted-settled-zero',
+      status: 'started',
+      terminalOutcome: 'upstream_interrupted',
+      settlement: { state: 'settled', committedUsd: settledUsd, pendingCalls: 0 },
+      transcript: { saved: false },
+      calls: [{ stage: 'baseline', participant: 'openrouter', attemptNumber: 1, servedModel: null, costStatus: 'settled', totalCost: settledUsd }],
+    },
+  ];
+  return new ReadableStream({
+    start(controller) {
+      for (const event of events) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      // Deliberately close without [DONE]: the receipt is settled, while the
+      // stream outcome must remain interrupted.
+      controller.close();
+    },
+  });
+}
+
 describe('ChatInterface End-to-End Integration Flow', () => {
   let host: HTMLDivElement;
   let root: Root | null = null;
 
   beforeEach(() => {
     localStorage.clear();
+    providerPlugins.routes = [servingRouteFixture('openrouter', 'google/gemini-3.8-flash')];
+    providerPlugins.providers = [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }];
+    providerPlugins.isConfigured = true;
+    providerPlugins.isVerified = true;
+    providerPlugins.verificationStatus = 'verified';
+    providerPlugins.validateKey = vi.fn(async () => ({ provider: 'openrouter', status: 'unknown', clientAccountGeneration: 0 }));
+    providerPlugins.setKey = vi.fn(async () => ({ saved: true, verified: false, inventoryStatus: 'unverified', availableModelCount: 0, qualifiedModelCount: 0 }));
+    providerPlugins.verifyEnabledProviders = vi.fn(async () => true);
     host = document.createElement('div');
     document.body.appendChild(host);
   });
@@ -131,6 +198,44 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     act(() => host.querySelector<HTMLButtonElement>('.auto-mode-btn')!.click());
     expect(selector.textContent).toContain('Auto routing');
     expect(selector.textContent).not.toContain('Manual');
+  });
+
+  it('recovers first-run OpenRouter without requiring unsupported providers to verify', async () => {
+    providerPlugins.routes = [];
+    providerPlugins.isConfigured = false;
+    providerPlugins.isVerified = false;
+    providerPlugins.verificationStatus = 'unverified';
+    providerPlugins.providers = [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: false, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }];
+    providerPlugins.validateKey = vi.fn(async () => ({ provider: 'openrouter', status: 'unknown', clientAccountGeneration: 0 }));
+    providerPlugins.setKey = vi.fn(async () => ({ saved: true, verified: false, inventoryStatus: 'unverified', availableModelCount: 0, qualifiedModelCount: 0 }));
+    providerPlugins.verifyEnabledProviders = vi.fn(async () => true);
+
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const keyInput = host.querySelector<HTMLInputElement>('#first-run-openrouter-key')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(keyInput, 'sk-unverified-synthetic-key');
+      keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('.first-run-submit')!.click());
+    await act(async () => { await flushPromises(); });
+    const verifyButton = Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Verify provider keys')!;
+    expect(verifyButton).toBeTruthy();
+    act(() => verifyButton.click());
+    await act(async () => { await flushPromises(); });
+
+    expect(providerPlugins.verifyEnabledProviders).toHaveBeenCalledWith('openrouter');
+  });
+
+  it('does not describe an inconclusive provider check as never checked', async () => {
+    Object.assign(providerPlugins.providers[0]!, { status: 'unknown' });
+    providerPlugins.isVerified = false;
+    providerPlugins.verificationStatus = 'unverified';
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+
+    expect(host.querySelector('.arctic-provider-unknown-status')?.textContent).toContain('checks need attention');
+    expect(host.querySelector('.arctic-provider-unknown-status')?.textContent).not.toContain('not been checked');
   });
 
   afterEach(() => {
@@ -278,6 +383,157 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     act(() => host.querySelector<HTMLButtonElement>('.conversation-new-button')!.click());
     expect(host.querySelector('textarea')).toBe(originalInput);
     expect(host.querySelector('.prompt-starters-section')).not.toBeNull();
+  });
+
+  it('keeps the selection and settled amount when the router omits model identity', async () => {
+    vi.mocked(askPrismatix).mockResolvedValue({
+      executionId: 'exec-unreported-model',
+      model: undefined,
+      provider: 'openrouter',
+      complexityScore: 50,
+      costEstimateUsd: undefined,
+      stream: createSettledReceiptStream('Answer without a model header.', 0.023),
+    });
+
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const selector = host.querySelector<HTMLButtonElement>('.model-indicator-button')!;
+    const selectionBefore = selector.textContent;
+    const input = host.querySelector<HTMLTextAreaElement>('textarea')!;
+    act(() => setTextareaValue(input, 'Which model answered?'));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('.send-button')!.click();
+      await flushPromises();
+      await flushPromises();
+    });
+
+    expect(selector.textContent).toBe(selectionBefore);
+    expect(host.querySelector('.message-assistant .message-model-pill')).toBeNull();
+    expect(host.querySelector('.cost-estimator')?.textContent).toContain('The router did not report the model');
+    expect(host.querySelector('.cost-estimator')?.textContent).toContain('$0.0230');
+    expect(host.querySelector('.cost-estimator')?.textContent).not.toContain('$0.0000');
+  });
+
+  it('shows an unknown server-reported model id without applying a catalog price', async () => {
+    vi.mocked(askPrismatix).mockResolvedValue({
+      executionId: 'exec-newer-model',
+      model: undefined,
+      reportedModel: 'gemini-4.2-flash',
+      provider: 'openrouter',
+      complexityScore: 50,
+      stream: createSettledReceiptStream('Answer from a newer model.', 0.031),
+    });
+
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea')!;
+    act(() => setTextareaValue(input, 'Which new model answered?'));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('.send-button')!.click();
+      await flushPromises();
+      await flushPromises();
+    });
+
+    const modelPill = host.querySelector<HTMLButtonElement>('.message-assistant .message-model-pill');
+    expect(modelPill?.textContent).toContain('Unrecognized model: gemini-4.2-flash');
+    act(() => modelPill?.click());
+    expect(host.querySelector('.message-assistant .metadata-popover')?.textContent).toContain('Server model IDgemini-4.2-flash');
+    expect(host.querySelector('.cost-estimator')?.textContent).toContain('gemini-4.2-flash');
+    expect(host.querySelector('.cost-estimator')?.textContent).toContain('$0.0310');
+  });
+
+  it('retains and records a settled zero receipt when an unreported-model stream is interrupted', async () => {
+    vi.mocked(askPrismatix).mockResolvedValue({
+      executionId: 'exec-interrupted-settled-zero',
+      model: undefined,
+      provider: 'openrouter',
+      complexityScore: 50,
+      stream: createInterruptedSettledReceiptStream('Partial answer before disconnect.', 0),
+    });
+
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea')!;
+    act(() => setTextareaValue(input, 'Keep the confirmed zero receipt'));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('.send-button')!.click();
+      await flushPromises();
+      await flushPromises();
+    });
+
+    const estimator = host.querySelector('.cost-estimator')!;
+    expect(estimator.textContent).toContain('Confirmed receipt');
+    expect(estimator.textContent).toContain('$0.0000');
+    expect(host.querySelector('.stream-outcome')?.textContent).toContain('Connection closed prematurely');
+    expect(host.querySelector('.stream-outcome')?.textContent).toContain('Settlement: settled');
+    expect(getFinanceStore(TEST_USER.id).history).toContainEqual(expect.objectContaining({
+      model: 'Unreported model',
+      cost: 0,
+      costStatus: 'settled',
+      executionId: 'exec-interrupted-settled-zero',
+    }));
+  });
+
+  it('records a confirmed zero when an unreported-model stream completes', async () => {
+    vi.mocked(askPrismatix).mockResolvedValue({
+      executionId: 'exec-unreported-model',
+      model: undefined,
+      provider: 'openrouter',
+      complexityScore: 50,
+      stream: createSettledReceiptStream('Completed at zero cost.', 0),
+    });
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea')!;
+    act(() => setTextareaValue(input, 'Keep the completed zero receipt'));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('.send-button')!.click();
+      await flushPromises();
+      await flushPromises();
+    });
+    expect(host.querySelector('.cost-estimator')?.textContent).toContain('Confirmed receipt');
+    expect(getFinanceStore(TEST_USER.id).history).toContainEqual(expect.objectContaining({
+      model: 'Unreported model',
+      cost: 0,
+      costStatus: 'settled',
+      executionId: 'exec-unreported-model',
+    }));
+  });
+
+  it('rehydrates unknown model identity and rationale without assigning a route model tier', async () => {
+    vi.mocked(loadConversation).mockResolvedValueOnce([{
+      id: 'assistant-unrecognized-model',
+      role: 'assistant',
+      content: 'Persisted answer from a newer model',
+      createdAt: '2026-11-20T00:01:00Z',
+      attachments: [],
+      modelUsed: 'gemini-4.2-flash',
+      executionId: 'exec-unrecognized-model-history',
+      tokenCount: 50,
+      provenance: {
+        modelId: 'gemini-4.2-flash',
+        reportedModel: 'gemini-4.2-flash',
+        routeRationale: 'code_detected',
+      },
+    }]);
+
+    root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+    await act(async () => { await flushPromises(); });
+    const conversation = host.querySelector<HTMLButtonElement>('.conversation-item-button')!;
+    await act(async () => {
+      conversation.click();
+      await flushPromises();
+      await flushPromises();
+    });
+
+    const modelPill = host.querySelector<HTMLButtonElement>('.message-assistant .message-model-pill');
+    expect(modelPill?.textContent).toContain('Unrecognized model: gemini-4.2-flash');
+    act(() => modelPill?.click());
+    const metadata = host.querySelector('.message-assistant .metadata-popover')!;
+    expect(metadata.textContent).toContain('Server model IDgemini-4.2-flash');
+    expect(metadata.textContent).toContain('Router rationalecode_detected');
+    expect(metadata.querySelector('.route-explanation')).toBeNull();
+    expect(metadata.textContent).not.toContain('gemini-3.8-flash');
   });
 
   it('resets conversation state cleanly when clicking New Chat', async () => {

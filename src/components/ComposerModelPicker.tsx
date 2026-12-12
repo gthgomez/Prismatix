@@ -19,16 +19,19 @@ import {
 import { useModelCatalogFilter } from '../hooks/useModelCatalogFilter';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import type { DebateSelection } from '../debateMode';
+import { supportsFlashThinking, type ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { filterAccountRoutes, isPinnedRoute, routeRates } from './accountRouteDisplay';
 
 export interface ComposerModelPickerProps {
   currentModel: RouterModel;
-  manualModelOverride: RouterModel | null;
+  manualModelOverride: string | null;
+  routes?: ServingRoute[];
   enabledProviders: ReadonlySet<ProviderId>;
   preferences: ModelPickerPreferencesHook;
   inputRef?: React.RefObject<HTMLTextAreaElement>;
   geminiFlashThinkingLevel?: GeminiFlashThinkingLevel;
   debateSelection?: DebateSelection;
-  onModelSelect: (model: RouterModel) => void;
+  onModelSelect: (model: string) => void;
   onClearOverride: () => void;
   onGeminiThinkingChange?: (level: GeminiFlashThinkingLevel) => void;
   onOpenProviderSettings: () => void;
@@ -38,6 +41,7 @@ export interface ComposerModelPickerProps {
 export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   currentModel,
   manualModelOverride,
+  routes: accountRoutes,
   enabledProviders,
   preferences,
   inputRef,
@@ -49,15 +53,17 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   onOpenProviderSettings,
   disabled = false,
 }) => {
+  const accountCatalog = accountRoutes !== undefined;
+  const routes = accountRoutes ?? [];
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [popoverCoords, setPopoverCoords] = useState<{ bottom: number; left: number; width: number } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDialogElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const listboxId = useId();
+  const dialogId = useId();
 
   const {
     favoriteModels,
@@ -73,6 +79,11 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     activeProviderFilter === 'all' || enabledProviders.has(activeProviderFilter)
       ? activeProviderFilter
       : 'all';
+
+  const query = searchQuery.trim().toLowerCase();
+  const matchingRoutes = filterAccountRoutes(routes, query, hiddenModels)
+    .filter((route) => effectiveProviderFilter === 'all' || effectiveProviderFilter === route.provider)
+    .sort((a, b) => Number(isPinnedRoute(b, favoriteModels)) - Number(isPinnedRoute(a, favoriteModels)));
 
   const {
     filteredModels,
@@ -92,7 +103,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     const rect = triggerRef.current.getBoundingClientRect();
     setPopoverCoords({
       bottom: window.innerHeight - rect.top + 8,
-      left: Math.max(12, Math.min(rect.left, window.innerWidth - 380)),
+      left: Math.max(12, Math.min(rect.left, window.innerWidth - 392)),
       width: Math.min(380, window.innerWidth - 24),
     });
   };
@@ -102,17 +113,16 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     // On mobile devices, blur active textarea to prevent virtual keyboard from pushing/obscuring popover
     if (typeof window !== 'undefined' && window.innerWidth <= 768) {
       inputRef?.current?.blur();
-      if (document.activeElement instanceof HTMLElement) {
-        document.activeElement.blur();
-      }
     }
     updatePosition();
     setIsOpen(true);
   };
 
   const handleClose = () => {
+    popoverRef.current?.close();
     setIsOpen(false);
     setSearchQuery('');
+    triggerRef.current?.focus({ preventScroll: true });
   };
 
   // Keep popover positioned on scroll/resize and textarea resizing
@@ -139,49 +149,21 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     };
   }, [isOpen]);
 
-  // Focus search input when popover opens
+  // Use the browser's modal focus boundary, including when switching to settings.
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => searchInputRef.current?.focus(), 50);
-    }
+    const dialog = popoverRef.current;
+    if (!isOpen || !dialog) return;
+    dialog.showModal();
+    if (window.innerWidth > 768) searchInputRef.current?.focus();
+    return () => dialog.close();
   }, [isOpen]);
 
-  // Click outside and escape handling
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        popoverRef.current &&
-        !popoverRef.current.contains(target) &&
-        triggerRef.current &&
-        !triggerRef.current.contains(target)
-      ) {
-        handleClose();
-      }
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        handleClose();
-        triggerRef.current?.focus();
-      }
-    };
-
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isOpen]);
-
-  const activeEntry = getCatalogEntry(manualModelOverride ?? currentModel);
-  // Flash thinking level applies only when a Gemini Flash family model is selected
+  const activeRoute = routes.find((route) => route.id === manualModelOverride);
+  const activeEntry = getCatalogEntry(activeRoute?.canonicalId ?? manualModelOverride ?? currentModel);
   const activeModelId = manualModelOverride ?? currentModel;
-  const isGeminiFlashModel =
-    activeModelId.startsWith('gemini-') && activeModelId.includes('flash');
+  const isGeminiFlashModel = accountCatalog
+    ? supportsFlashThinking(activeRoute)
+    : activeModelId.startsWith('gemini-') && activeModelId.includes('flash');
 
   // Available provider tabs: 'all' + enabled providers that have models
   const providerTabs = useMemo(() => {
@@ -228,7 +210,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           </span>
           <div className='composer-model-details'>
             <div className='composer-model-title-row'>
-              <span className='composer-model-name' style={{ color: config.color }}>
+              <span className='composer-model-name'>
                 {config.shortName}
               </span>
               {viaOpenRouter && (
@@ -257,14 +239,36 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   };
 
   const popoverContent = isOpen && (
-    <div
+    <dialog
       ref={popoverRef}
+      id={dialogId}
       className='composer-model-popover glass-surface'
       data-glass-variant='floating'
       data-glass-mode='glass'
-      role='dialog'
-      aria-modal='true'
       aria-label='Choose model or routing'
+      onCancel={(event) => { event.preventDefault(); handleClose(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) handleClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          handleClose();
+          return;
+        }
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+        if (!options.length) return;
+        const index = options.indexOf(event.target as HTMLButtonElement);
+        if (index === -1 && event.target !== searchInputRef.current) return;
+        event.preventDefault();
+        const next = event.key === 'ArrowDown' ? index + 1 : index <= 0 ? options.length - 1 : index - 1;
+        options[next % options.length]?.focus();
+      }}
       style={
         popoverCoords
           ? ({
@@ -276,13 +280,16 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       }
     >
       <div className='composer-model-popover-header'>
+        <button type='button' className='composer-model-close' aria-label='Close model picker' onClick={handleClose}>
+          ×
+        </button>
         <div className='composer-model-search-box'>
           <span className='composer-model-search-icon' aria-hidden='true'>🔍</span>
           <input
             ref={searchInputRef}
             type='search'
             className='composer-model-search-input'
-            placeholder='Search models or capabilities...'
+            placeholder='Search models'
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             aria-label='Search models'
@@ -292,36 +299,24 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             <button
               type='button'
               className='composer-model-search-clear'
-              onClick={() => setSearchQuery('')}
+              onClick={() => { setSearchQuery(''); searchInputRef.current?.focus(); }}
               aria-label='Clear search'
             >
               ×
             </button>
           )}
         </div>
-        <button
-          type='button'
-          className='composer-model-settings-link'
-          onClick={() => {
-            handleClose();
-            onOpenProviderSettings();
-          }}
-          title='Configure provider API keys'
-        >
-          ⚙ Providers
-        </button>
       </div>
 
       {/* Provider filter tags */}
-      <div className='composer-model-provider-tabs' role='tablist' aria-label='Filter by provider'>
+      <div className='composer-model-provider-tabs' role='group' aria-label='Filter by provider'>
         {providerTabs.map((tab) => (
           <button
             key={tab.id}
             type='button'
-            role='tab'
-            aria-selected={activeProviderFilter === tab.id}
+            aria-pressed={effectiveProviderFilter === tab.id}
             className={`composer-provider-tab ${
-              activeProviderFilter === tab.id ? 'is-active' : ''
+              effectiveProviderFilter === tab.id ? 'is-active' : ''
             }`}
             onClick={() => setProviderFilter(tab.id)}
           >
@@ -331,17 +326,39 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       </div>
 
       <div
-        id={listboxId}
         className='composer-model-scroll-area'
         role='listbox'
         aria-label='Available models'
       >
+        {matchingRoutes.length > 0 && (
+          <div className='composer-model-section'>
+            <div className='composer-model-section-title'>Verified account routes</div>
+            <div className='composer-model-list'>
+              {matchingRoutes.map((route) => (
+                <button key={route.id} type='button' role='option' aria-selected={manualModelOverride === route.id}
+                  className='composer-model-item-btn composer-account-route'
+                  onClick={() => { onModelSelect(route.id); handleClose(); }}>
+                  <div className='composer-model-details'>
+                    <div className='composer-model-title-row'>
+                      <span className='composer-model-name'>{route.name}</span>
+                      {isPinnedRoute(route, favoriteModels) && <span aria-label='Pinned' role='img'>★</span>}
+                    </div>
+                    <span className='composer-model-desc'>{route.id} · {route.protocol}</span>
+                    <span className='composer-model-rate'>{routeRates(route)}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {/* Smart Auto-Routing Row */}
         {!searchQuery.trim() && (
           <div className='composer-model-section'>
             <div className='composer-model-section-title'>Routing Intelligence</div>
             <button
               type='button'
+              role='option'
+              aria-selected={!manualModelOverride}
               className={`composer-model-item-btn composer-auto-route-card ${
                 !manualModelOverride ? 'is-selected' : ''
               }`}
@@ -357,7 +374,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   <span className='composer-model-auto-badge'>Auto</span>
                 </div>
                 <span className='composer-model-desc'>
-                  Automatically selects the best model per prompt complexity
+                  Selects an eligible model from your connections
                 </span>
               </div>
             </button>
@@ -365,7 +382,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         )}
 
         {/* Pinned / Favorites */}
-        {!searchQuery.trim() && pinnedModels.length > 0 && activeProviderFilter === 'all' && (
+        {!accountCatalog && !searchQuery.trim() && pinnedModels.length > 0 && activeProviderFilter === 'all' && (
           <div className='composer-model-section'>
             <div className='composer-model-section-title'>Quick Access / Pinned</div>
             <div className='composer-model-list'>
@@ -375,7 +392,14 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         )}
 
         {/* Grouped or Filtered Models */}
-        {filteredModels.length === 0 ? (
+        {accountCatalog && matchingRoutes.length === 0 && (
+          <div className='composer-model-empty' role='status'>
+            {query ? 'No connected routes match your search.' : routes.length
+              ? 'No visible models. Search by name or change your provider filter.'
+              : 'Connect a provider in settings to choose a model.'}
+          </div>
+        )}
+        {!accountCatalog && (filteredModels.length === 0 ? (
           <div className='composer-model-empty' role='status'>
             No models match “{searchQuery}”.
           </div>
@@ -394,7 +418,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
               {filteredModels.map((m) => renderModelItem(m, 'filtered'))}
             </div>
           </div>
-        )}
+        ))}
       </div>
 
       <div className='composer-model-popover-footer'>
@@ -409,7 +433,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           Manage Providers &amp; Keys…
         </button>
       </div>
-    </div>
+    </dialog>
   );
 
   return (
@@ -423,10 +447,11 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           onClick={() => (isOpen ? handleClose() : handleOpen())}
           aria-haspopup='dialog'
           aria-expanded={isOpen}
-          aria-controls={listboxId}
+          aria-controls={isOpen ? dialogId : undefined}
           title={
             manualModelOverride
-              ? `Model locked to ${activeEntry.name} (Click to switch)`
+              ? `Model locked to ${activeRoute?.name ?? activeEntry.name} (Click to switch)`
+              : accountCatalog ? 'Automatic routing selects a model when you send.'
               : `Automatic routing active (Currently ${activeEntry.name})`
           }
           disabled={disabled}
@@ -434,11 +459,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           <span className='composer-pill-icon' aria-hidden='true'>
             {manualModelOverride ? activeEntry.icon : '✨'}
           </span>
-          <span
-            className='composer-pill-label'
-            style={{ color: manualModelOverride ? activeEntry.color : undefined }}
-          >
-            {manualModelOverride ? activeEntry.shortName : 'Auto Router'}
+          <span className='composer-pill-label'>
+            {manualModelOverride ? activeRoute?.name ?? activeEntry.shortName : 'Auto Router'}
           </span>
 
           <span className={`composer-pill-badge ${manualModelOverride ? 'manual' : 'auto'}`}>

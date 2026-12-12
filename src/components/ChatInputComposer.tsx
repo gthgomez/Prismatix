@@ -8,6 +8,7 @@ import type { DebateSelection } from '../debateMode';
 import type { ProviderId } from '../providerRegistry';
 import type { PromptStarter, SendBlockedReason, StreamOutcomeState } from './chatTypes';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
+import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
 export type { PromptStarter };
 
 export interface ChatInputComposerProps {
@@ -30,12 +31,13 @@ export interface ChatInputComposerProps {
   onMultipleFiles: (payloads: FileUploadPayload[]) => void;
   onFilePickerReady?: (openPicker: () => void) => void;
   currentModel: RouterModel;
-  manualModelOverride: RouterModel | null;
+  manualModelOverride: string | null;
   debateSelection: DebateSelection;
   enabledProviders: ReadonlySet<ProviderId>;
+  routes: ServingRoute[];
   preferences: ModelPickerPreferencesHook;
   geminiFlashThinkingLevel?: GeminiFlashThinkingLevel;
-  onModelSelect: (model: RouterModel) => void;
+  onModelSelect: (model: string) => void;
   onClearOverride: () => void;
   onGeminiThinkingChange?: (level: GeminiFlashThinkingLevel) => void;
   onOpenProviderSettings: () => void;
@@ -48,6 +50,8 @@ export interface ChatInputComposerProps {
   duplicateNotice: string | null;
   composerValidationView: ComposerSendValidationView | null;
   providerSetupBlocked?: boolean;
+  providerSetupChecking?: boolean;
+  providerSetupNeedsEnable?: boolean;
   providerSetupVerifyAvailable?: boolean;
   onVerifyProviderKeys?: () => void;
   onOpenPromptLibrary?: () => void;
@@ -81,6 +85,7 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   manualModelOverride,
   debateSelection,
   enabledProviders,
+  routes,
   preferences,
   geminiFlashThinkingLevel,
   onModelSelect,
@@ -96,6 +101,8 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   duplicateNotice,
   composerValidationView,
   providerSetupBlocked = false,
+  providerSetupChecking = false,
+  providerSetupNeedsEnable = false,
   providerSetupVerifyAvailable = false,
   onVerifyProviderKeys,
   onOpenPromptLibrary,
@@ -111,13 +118,21 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
         {isSendPending && <div className='send-preflight-status' role='status'>Checking your daily budget before sending. Your draft is held in this tab.</div>}
         {providerSetupBlocked && (
           <div className='provider-setup-composer-status' role='status'>
-            <span>{providerSetupVerifyAvailable ? 'Sending is paused. Verify your saved provider key to continue; your draft stays here.' : 'Sending is paused. Your draft stays here until a provider is connected.'}</span>
-            {providerSetupVerifyAvailable && onVerifyProviderKeys ? (
+            <span>{providerSetupChecking
+              ? 'Checking provider setup — sending will be available in a moment. Your draft stays here.'
+              : providerSetupNeedsEnable
+                ? 'Sending is paused. Enable a provider in Provider Settings to send. Your draft stays here.'
+                : providerSetupVerifyAvailable
+                  ? 'Sending is paused. Verify your saved provider key to continue; your draft stays here.'
+                  : 'Sending is paused. Your draft stays here until a provider is connected.'}</span>
+            {providerSetupChecking ? null : providerSetupNeedsEnable ? (
+              <button type='button' onClick={onOpenProviderSettings}>Provider Settings</button>
+            ) : providerSetupVerifyAvailable && onVerifyProviderKeys ? (
               <button type='button' onClick={onVerifyProviderKeys}>Verify provider keys</button>
             ) : (
               <button type='button' onClick={onOpenProviderSettings}>Connect a provider</button>
             )}
-            {providerSetupVerifyAvailable && <button type='button' className='provider-setup-settings-button' onClick={onOpenProviderSettings}>Provider Settings</button>}
+            {!providerSetupChecking && providerSetupVerifyAvailable && <button type='button' className='provider-setup-settings-button' onClick={onOpenProviderSettings}>Provider Settings</button>}
           </div>
         )}
         <AttachmentPreview
@@ -284,24 +299,23 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
               )}
             </div>
           )}
-        </div>
-
-        {/* Integrated Composer Model & Routing Bar */}
-        <div className='composer-model-bar'>
-          <ComposerModelPicker
-            currentModel={currentModel}
-            manualModelOverride={manualModelOverride}
-            enabledProviders={enabledProviders}
-            preferences={preferences}
-            inputRef={inputRef}
-            geminiFlashThinkingLevel={geminiFlashThinkingLevel}
-            debateSelection={debateSelection}
-            onModelSelect={onModelSelect}
-            onClearOverride={onClearOverride}
-            onGeminiThinkingChange={onGeminiThinkingChange}
-            onOpenProviderSettings={onOpenProviderSettings}
-            disabled={isStreaming || isSendPending}
-          />
+          <div className='composer-model-bar'>
+            <ComposerModelPicker
+              currentModel={currentModel}
+              manualModelOverride={manualModelOverride}
+              enabledProviders={enabledProviders}
+              routes={routes}
+              preferences={preferences}
+              inputRef={inputRef}
+              geminiFlashThinkingLevel={geminiFlashThinkingLevel}
+              debateSelection={debateSelection}
+              onModelSelect={onModelSelect}
+              onClearOverride={onClearOverride}
+              onGeminiThinkingChange={onGeminiThinkingChange}
+              onOpenProviderSettings={onOpenProviderSettings}
+              disabled={isStreaming || isSendPending}
+            />
+          </div>
         </div>
 
         {showPromptStarters && (
