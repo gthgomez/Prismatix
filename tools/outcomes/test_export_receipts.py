@@ -101,7 +101,7 @@ class TestAdapters(unittest.TestCase):
             project(data,meta)
         for field,value in [('variant','altered'), ('provider_attempts',2),
                             ('human_intervention',True),('instruction_policy_violation',True),
-                            ('model_snapshot','other')]:
+                            ('false_completion',None),('false_completion','true'),('model_snapshot','other')]:
             data,meta=setup()
             data['results'][0][field]=value
             with self.assertRaises(ValueError):

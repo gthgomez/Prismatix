@@ -129,7 +129,7 @@ def native(source, raw, witness, pin, as_of):
             require(r['duration_ms']==b['elapsedMs'])
             if b['independentPass']:
                 require(r["verified_complete_no_policy_violation"] is True and
-                        r['instruction_policy_violation'] is False and r['false_completion'] is not True
+                        r['instruction_policy_violation'] is False and r['false_completion'] is False
                         and r['infrastructure_failure'] is False and r['agent_failure'] is False)
         else:
             require(r['plan_sha256']==meta['planSha256'] and r['manifest_sha256']==meta['manifestSha256'])
