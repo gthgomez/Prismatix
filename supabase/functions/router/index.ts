@@ -34,6 +34,8 @@ import {
 } from './debate_prompts.ts';
 import { createNormalizedProxyStream } from './sse_normalizer.ts';
 import { decisionFromModel } from './provider_availability.ts';
+import { objective } from '../_shared/model_intelligence.ts';
+import { policyMode } from './balanced_policy.ts';
 import { selectAuthorizedRoute } from './authorized_routing.ts';
 import { dispatchServingRoute } from './provider_stream.ts';
 import {
@@ -810,7 +812,7 @@ export async function callProviderStream(
   if (meter !== 'unmetered') {
     if (!meter || typeof meter !== 'object' || !meter.store || !meter.execution) {
       throw new MeteredCallAccountingError(
-        (meter as any)?.execution?.id ?? 'unallocated',
+        meter?.execution?.id ?? 'unallocated',
         'meter_required_for_dispatch',
         'Cannot dispatch paid provider call without durable metering context',
       );
@@ -1962,9 +1964,15 @@ Deno.serve(async (req: Request) => {
       spendCapUsd ?? Number.POSITIVE_INFINITY,
       ENABLE_SERVER_SPEND_LIMIT ? PER_REQUEST_COST_LIMIT_USD : Number.POSITIVE_INFINITY,
     );
+    const selectionStart = performance.now();
+    let firstTextMs: number | null = null;
+    let streamDoneMs: number | null = null;
     const routing = selectAuthorizedRoute(accountResolver.eligibleRoutes(), {
       params: routerParams, contextText, imageCount: imageAttachments.length,
       additionalPromptTokens: estimatedVideoPromptTokens, maximumCostUsd: requestMaximumUsd,
+      objective: objective(Deno.env.get('PRISMATIX_ROUTING_OBJECTIVE')),
+      preserveSelection: debateReq.requested || wantsMemoryTools(query) || String(mode || '').trim().toLowerCase() === 'smd_light',
+      balancedMode: policyMode(Deno.env.get('PRISMATIX_BALANCED_MODE')),
       manual: normalizedOverride, profile: routingProfile, preferredProvider: resolveDefaultProvider(userProviderConfig),
     });
     if (!routing.ok) {
@@ -2293,6 +2301,7 @@ Deno.serve(async (req: Request) => {
         isFinalized: () => executionFinalized,
       };
     };
+    let debateActive = false;
     const finalizeLedger = async (
       status: ExecutionStatus,
       terminalOutcome: string,
@@ -2302,6 +2311,15 @@ Deno.serve(async (req: Request) => {
       // PX06: the first terminal finalize wins; a later exit path is a no-op.
       if (executionFinalized) return finalizationConfirmed;
       executionFinalized = true;
+      if (routing.comparison && Deno.env.get('PRISMATIX_ROUTING_METRICS') === 'true') {
+        // No text, account IDs, credentials or raw provider responses. No second dispatch.
+        console.info('[routing-v2]', JSON.stringify({
+          ...routing.comparison, status, firstTextMs, streamDoneMs,
+          finalizationStartMs: performance.now() - selectionStart,
+          servingVerified: false, dispatchMatchedSelection: servedModel ? servedModel === decision.model : null,
+          debate: debateActive,
+        }));
+      }
       activeExecution.status = status;
       activeExecution.terminal_outcome = terminalOutcome;
       if (servedModel) {
@@ -2409,7 +2427,6 @@ Deno.serve(async (req: Request) => {
     };
 
     // Debate state — declared before try so both the catch and response-building can see them.
-    let debateActive = false;
     let debateProfileEffective: DebateProfile = 'general';
     let debateTriggerEffective: DebateTrigger = 'off';
     const isManualModelSelected = typeof manualModelOverride === 'string' &&
@@ -2774,6 +2791,7 @@ Deno.serve(async (req: Request) => {
           }
         : undefined,
       onDelta: (delta) => {
+        if (firstTextMs === null && delta.trim()) firstTextMs = performance.now() - selectionStart;
         assistantText += delta;
       },
       onCancel: async () => {
@@ -2809,6 +2827,7 @@ Deno.serve(async (req: Request) => {
         }
       },
       onComplete: async () => {
+        streamDoneMs = performance.now() - selectionStart;
         try {
           await upstream.usagePromise?.catch(() => undefined);
           const servedModelId = upstream.effectiveModelId || effectiveModelId;

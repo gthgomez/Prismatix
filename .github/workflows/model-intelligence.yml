@@ -1,0 +1,34 @@
+name: Model intelligence
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.event.repository.private == false && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tools/intelligence -v
+      - run: python3 -B -m unittest discover -s tools/outcomes -v
+  catalog:
+    if: github.repository == 'gthgomez/Prismatix' && github.event.repository.private == false && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read public prices and publish a review summary only
+        run: |
+          python3 -B tools/intelligence/refresh.py --fetch-public --output "$RUNNER_TEMP/catalog"
+          python3 -B tools/intelligence/report.py "$RUNNER_TEMP/catalog/latest-candidate.json" >> "$GITHUB_STEP_SUMMARY"

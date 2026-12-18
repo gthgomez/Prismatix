@@ -29,7 +29,18 @@ export type OpenCodeModel =
   | 'qwen-3.8-flash'
   | 'mimo-2.6-flash';
 
+// Exact inventory IDs, independent of the historical OpenCode alias list.
+export type DiscoveredModel =
+  | 'gpt-6.3-astra'
+  | 'gpt-6.2-sol'
+  | 'gpt-6.1-terra'
+  | 'claude-fable-5-2'
+  | 'gemini-4-carbon'
+  | 'gemini-4-neon'
+  | 'gemini-4-hydrogen';
+
 export type RouterModel =
+  | DiscoveredModel
   | OpenCodeModel
   | AnthropicModel
   | 'gemini-3-flash'

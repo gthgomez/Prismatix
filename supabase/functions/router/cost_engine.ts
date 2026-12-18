@@ -57,10 +57,12 @@ export function calculatePreFlightCost(
   if (tariff) {
     const inputRate = Math.max(tariff.inputPerMillion, tariff.cachedReadPerMillion ?? 0, tariff.cachedWritePerMillion ?? 0);
     const outputRate = Math.max(tariff.outputPerMillion, tariff.reasoningPerMillion ?? 0);
-    const maximum = (promptTokens * inputRate + projectedOutputTokens * outputRate) / TOKENS_PER_MILLION + (tariff.requestUsd ?? 0);
+    // Round once in microdollars. A USD round trip can turn 255 into 255.00000000000003.
+    const maximumMicros = promptTokens * inputRate + projectedOutputTokens * outputRate +
+      (tariff.requestUsd ?? 0) * TOKENS_PER_MILLION;
     return {
       tokenEstimate: promptTokens + projectedOutputTokens, promptTokens, projectedOutputTokens,
-      estimatedUsd: Math.ceil(maximum * TOKENS_PER_MILLION) / TOKENS_PER_MILLION,
+      estimatedUsd: Math.ceil(maximumMicros) / TOKENS_PER_MILLION,
       pricingVersion: tariff.version, hasUnknownRate: false,
     };
   }
