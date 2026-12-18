@@ -117,7 +117,7 @@ code=000
 deadline=$((SECONDS + 180))
 while (( SECONDS < deadline )); do
   if ! kill -0 "$FUNCTIONS_PID" 2>/dev/null; then break; fi
-  code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X OPTIONS "${SUPABASE_URL}/functions/v1/router" || true)"
+  code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X OPTIONS "${SUPABASE_URL}/functions/v1/router")" || code=000
   if [[ "$code" == "200" ]]; then
     stable=$((stable + 1))
     if (( stable >= 3 )); then break; fi
