@@ -323,6 +323,8 @@ describe('provider-unavailable fallback cost guard', () => {
   });
 
   it('fallback order is deterministic and every entry is priced', () => {
+    // The current fallback set includes prices first audited in December.
+    vi.setSystemTime(new Date('2026-12-17T12:00:00Z'));
     expect(PROVIDER_UNAVAILABLE_FALLBACKS).toEqual([
       'claude-haiku-5-5',
       'gemini-3.8-flash',
