@@ -109,14 +109,25 @@ log "Edge functions"
 npx --yes "supabase@${SUPABASE_CLI_VERSION}" functions serve \
   --env-file supabase/functions/.env > /tmp/functions-serve.log 2>&1 &
 FUNCTIONS_PID=$!
-for _ in $(seq 1 180); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "${SUPABASE_URL}/functions/v1/router" || true)"
-  if [[ "$code" == "200" ]]; then break; fi
+# The pre-existing gateway can return 200 once before functions serve replaces
+# its worker. Require consecutive successes from a live startup process and
+# keep confirmation probes inside the retry window.
+stable=0
+code=000
+deadline=$((SECONDS + 180))
+while (( SECONDS < deadline )); do
+  if ! kill -0 "$FUNCTIONS_PID" 2>/dev/null; then break; fi
+  code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X OPTIONS "${SUPABASE_URL}/functions/v1/router" || true)"
+  if [[ "$code" == "200" ]]; then
+    stable=$((stable + 1))
+    if (( stable >= 3 )); then break; fi
+  else
+    stable=0
+  fi
   sleep 1
 done
-code="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "${SUPABASE_URL}/functions/v1/router" || true)"
-if [[ "$code" != "200" ]]; then
-  echo "router did not become ready (HTTP $code)" >&2
+if (( stable < 3 )) || ! kill -0 "$FUNCTIONS_PID" 2>/dev/null; then
+  echo "router did not become ready (HTTP $code, $stable consecutive successes)" >&2
   tail -n 50 /tmp/functions-serve.log >&2 || true
   exit 1
 fi
