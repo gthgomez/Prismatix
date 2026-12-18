@@ -82,6 +82,18 @@ if docker exec "$DB" getent hosts sqjfbqjogylkfwzsyprd.supabase.co >/dev/null 2>
 fi
 printf 'main-upgrade: network isolation verified (network=none, TCP egress denied, production DNS unresolved)\n'
 
+# Preserve historical schedules, but never dispatch them during this disposable
+# upgrade. Crossing a minute boundary otherwise leaves a failed pg_net response
+# even with network=none. Verify the setting before installing any jobs.
+sql -q -c "ALTER SYSTEM SET cron.launch_active_jobs = off"
+sql -q -c "SELECT pg_reload_conf()"
+for attempt in {1..30}; do
+  [[ "$(sql -tA -c 'SHOW cron.launch_active_jobs')" == off ]] && break
+  sleep 0.1
+done
+[[ "$(sql -tA -c 'SHOW cron.launch_active_jobs')" == off ]] || fail "scheduler still active"
+printf 'main-upgrade: cron dispatch disabled for isolated replay\n'
+
 # Supabase-managed surfaces. The image already provides auth.users and the
 # roles; the storage tables are normally created by the Storage service, so the
 # migration fixture creates the minimal shape they reference.
@@ -307,14 +319,11 @@ end $$;
 rollback;
 SQL
 
-# The replayed historical scheduler must not have completed a production call.
-# pg_net preserves failed/queued requests; a row pointing at production is only
-# acceptable here because network=none made delivery impossible, but the
-# strongest safety statement is that no HTTP response was ever recorded.
-if [[ "$(sql -tA -c "select count(*) from pg_namespace where nspname = 'net'")" == '1' ]]; then
-  responses="$(sql -tA -c "select count(*) from net._http_response" 2>/dev/null || echo 0)"
-  [[ "${responses:-0}" == '0' ]] || fail "network isolation violated: net recorded ${responses} HTTP response(s)"
-fi
+# Fail closed on missing tables, query errors, queued work and failed responses.
+[[ "$(sql -tA -c 'SHOW cron.launch_active_jobs')" == off ]] || fail "scheduler re-enabled"
+responses="$(sql -tA -c "select count(*) from net._http_response")"
+queued="$(sql -tA -c "select count(*) from net.http_request_queue")"
+[[ "$responses" == '0' && "$queued" == '0' ]] || fail "network isolation violated: net recorded ${responses} responses and ${queued} queued requests"
 
 printf 'main-upgrade: atomicity fixtures PASS (failed and interrupted migrations left no DDL and no history; forward repair applied)\n'
 printf 'main-upgrade: PASS (%d baseline migrations from main, %d candidate migrations, history and guards verified)\n' \
