@@ -1,3 +1,4 @@
+import { getCatalogEntry } from '../modelCatalog';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -81,8 +82,9 @@ describe('useModelCatalogFilter hook', () => {
       providerFilter: 'anthropic',
     });
 
+    expect(result.filteredModels).toContain('claude-fable-5-2');
     for (const model of result.filteredModels) {
-      expect(model.includes('opus') || model.includes('sonnet') || model.includes('haiku')).toBe(true);
+      expect(getCatalogEntry(model).provider).toBe('anthropic');
     }
   });
 });

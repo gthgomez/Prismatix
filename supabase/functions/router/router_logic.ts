@@ -450,14 +450,22 @@ export function countImageTokens(images?: ImageAttachment[]): number {
   return images.length * 1600;
 }
 
+type TextBlock = { type: 'text'; text: string };
+type AnthropicBlock = TextBlock | {
+  type: 'image';
+  source: { type: 'base64'; media_type: string; data: string };
+};
+type OpenAIBlock = TextBlock | { type: 'image_url'; image_url: { url: string } };
+type GooglePart = { text: string } | { inlineData: { mimeType: string; data: string } };
+
 export function transformMessagesForAnthropic(
   messages: Message[],
   currentImages?: ImageAttachment[],
-): Array<{ role: 'user' | 'assistant'; content: any }> {
+): Array<{ role: 'user' | 'assistant'; content: string | AnthropicBlock[] }> {
   return messages.map((msg, index) => {
     const isLastMessage = index === messages.length - 1;
     if (isLastMessage && msg.role === 'user' && currentImages && currentImages.length > 0) {
-      const contentArray: any[] = [];
+      const contentArray: AnthropicBlock[] = [];
       for (const img of currentImages) {
         contentArray.push({
           type: 'image',
@@ -481,11 +489,11 @@ export function transformMessagesForAnthropic(
 export function transformMessagesForOpenAI(
   messages: Message[],
   currentImages?: ImageAttachment[],
-): Array<{ role: 'user' | 'assistant'; content: any }> {
+): Array<{ role: 'user' | 'assistant'; content: string | OpenAIBlock[] }> {
   return messages.map((msg, index) => {
     const isLastMessage = index === messages.length - 1;
     if (isLastMessage && msg.role === 'user' && currentImages && currentImages.length > 0) {
-      const contentArray: any[] = [];
+      const contentArray: OpenAIBlock[] = [];
       for (const img of currentImages) {
         contentArray.push({
           type: 'image_url',
@@ -507,12 +515,12 @@ export function transformMessagesForOpenAI(
 export function transformMessagesForGoogle(
   messages: Message[],
   currentImages?: ImageAttachment[],
-): Array<{ role: 'user' | 'model'; parts: any[] }> {
+): Array<{ role: 'user' | 'model'; parts: GooglePart[] }> {
   return messages.map((msg, index) => {
     const isLastMessage = index === messages.length - 1;
     const role = msg.role === 'assistant' ? 'model' : 'user';
     if (isLastMessage && msg.role === 'user' && currentImages && currentImages.length > 0) {
-      const parts: any[] = [];
+      const parts: GooglePart[] = [];
       for (const img of currentImages) {
         parts.push({
           inlineData: {

@@ -6,7 +6,7 @@
 // asOfDate policy: first-party rates carry the audit date; anything else is
 // isEstimated: true until verified.
 
-export const MODEL_TARIFF_VERSION = '2026-12-11-v14' as const;
+export const MODEL_TARIFF_VERSION = '2026-12-17-v15' as const;
 
 // https://opencode.ai/docs/console/models/#pricing and /inference/v1/models.
 // The audit also checks availability. Retired cards retain historical rates
@@ -16,6 +16,9 @@ const ZEN_AUDIT = '2026-12-11';
 export interface TariffEntry {
   asOfDate?: number | string | boolean;
   cachedReadRatePer1M?: number | string | boolean;
+  /** Longer cache lifetime (12h OpenAI or 1h Anthropic). */
+  extendedCachedWriteRatePer1M?: number;
+  longContextExtendedCachedWriteRatePer1M?: number;
   cachedWriteRatePer1M?: number | string | boolean;
   /** ISO `YYYY-MM-DD` from which this rate is authoritative (optional). */
   effectiveFrom?: string;
@@ -42,6 +45,99 @@ export interface TariffEntry {
 }
 
 export const MODEL_TARIFF: Record<string, TariffEntry> = {
+  // Standard direct provider cards. Reseller inventory owns its prices.
+  // https://developers.openai.com/api/docs/pricing
+  'gpt-6.3-astra': {
+    inputRatePer1M: 8, outputRatePer1M: 40,
+    cachedReadRatePer1M: 0.4, cachedWriteRatePer1M: 10.0, extendedCachedWriteRatePer1M: 20.0,
+    longContextThreshold: 272000,
+    longContextInputRatePer1M: 16, longContextOutputRatePer1M: 80,
+    longContextCachedReadRatePer1M: 0.8, longContextCachedWriteRatePer1M: 20.0,
+    longContextExtendedCachedWriteRatePer1M: 40,
+    asOfDate: '2026-12-17', sourceRef: 'openai-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'gpt-6.2-sol': {
+    inputRatePer1M: 2, outputRatePer1M: 10,
+    cachedReadRatePer1M: 0.1, cachedWriteRatePer1M: 2.5, extendedCachedWriteRatePer1M: 5.0,
+    longContextThreshold: 272000,
+    longContextInputRatePer1M: 4, longContextOutputRatePer1M: 20,
+    longContextCachedReadRatePer1M: 0.2, longContextCachedWriteRatePer1M: 5.0,
+    longContextExtendedCachedWriteRatePer1M: 10,
+    asOfDate: '2026-12-17', sourceRef: 'openai-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'gpt-6.1-terra': {
+    inputRatePer1M: 1, outputRatePer1M: 5,
+    cachedReadRatePer1M: 0.05, cachedWriteRatePer1M: 1.25, extendedCachedWriteRatePer1M: 2.5,
+    longContextThreshold: 272000,
+    longContextInputRatePer1M: 2, longContextOutputRatePer1M: 10,
+    longContextCachedReadRatePer1M: 0.1, longContextCachedWriteRatePer1M: 2.5,
+    longContextExtendedCachedWriteRatePer1M: 5,
+    asOfDate: '2026-12-17', sourceRef: 'openai-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'gpt-6-luna': {
+    inputRatePer1M: 0.1, outputRatePer1M: 0.5,
+    cachedReadRatePer1M: 0.01, cachedWriteRatePer1M: 0.125, extendedCachedWriteRatePer1M: 0.25,
+    longContextThreshold: 272000,
+    longContextInputRatePer1M: 0.2, longContextOutputRatePer1M: 1.0,
+    longContextCachedReadRatePer1M: 0.02, longContextCachedWriteRatePer1M: 0.25,
+    longContextExtendedCachedWriteRatePer1M: 0.5,
+    asOfDate: '2026-12-17', sourceRef: 'openai-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  // https://platform.claude.com/docs/en/about-claude/pricing
+  'claude-fable-5-2': {
+    inputRatePer1M: 8, outputRatePer1M: 40,
+    cachedReadRatePer1M: 0.2, cachedWriteRatePer1M: 10.0, extendedCachedWriteRatePer1M: 16,
+    asOfDate: '2026-12-17', sourceRef: 'anthropic-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'claude-opus-5-5': {
+    inputRatePer1M: 4, outputRatePer1M: 20,
+    cachedReadRatePer1M: 0.2, cachedWriteRatePer1M: 5.0, extendedCachedWriteRatePer1M: 8,
+    asOfDate: '2026-12-17', sourceRef: 'anthropic-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'claude-sonnet-5-5': {
+    inputRatePer1M: 2, outputRatePer1M: 10,
+    cachedReadRatePer1M: 0.1, cachedWriteRatePer1M: 2.5, extendedCachedWriteRatePer1M: 4,
+    asOfDate: '2026-12-17', sourceRef: 'anthropic-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'claude-haiku-5-5': {
+    inputRatePer1M: 0.1, outputRatePer1M: 0.5,
+    cachedReadRatePer1M: 0.01, cachedWriteRatePer1M: 0.125, extendedCachedWriteRatePer1M: 0.2,
+    longContextThreshold: 100000,
+    longContextInputRatePer1M: 0.5, longContextOutputRatePer1M: 2.5,
+    longContextCachedReadRatePer1M: 0.05, longContextCachedWriteRatePer1M: 0.625,
+    longContextExtendedCachedWriteRatePer1M: 1,
+    asOfDate: '2026-12-17', sourceRef: 'anthropic-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  // https://ai.google.dev/gemini-api/docs/pricing
+  'gemini-4-hydrogen': {
+    inputRatePer1M: 1.5, outputRatePer1M: 7.5,
+    cachedReadRatePer1M: 0.075,
+    effectiveTo: '2027-01-11', // Cache write pricing changes on January 12.
+    asOfDate: '2026-12-17', sourceRef: 'google-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'gemini-4-neon': {
+    inputRatePer1M: 3, outputRatePer1M: 15,
+    cachedReadRatePer1M: 0.15,
+    effectiveTo: '2027-01-11', // Cache write pricing changes on January 12.
+    asOfDate: '2026-12-17', sourceRef: 'google-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
+  'gemini-4-carbon': {
+    inputRatePer1M: 4, outputRatePer1M: 20,
+    cachedReadRatePer1M: 0.2,
+    effectiveTo: '2027-01-11', // Cache write pricing changes on January 12.
+    asOfDate: '2026-12-17', sourceRef: 'google-pricing',
+    isEstimated: false, isEligibleForAutoRouting: true,
+  },
   'gpt-6-astra': {
     inputRatePer1M: 10, outputRatePer1M: 50,
     cachedReadRatePer1M: 1, cachedWriteRatePer1M: 12.5,
@@ -60,21 +156,12 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     asOfDate: '2026-10-10', sourceRef: 'https://openrouter.ai/openai/gpt-6.1-sol',
     isEstimated: false, isEligibleForAutoRouting: true,
   },
-  'claude-haiku-5-5': {
-    inputRatePer1M: 0.1, outputRatePer1M: 0.5,
-    cachedReadRatePer1M: 0.01, cachedWriteRatePer1M: 0.125,
-    longContextThreshold: 100000,
-    longContextInputRatePer1M: 0.5, longContextOutputRatePer1M: 2.5,
-    longContextCachedReadRatePer1M: 0.05, longContextCachedWriteRatePer1M: 0.625,
-    asOfDate: '2026-10-10', sourceRef: 'https://openrouter.ai/anthropic/claude-haiku-5.5',
-    isEstimated: false, isEligibleForAutoRouting: true,
-  },
   'grok-4.7': {
     inputRatePer1M: 2, outputRatePer1M: 6, cachedReadRatePer1M: 0.5,
     longContextThreshold: 200000,
     longContextInputRatePer1M: 4, longContextOutputRatePer1M: 12,
     longContextCachedReadRatePer1M: 1,
-    asOfDate: '2026-10-10', sourceRef: 'https://opencode.ai/docs/go/',
+    asOfDate: '2026-12-17', sourceRef: 'https://opencode.ai/docs/console/models',
     isEstimated: false, isEligibleForAutoRouting: true,
   },
   'claude-3-5-haiku': {
@@ -121,16 +208,6 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
-  'claude-opus-5-5': {
-    inputRatePer1M: 4.0,
-    outputRatePer1M: 20.0,
-    cachedReadRatePer1M: 0.4,
-    cachedWriteRatePer1M: 5.0,
-    asOfDate: '2026-10-06',
-    sourceRef: 'anthropic-official',
-    isEstimated: false,
-    isEligibleForAutoRouting: true,
-  },
   'claude-sonnet-5': {
     inputRatePer1M: 2.0,
     outputRatePer1M: 10.0,
@@ -138,16 +215,6 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     cachedWriteRatePer1M: 2.5,
     asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
-    isEstimated: false,
-    isEligibleForAutoRouting: true,
-  },
-  'claude-sonnet-5-5': {
-    inputRatePer1M: 2.0,
-    outputRatePer1M: 10.0,
-    cachedReadRatePer1M: 0.2,
-    cachedWriteRatePer1M: 2.5,
-    asOfDate: '2026-10-06',
-    sourceRef: 'anthropic-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
@@ -159,7 +226,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },
-  // DeepSeek first-party rates verified 2026-10-07 against
+  // DeepSeek first-party rates verified 2026-12-17 against
   // https://api-docs.deepseek.com/quick_start/pricing/ (peak = input cache-miss
   // / output; cache-hit input billed at cachedReadRatePer1M). Off-peak is half
   // of peak; the peak window is 01:00-04:00 and 06:00-10:00 UTC Mon-Fri
@@ -171,7 +238,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     offPeakInputRatePer1M: 0.15,
     offPeakOutputRatePer1M: 0.60,
     offPeakCachedReadRatePer1M: 0.003,
-    asOfDate: '2026-10-07',
+    asOfDate: '2026-12-17',
     sourceRef: 'deepseek-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -180,7 +247,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     inputRatePer1M: 0.15,
     outputRatePer1M: 0.50,
     cachedReadRatePer1M: 0.03,
-    asOfDate: ZEN_AUDIT,
+    asOfDate: '2026-12-17',
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -190,7 +257,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     outputRatePer1M: 0.47,
     cachedReadRatePer1M: 0.016,
     cachedWriteRatePer1M: 0.20,
-    asOfDate: ZEN_AUDIT,
+    asOfDate: '2026-12-17',
     sourceRef: 'opencode-zen-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -237,7 +304,7 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     offPeakInputRatePer1M: 0.66,
     offPeakOutputRatePer1M: 1.98,
     offPeakCachedReadRatePer1M: 0.022,
-    asOfDate: '2026-10-07',
+    asOfDate: '2026-12-17',
     sourceRef: 'deepseek-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
@@ -369,16 +436,6 @@ export const MODEL_TARIFF: Record<string, TariffEntry> = {
     longContextCachedWriteRatePer1M: 5.0,
     asOfDate: ZEN_AUDIT,
     sourceRef: 'opencode-zen-official',
-    isEstimated: false,
-    isEligibleForAutoRouting: true,
-  },
-  'gpt-6-luna': {
-    inputRatePer1M: 0.1,
-    outputRatePer1M: 0.5,
-    cachedReadRatePer1M: 0.0125,
-    cachedWriteRatePer1M: 0.125,
-    asOfDate: '2026-10-06',
-    sourceRef: 'openai-official',
     isEstimated: false,
     isEligibleForAutoRouting: true,
   },

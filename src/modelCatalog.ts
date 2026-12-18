@@ -20,6 +20,35 @@ export function formatModelPriceLabel(model: string): string {
 }
 
 export const MODEL_CATALOG: Record<RouterModel, ModelCatalogEntry> = {
+  // Display metadata only. Connections and eligibility come from server inventory.
+  'gpt-6.3-astra': {
+    provider: 'openai', name: 'GPT-6.3 Astra', shortName: 'GPT-6.3 Astra',
+    description: 'Complex reasoning and engineering', color: '#D97706', icon: '☀️',
+  },
+  'gpt-6.2-sol': {
+    provider: 'openai', name: 'GPT-6.2 Sol', shortName: 'GPT-6.2 Sol',
+    description: 'General reasoning, coding and agents', color: '#D97706', icon: '☀️',
+  },
+  'gpt-6.1-terra': {
+    provider: 'openai', name: 'GPT-6.1 Terra', shortName: 'GPT-6.1 Terra',
+    description: 'General text and image tasks', color: '#0E8065', icon: '🌍',
+  },
+  'claude-fable-5-2': {
+    provider: 'anthropic', name: 'Claude Fable 5.2', shortName: 'Fable 5.2',
+    description: 'Long-running reasoning and agent tasks', color: '#FF6B6B', icon: '🧠',
+  },
+  'gemini-4-carbon': {
+    provider: 'google', name: 'Gemini 4 Carbon', shortName: 'Gemini 4 Carbon',
+    description: 'Complex engineering and scientific reasoning', color: '#00BCD4', icon: '✨',
+  },
+  'gemini-4-neon': {
+    provider: 'google', name: 'Gemini 4 Neon', shortName: 'Gemini 4 Neon',
+    description: 'Long-context reasoning', color: '#00BCD4', icon: '✨',
+  },
+  'gemini-4-hydrogen': {
+    provider: 'google', name: 'Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen',
+    description: 'Everyday coding and multimodal work', color: '#00BCD4', icon: '✨',
+  },
   // OpenCode Curated Models
   'deepseek-v4-flash': {
     provider: 'opencode',
@@ -145,7 +174,7 @@ export const MODEL_CATALOG: Record<RouterModel, ModelCatalogEntry> = {
     provider: 'opencode',
     name: 'GPT-6.1 Sol',
     shortName: 'GPT-6.1 Sol',
-    description: 'Latest Sol model for reasoning and coding',
+    description: 'Previous Sol generation for reasoning and coding',
     color: '#D97706',
     icon: '☀️',
   },
@@ -153,7 +182,7 @@ export const MODEL_CATALOG: Record<RouterModel, ModelCatalogEntry> = {
     provider: 'opencode',
     name: 'GPT-6 Astra',
     shortName: 'GPT-6 Astra',
-    description: 'Highest-capability GPT-6 tier',
+    description: 'Original GPT-6 Astra generation',
     color: '#D97706',
     icon: '☀️',
   },

@@ -1,0 +1,2 @@
+# Optional Linux user crontab. Prepare the output directory and use a single writer.
+17 */6 * * * /usr/bin/flock -n /var/lib/prismatix/review.lock /usr/bin/python3 -B /opt/Prismatix/tools/intelligence/refresh.py --fetch-public --output /var/lib/prismatix/public-candidates

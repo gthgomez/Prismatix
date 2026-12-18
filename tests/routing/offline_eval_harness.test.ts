@@ -1,10 +1,9 @@
-// tests/routing/offline_eval_harness.test.ts
-// F15: Deterministic offline routing-evaluation harness with held-out fixture benchmark.
-// Tests model selection, budget bounds, and latency heuristics across 25+ tasks WITHOUT paid API inference.
-
-import { describe, expect, it } from 'vitest';
-import { calculatePreFlightCost } from '../../src/costEngine';
-import type { RouterModel, RoutingProfile } from '../../src/types';
+// F15 regression fixtures. Public test inputs are not a blind holdout.
+import { describe, expect, it, vi } from 'vitest';
+import { selectAuthorizedRoute } from '../../supabase/functions/router/authorized_routing.ts';
+import { createProviderResolver } from '../../supabase/functions/router/provider_resolver.ts';
+import { providerRow, servingRouteFixture } from '../helpers/serving-route-fixtures.ts';
+import type { RoutingProfile } from '../../src/types';
 
 export interface EvalTaskFixture {
   id: string;
@@ -213,96 +212,191 @@ export const HELD_OUT_EVAL_BENCHMARK: EvalTaskFixture[] = [
   },
 ];
 
-/**
- * Deterministic offline routing evaluator.
- * Evaluates candidate model selection against the task complexity and budget limits.
- */
+// Synthetic, time-independent account. The task rubric is never used to build
+// this inventory. These are offline test rates, not current provider quotes.
+function inventory(disabled: readonly string[]) {
+  const flash = servingRouteFixture('google', 'gemini-3.8-flash');
+  const code = servingRouteFixture('opencode', 'deepseek-v4-pro');
+  const sol = servingRouteFixture('openai', 'gpt-6-sol');
+  Object.assign(flash.tariff, { inputPerMillion: 0.75, outputPerMillion: 3.75 });
+  Object.assign(code.tariff, { inputPerMillion: 1.32, outputPerMillion: 3.96 });
+  code.supportsImages = false;
+  const providers = [flash, code, sol].map(route => providerRow(route, !disabled.includes(route.provider)));
+  return createProviderResolver({ providers }, { globalEnabled: () => true }).eligibleRoutes();
+}
+
+// Preserve the original benchmark's model targets as a grading rubric only.
+// Either image-capable account route can serve the vision tier.
+const targets = {
+  economy: ['gemini-3.8-flash'],
+  code: ['deepseek-v4-pro'],
+  reasoning: ['gpt-6-sol'],
+  vision: ['gemini-3.8-flash', 'gpt-6-sol'],
+};
+
+type Selector = typeof selectAuthorizedRoute;
+
 export function evaluateOfflineRouting(
   fixture: EvalTaskFixture,
   profile: RoutingProfile = 'balanced',
-): {
-  recommendedModel: RouterModel;
-  preflightCostUsd: number;
-  withinBudget: boolean;
-  score: number;
-} {
-  let model: RouterModel;
-
-  if (profile === 'economy') {
-    model = 'gemini-3.8-flash';
-  } else if (profile === 'capability') {
-    model = 'gpt-6-sol';
-  } else {
-    // Balanced smart routing heuristic
-    if (fixture.imageCount && fixture.imageCount > 0) {
-      model = 'gpt-6-sol';
-    } else if (fixture.category === 'factual' || fixture.category === 'budget_edge') {
-      model = 'gemini-3.8-flash';
-    } else if (fixture.category === 'coding') {
-      model = 'deepseek-v4-pro';
-    } else {
-      model = 'gpt-6-sol';
-    }
+  select: Selector = selectAuthorizedRoute,
+  disabled: readonly string[] = [],
+) {
+  const { prompt, imageCount = 0 } = fixture;
+  const routes = inventory(disabled);
+  const authorized = new Set(routes);
+  const snapshot = structuredClone(routes);
+  const response = select(routes, {
+    params: {
+      userQuery: prompt, currentSessionTokens: 0, platform: 'web', history: [],
+      images: Array.from({ length: imageCount }, () => ({ data: '', mediaType: 'image/png' })),
+    },
+    contextText: prompt, imageCount, additionalPromptTokens: 0, profile, balancedMode: 'active',
+    maximumCostUsd: 0.1, // Independent account limit. Fixture ceilings stay private.
+  });
+  if (!response?.ok) throw new Error(response?.code ?? 'no route result');
+  const { cost, decision } = response;
+  const route = decision.servingRoute;
+  // The synchronous selector returns one of this invocation's own objects.
+  // Do not accept reconstructed, cached or previously authorized decisions.
+  const original = snapshot.find(r => r.id === route?.id);
+  if (!route || !authorized.has(route) || !original ||
+      JSON.stringify(original) !== JSON.stringify(route) ||
+      decision.provider !== original.provider || decision.model !== original.upstreamId ||
+      decision.modelTier !== original.canonicalId || disabled.includes(route.provider) ||
+      (imageCount && !original.supportsImages)) {
+    throw new Error('unwitnessed or inconsistent serving route');
   }
 
-  const preflight = calculatePreFlightCost(model, fixture.prompt, fixture.imageCount || 0);
-  const withinBudget = preflight.estimatedUsd <= fixture.expectedMaxCostUsd * 2.5;
-
-  let score = 100;
-  if (!withinBudget) score -= 40;
-  if (profile === 'economy' && preflight.estimatedUsd > 0.005) score -= 30;
-
+  // Check the frozen test tariff independently of the selector's cost result.
+  const input = Math.ceil(prompt.length / 4) + imageCount * 1600;
+  const output = Math.max(64, Math.ceil(input * 0.35));
+  const { inputPerMillion, outputPerMillion } = original.tariff;
+  const estimate = Math.ceil(input * inputPerMillion + output * outputPerMillion) / 1_000_000;
+  if (cost.hasUnknownRate || cost.promptTokens !== input || cost.projectedOutputTokens !== output ||
+      cost.estimatedUsd !== estimate || cost.pricingVersion !== original.tariff.version) {
+    throw new Error('invalid preflight estimate for ' + fixture.id);
+  }
+  const withinBudget = Number.isFinite(fixture.expectedMaxCostUsd) && estimate <= fixture.expectedMaxCostUsd;
+  const tierMatched = targets[fixture.expectedTier].includes(original.canonicalId);
   return {
-    recommendedModel: model,
-    preflightCostUsd: preflight.estimatedUsd,
-    withinBudget,
-    score: Math.max(0, score),
+    recommendedModel: original.canonicalId, preflightCostUsd: estimate,
+    withinBudget, tierMatched, score: withinBudget && tierMatched ? 100 : 0,
   };
 }
 
-describe('F15: Deterministic Offline Routing Evaluation Benchmark', () => {
-  it('contains at least 25 held-out evaluation tasks across 5 distinct categories', () => {
-    expect(HELD_OUT_EVAL_BENCHMARK.length).toBeGreaterThanOrEqual(25);
-    const categories = new Set(HELD_OUT_EVAL_BENCHMARK.map((f) => f.category));
-    expect(categories.size).toBe(5);
-    expect(categories.has('factual')).toBe(true);
-    expect(categories.has('coding')).toBe(true);
-    expect(categories.has('reasoning')).toBe(true);
-    expect(categories.has('multimodal')).toBe(true);
-    expect(categories.has('budget_edge')).toBe(true);
+describe('F15 offline account routing', () => {
+  const fact = HELD_OUT_EVAL_BENCHMARK[0]!;
+  it('qualifies all original tasks against the unchanged aggregate gates', () => {
+    expect(new Set(HELD_OUT_EVAL_BENCHMARK.map(f => f.id)).size).toBe(26);
+    expect(new Set(HELD_OUT_EVAL_BENCHMARK.map(f => f.category)).size).toBe(5);
+    const select = vi.fn(selectAuthorizedRoute);
+    const rows = HELD_OUT_EVAL_BENCHMARK.map(f => {
+      const result = evaluateOfflineRouting(f, 'balanced', select);
+      expect(evaluateOfflineRouting(f)).toEqual(result);
+      return { id: f.id, ...result };
+    });
+    expect(select).toHaveBeenCalledTimes(26);
+    const withinBudget = rows.filter(row => row.withinBudget).length;
+    const averageScore = rows.reduce((sum, row) => sum + row.score, 0) / rows.length;
+    const misses = rows.filter(row => !row.score).map(row => row.id);
+    const qualified = withinBudget >= 24 && averageScore > 80;
+    console.info(JSON.stringify({ withinBudget, averageScore, misses, qualified, rows }));
+    expect(withinBudget).toBeGreaterThanOrEqual(24);
+    expect(averageScore, 'F15 tier and budget misses: ' + misses.join(', ')).toBeGreaterThan(80);
   });
 
-  it('evaluates all 26 tasks deterministically without live paid network requests', () => {
-    let totalScore = 0;
-    let passingTasks = 0;
+  it('hides labels and ceilings, but fails a mismatched tier and a one-microdollar excess', () => {
+    const select = vi.fn(selectAuthorizedRoute);
+    const base = evaluateOfflineRouting(fact, 'balanced', select);
+    expect(base.score).toBe(100);
+    const same = { ...fact, expectedMaxCostUsd: base.preflightCostUsd };
+    expect(evaluateOfflineRouting(same, 'balanced', select).score).toBe(100);
+    expect(evaluateOfflineRouting({ ...same, id: 'other', category: 'coding', expectedTier: 'code' },
+      'balanced', select)).toMatchObject({ tierMatched: false, score: 0 });
+    expect(evaluateOfflineRouting({ ...same, expectedMaxCostUsd: base.preflightCostUsd - 0.000001 },
+      'balanced', select)).toMatchObject({ withinBudget: false, score: 0 });
+    for (const call of select.mock.calls) expect(call).toEqual(select.mock.calls[0]);
+  });
 
-    for (const fixture of HELD_OUT_EVAL_BENCHMARK) {
-      const result = evaluateOfflineRouting(fixture, 'balanced');
-      expect(result.recommendedModel).toBeDefined();
-      expect(result.preflightCostUsd).toBeGreaterThanOrEqual(0);
-      totalScore += result.score;
-      if (result.withinBudget) passingTasks++;
+  it('rejects unavailable, silent and replayed selectors', () => {
+    const select = vi.fn(selectAuthorizedRoute);
+    evaluateOfflineRouting(fact, 'balanced', select);
+    const replay = select.mock.results[0]!.value;
+    expect(() => evaluateOfflineRouting(fact, 'balanced', () => replay)).toThrow(/unwitnessed/);
+    expect(() => evaluateOfflineRouting(fact, 'balanced', vi.fn<Selector>())).toThrow(/no route/);
+    expect(() => evaluateOfflineRouting(fact, 'balanced', () => { throw new Error('offline'); })).toThrow('offline');
+  });
+
+  it('excludes disabled providers and fails closed on empty inventory', () => {
+    expect(evaluateOfflineRouting(fact, 'balanced', selectAuthorizedRoute, ['google']))
+      .toMatchObject({ recommendedModel: 'deepseek-v4-pro', score: 0 });
+    expect(() => evaluateOfflineRouting(fact, 'balanced', selectAuthorizedRoute,
+      ['google', 'opencode', 'openai'])).toThrow(/provider_key_required/);
+  });
+
+  it('rejects altered cost and identity even on a fresh call', () => {
+    for (const field of ['cost', 'model', 'tariff']) {
+      expect(() => evaluateOfflineRouting(fact, 'balanced', (routes, options) => {
+        const result = selectAuthorizedRoute(routes, options);
+        if (result.ok) {
+          if (field === 'cost') result.cost.estimatedUsd = 0;
+          if (field === 'model') result.decision.model = 'other';
+          if (field === 'tariff') result.decision.servingRoute!.tariff.inputPerMillion = 0;
+        }
+        return result;
+      })).toThrow(/preflight|inconsistent/);
     }
-
-    const averageScore = totalScore / HELD_OUT_EVAL_BENCHMARK.length;
-    expect(averageScore).toBeGreaterThan(80);
-    expect(passingTasks).toBeGreaterThanOrEqual(24);
   });
 
-  it('enforces economy profile cost suppression on expensive tasks', () => {
-    const complexTask = HELD_OUT_EVAL_BENCHMARK.find((f) => f.id === 'reason-01')!;
-    const balanced = evaluateOfflineRouting(complexTask, 'balanced');
-    const economy = evaluateOfflineRouting(complexTask, 'economy');
+  it('admits the exact 255 microdollar ceiling and denies one microdollar less', () => {
+    const prompt = 'x'.repeat(80); // 20 input * .75 + 64 output * 3.75
+    const request = {
+      params: { userQuery: prompt, currentSessionTokens: 0, platform: 'web' as const, history: [] },
+      contextText: prompt, imageCount: 0, additionalPromptTokens: 0,
+    };
+    expect(selectAuthorizedRoute(inventory([]), { ...request, maximumCostUsd: 0.000255 }))
+      .toMatchObject({ ok: true, cost: { estimatedUsd: 0.000255 } });
+    expect(selectAuthorizedRoute(inventory([]), { ...request, maximumCostUsd: 0.000254 }))
+      .toMatchObject({ ok: false, code: 'request_cost_limit_exceeded' });
+  });
 
+  it('preserves a fractional microdollar and fixed request fees', () => {
+    const route = inventory([]).find(r => r.provider === 'google')!;
+    route.tariff.requestUsd = 0.000002;
+    const result = selectAuthorizedRoute([route], {
+      params: { userQuery: 'x', currentSessionTokens: 0, platform: 'web', history: [] },
+      contextText: 'x', imageCount: 0, additionalPromptTokens: 0, maximumCostUsd: 0.000243,
+    });
+    // 0.75 + 240 + 2 rounds upward to 243.
+    expect(result).toMatchObject({ ok: true, cost: { estimatedUsd: 0.000243 } });
+  });
+
+  it('checks the original economy suppression target on reason-01', () => {
+    const reasoning = HELD_OUT_EVAL_BENCHMARK.find(f => f.id === 'reason-01')!;
+    const economy = evaluateOfflineRouting(reasoning, 'economy');
     expect(economy.recommendedModel).toBe('gemini-3.8-flash');
-    expect(economy.preflightCostUsd).toBeLessThan(balanced.preflightCostUsd);
+    expect(economy.preflightCostUsd).toBeLessThan(evaluateOfflineRouting(reasoning).preflightCostUsd);
   });
 
-  it('handles multimodal tasks with image token pricing', () => {
-    const visionTask = HELD_OUT_EVAL_BENCHMARK.find((f) => f.id === 'vision-03')!;
-    const evalRes = evaluateOfflineRouting(visionTask, 'balanced');
-
-    // 2 images * 1600 tokens = 3200 image tokens reflected in preflight cost
-    expect(evalRes.preflightCostUsd).toBeGreaterThan(0.001);
+  it('checks economy against capability and charges for image tokens', () => {
+    expect(evaluateOfflineRouting(fact, 'economy').preflightCostUsd)
+      .toBeLessThan(evaluateOfflineRouting(fact, 'capability').preflightCostUsd);
+    const vision = HELD_OUT_EVAL_BENCHMARK.find(f => f.id === 'vision-03')!;
+    expect(evaluateOfflineRouting(vision).preflightCostUsd).toBeGreaterThan(0.001);
+    expect(() => evaluateOfflineRouting(vision, 'balanced', selectAuthorizedRoute,
+      ['google', 'openai'])).toThrow(/modality_mismatch/);
   });
+});
+
+it('pairs legacy and shadow on each F15 input before grading active', () => {
+  const rows = HELD_OUT_EVAL_BENCHMARK.map(f => {
+    const run = (balancedMode: 'legacy' | 'shadow' | 'active') =>
+      evaluateOfflineRouting(f, 'balanced', (routes, options) =>
+        selectAuthorizedRoute(routes, { ...options, balancedMode }));
+    const legacy = run('legacy');
+    expect(run('shadow')).toEqual(legacy);
+    return { id: f.id, legacy, active: run('active') };
+  });
+  console.info(JSON.stringify({ paired: rows }));
 });

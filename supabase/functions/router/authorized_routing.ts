@@ -4,7 +4,14 @@ import { isCurrentRouteTariff, type ServingRoute } from '../_shared/serving_rout
 import { calculatePreFlightCost, type PreFlightCostResult } from './cost_engine.ts';
 import { analyzeRouting, normalizeModelOverride, type RouteDecision, type RouterParams } from './router_logic.ts';
 
+import { rankBalanced, type PolicyMode } from './balanced_policy.ts';
+
+import type { Objective } from '../_shared/model_intelligence.ts';
+
 interface RouteSelectionOptions {
+  objective?: Objective;
+  preserveSelection?: boolean;
+  balancedMode?: PolicyMode;
   params: RouterParams;
   contextText: string;
   imageCount: number;
@@ -18,6 +25,20 @@ interface RouteSelectionOptions {
 type RouteSelectionFailure = { ok: false; code: string; status: number; message: string };
 type RouteSelectionResult = RouteSelectionFailure | {
   ok: true;
+  comparison?: {
+    mode: PolicyMode;
+    basis: string;
+    score?: number;
+    legacyRoute: string;
+    proposedRoute: string;
+    objective: Objective;
+    intent: string;
+    legacyModel: string;
+    proposedModel: string;
+    legacyUsd: number;
+    proposedUsd: number;
+    fallback: boolean;
+  };
   decision: RouteDecision;
   cost: PreFlightCostResult;
   allowsProvider: (provider: ServingRoute['provider']) => boolean;
@@ -99,10 +120,23 @@ export function selectAuthorizedRoute(routes: readonly ServingRoute[], options: 
       Number(b.route.provider === options.preferredProvider) - Number(a.route.provider === options.preferredProvider) ||
       a.route.id.localeCompare(b.route.id);
   });
-  const { route, cost } = candidates[0]!;
-  const rationaleTag = manual ? 'manual-serving-route' : `${AUTHORIZED_ROUTING_POLICY}-${profile}`;
+  const legacy = candidates[0]!;
+  const mode = options.balancedMode ?? 'shadow';
+  const ranked = !manual && !options.preserveSelection && !options.params.hasVideoAssets && profile === 'balanced' && mode !== 'legacy'
+    ? rankBalanced(candidates, legacy, options.params.userQuery, options.imageCount, options.objective)
+    : undefined;
+  const active = ranked && mode === 'active';
+  if (active && ranked.basis==='no-healthy-route') return deny('route_unavailable', 'No route meets the reviewed reliability requirements.');
+  const { route, cost } = active ? ranked.selected : legacy;
+  const rationaleTag = manual ? 'manual-serving-route' : active ? 'account-routes-v3-balanced-' + ranked.intent : `${AUTHORIZED_ROUTING_POLICY}-${profile}`;
   return {
     ok: true,
+    ...(ranked && { comparison: {
+      mode, basis: ranked.basis, score: ranked.score, objective: options.objective ?? 'balanced',
+      legacyRoute: legacy.route.id, proposedRoute: ranked.selected.route.id, intent: ranked.intent, fallback: ranked.fallback,
+      legacyModel: legacy.route.canonicalId, proposedModel: ranked.selected.route.canonicalId,
+      legacyUsd: legacy.cost.estimatedUsd, proposedUsd: ranked.selected.cost.estimatedUsd,
+    } }),
     allowsProvider,
     cost,
     decision: {

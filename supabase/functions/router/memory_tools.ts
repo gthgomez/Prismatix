@@ -68,7 +68,7 @@ export async function dispatchMemoryToolStream(params: {
 }): Promise<
   {
     response: Response;
-    extractDeltas: (payload: any) => string[];
+    extractDeltas: (payload: unknown) => string[];
     effectiveModelId: string;
     usagePromise: Promise<NormalizedUsage | null>;
   }
@@ -372,10 +372,11 @@ export async function dispatchMemoryToolStream(params: {
     response: new Response(body, {
       headers: { "Content-Type": "text/event-stream" },
     }),
-    extractDeltas: (payload: any) =>
-      typeof payload?.choices?.[0]?.delta?.content === "string"
-        ? [payload.choices[0].delta.content]
-        : [],
+    extractDeltas: (payload: unknown) => {
+      const event = payload as { choices?: { delta?: { content?: unknown } }[] } | null;
+      const content = event?.choices?.[0]?.delta?.content;
+      return typeof content === "string" ? [content] : [];
+    },
     effectiveModelId: params.model,
     usagePromise,
   };

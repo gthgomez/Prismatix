@@ -28,7 +28,11 @@ describe('provider discovery', () => {
   it('qualifies current direct OpenAI models with documented native protocol and tariff', () => {
     const routes = normalizeProviderModels('openai', { data: [{ id: 'gpt-6.2-sol' }] });
     expect(routes).toHaveLength(1);
-    expect(routes[0]).toMatchObject({ id: 'openai:gpt-6.2-sol', protocol: 'responses', contextWindow: 1_050_000, maxOutputTokens: 128_000, supportsTools: true });
+    expect(routes[0]).toMatchObject({ id: 'openai:gpt-6.2-sol', protocol: 'responses', contextWindow: 272_000, maxOutputTokens: 128_000, supportsTools: true });
+    // Flat-rate admission must stop at the first price tier, even for a larger advertised window.
+    const windows = [1_050_000, 180_000].map(context_window =>
+      normalizeProviderModels('openai', { data: [{ id: 'gpt-6.2-sol', context_window }] })[0]?.contextWindow);
+    expect(windows).toEqual([272_000, 180_000]);
     expect(routes[0]?.tariff).toMatchObject({ inputPerMillion: 2, outputPerMillion: 10, source: 'https://platform.openai.com/docs/models/gpt-6.2-sol' });
   });
 
