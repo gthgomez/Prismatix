@@ -48,7 +48,7 @@ trailer
     await expect(page.getByText(/1p/i)).toBeVisible();
   });
 
-  test('F09: project workspace management and scoping', async ({ page, isMobile }) => {
+  test('F09: project workspace management and scoping', async ({ page }) => {
     const mockProjects = [
       {
         id: 'proj-1',
@@ -67,12 +67,9 @@ trailer
 
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
+    await page.getByRole('button', { name: 'Chat display options' }).click();
     // Project select dropdown must be present in sidebar
     const projectCombobox = page.getByRole('combobox', { name: /Filter by project workspace/i });
     await expect(projectCombobox).toBeVisible();
@@ -102,7 +99,7 @@ trailer
     await expect(modal).not.toBeVisible();
   });
 
-  test('F10: conversation export modal triggers markdown and bulk archive download', async ({ page, isMobile }) => {
+  test('F10: conversation export modal triggers markdown and bulk archive download', async ({ page }) => {
     await setupAuthenticatedMock(page, {
       hasProviderKey: true,
       conversations: [
@@ -116,21 +113,14 @@ trailer
 
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Select the active conversation so export has an active chat context
     const chatItem = page.getByText('Export Verification Chat');
     await expect(chatItem).toBeVisible();
     await chatItem.click();
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Open Export Modal via export button in sidebar
     await page.locator('.conversation-sidebar').getByText('More', { exact: true }).click();

@@ -33,6 +33,41 @@ function noop() {}
 describe('ConversationSidebar', () => {
   afterEach(() => { vi.useRealTimers(); localStorage.clear(); });
 
+  it('keeps a pinned history open on selection and closes a floating drawer', () => {
+    const onClose = vi.fn();
+    const onTogglePin = vi.fn();
+    const container = document.createElement('div');
+    const props = { conversations: CONVERSATIONS, selectedId: null, isLoading: false, onSelect: noop, onNewChat: noop, onDelete: noop, onClose, onTogglePin };
+    const root = renderInto(container, <ConversationSidebar {...props} isOpen pinned />);
+    expect(container.querySelector('.conversation-sidebar-backdrop')).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>('.conversation-item-button')!.click());
+    act(() => container.querySelector<HTMLButtonElement>('.conversation-new-button')!.click());
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => container.querySelector<HTMLButtonElement>('.history-pin')!.click());
+    expect(onTogglePin).toHaveBeenCalledOnce();
+    act(() => root.render(<ConversationSidebar {...props} isOpen />));
+    expect(container.querySelector('aside')!.getAttribute('aria-modal')).toBe('true');
+    act(() => container.querySelector<HTMLButtonElement>('.conversation-item-button')!.click());
+    expect(onClose).toHaveBeenCalledOnce();
+    act(() => root.render(<ConversationSidebar {...props} isOpen={false} />));
+    expect(container.querySelector('aside')!.hidden).toBe(true);
+    act(() => root.unmount());
+  });
+
+  it('filters loaded titles before handing the same query to full history search', () => {
+    const onOpenSearch = vi.fn();
+    const container = document.createElement('div');
+    const root = renderInto(container, <ConversationSidebar conversations={CONVERSATIONS} isOpen selectedId={null}
+      isLoading={false} onSelect={noop} onNewChat={noop} onDelete={noop} onOpenSearch={onOpenSearch} />);
+    const input = container.querySelector<HTMLInputElement>('.conversation-search')!;
+    act(() => setNativeValue(input, ' First '));
+    expect(container.querySelectorAll('.conversation-item')).toHaveLength(1);
+    expect(onOpenSearch).not.toHaveBeenCalled();
+    act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    expect(onOpenSearch).toHaveBeenCalledWith('First');
+    act(() => root.unmount());
+  });
+
   it('moves focus into a mobile drawer and restores the trigger on close', () => {
     const previousWidth = window.innerWidth;
     Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
@@ -61,6 +96,7 @@ describe('ConversationSidebar', () => {
     const widthOption = container.querySelector<HTMLElement>('.conversation-width-option')!;
     const width = widthOption.querySelector<HTMLInputElement>('[aria-label="Sidebar width"]')!;
     widthOption.style.display = 'none';
+    container.querySelector<HTMLElement>('.conversation-resize-handle')!.style.display = 'none';
     expect(window.getComputedStyle(width).display).not.toBe('none');
     const density = container.querySelector<HTMLSelectElement>('[aria-label="Chat row density"]')!;
     const toggle = container.querySelector<HTMLButtonElement>('.conversation-display-toggle')!;
@@ -157,10 +193,10 @@ describe('ConversationSidebar', () => {
     const props = { conversations: CONVERSATIONS, selectedId: null, isLoading: false, onSelect: noop, onNewChat: noop, onDelete: noop };
     const root = renderInto(container, <ConversationSidebar {...props} preferenceScope='user-a' />);
     expect(container.querySelector('aside')?.getAttribute('data-density')).toBe('comfortable');
-    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('360');
+    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('288');
     act(() => root.render(<ConversationSidebar {...props} preferenceScope='user-b' />));
     expect(container.querySelector('aside')?.getAttribute('data-density')).toBe('compact');
-    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('296');
+    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('240');
     act(() => root.unmount());
   });
 
@@ -182,12 +218,12 @@ describe('ConversationSidebar', () => {
     act(() => container.querySelector<HTMLButtonElement>('.conversation-display-toggle')!.click());
     const density = container.querySelector<HTMLSelectElement>('[aria-label="Chat row density"]')!;
     act(() => { density.value = 'comfortable'; density.dispatchEvent(new Event('change', { bubbles: true })); });
-    expect(JSON.parse(localStorage.getItem('prismatix:chat-list:user-a')!)).toEqual({ width: 306, density: 'comfortable' });
+    expect(JSON.parse(localStorage.getItem('prismatix:chat-list:user-a')!)).toEqual({ width: 250, density: 'comfortable' });
     act(() => root.render(<ConversationSidebar {...props} preferenceScope='user-b' />));
     expect(localStorage.getItem('prismatix:chat-list:user-b')).toBeNull();
     act(() => root.render(<ConversationSidebar {...props} preferenceScope='user-a' />));
     expect(container.querySelector('aside')?.getAttribute('data-density')).toBe('comfortable');
-    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('306');
+    expect(container.querySelector('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('250');
     act(() => root.unmount());
   });
 

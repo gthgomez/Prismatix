@@ -419,3 +419,37 @@ html:has(.provider-settings:modal) {
   padding: 0.75rem;
   margin-block: 0.5rem;
 }
+
+.provider-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+}
+.provider-filters :is(input, select) {
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid var(--color-field-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  padding: 0.5rem;
+  font: inherit;
+  font-size: 1rem;
+}
+.provider-settings {
+  scroll-padding-block-start: 5rem;
+}
+.provider-settings .provider-model-star {
+  min-width: 44px;
+  min-height: 44px;
+}
+.provider-settings .provider-model-star.is-favorite {
+  color: var(--color-primary);
+}
+.provider-settings .provider-models-toggle {
+  text-align: start;
+  font-size: 0.875rem;
+}
+@media (max-width: 380px) {
+  .provider-filters { grid-template-columns: minmax(0, 1fr); }
+}

@@ -72,6 +72,34 @@ describe('ProviderSettings', () => {
     roots.splice(0).forEach((root) => act(() => root.unmount()));
   });
 
+  it('filters by public name and saved state without losing a draft or searching its value', () => {
+    const plugins = makePlugins(makeProvider(true));
+    plugins.providers.push({ ...makeProvider(false), id: 'openrouter', label: 'OpenRouter' });
+    roots.push(renderInto(document.createElement('div'), <ProviderSettings plugins={plugins} preferences={makePreferences()} onClose={vi.fn()} />));
+    const setInput = (selector: string, value: string) => act(() => {
+      const input = document.querySelector<HTMLInputElement>(selector)!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    setInput('[aria-label="OpenRouter API key"]', 'synthetic-draft');
+    const filter = document.querySelector<HTMLSelectElement>('[aria-label="Filter providers"]')!;
+    act(() => {
+      filter.value = 'saved';
+      filter.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('.provider-card')).toHaveLength(1);
+    expect(document.querySelector('.provider-card-label')?.textContent).toBe('OpenCode');
+    act(() => {
+      filter.value = 'all';
+      filter.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    setInput('[aria-label="Search providers"]', 'synthetic-draft');
+    expect(document.querySelectorAll('.provider-card')).toHaveLength(0);
+    setInput('[aria-label="Search providers"]', 'ROUTER');
+    expect(document.querySelector<HTMLInputElement>('[aria-label="OpenRouter API key"]')?.value).toBe('synthetic-draft');
+    expect(plugins.setKey).not.toHaveBeenCalled();
+  });
+
   it('allows connecting OpenCode Zen as an account provider', () => {
     const container = document.createElement('div');
     roots.push(

@@ -96,9 +96,8 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
 
   return (
     <section className='first-run-card' aria-labelledby='first-run-heading'>
-      <p className='first-run-welcome'>Welcome to Prismatix</p>
       <h2 id='first-run-heading' className='first-run-title'>Connect your AI provider</h2>
-      <p className='first-run-desc'>Connect OpenRouter to use multiple AI models with your own API key.</p>
+      <p className='first-run-desc'>Use one OpenRouter key for multiple models. Provider charges may apply.</p>
       {statusMessage && (
         <div className={`first-run-status ${statusTone ?? 'pending'}`} role='status'>
           {statusMessage}
@@ -122,11 +121,15 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
               className='first-run-input'
               placeholder='sk-or-v1-••••••••••••••••'
               value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
+              onChange={(e) => {
+                setApiKey(e.target.value);
+                setErrorMessage(null);
+                setStatusMessage(null);
+              }}
               disabled={isSubmitting}
               autoComplete='off'
               aria-invalid={!!errorMessage}
-              aria-describedby={errorMessage ? 'first-run-error' : undefined}
+              aria-describedby={errorMessage ? 'first-run-error first-run-key-hint' : 'first-run-key-hint'}
             />
             <button
               type='submit'
@@ -136,7 +139,7 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
               {isSubmitting ? 'Checking…' : 'Connect provider'}
             </button>
           </div>
-          <span className='first-run-hint'>
+          <span id='first-run-key-hint' className='first-run-hint'>
             Need a key? Get one at{' '}
             <a
               href='https://openrouter.ai/keys'
@@ -150,7 +153,7 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
         </div>
       </form>
 
-      <p className='first-run-desc'>Your key is encrypted when saved and is used to send requests to your provider.</p>
+      <p className='first-run-desc'>Your key is encrypted when saved. Requests go to your provider.</p>
 
       <div className='first-run-actions'>
         <button

@@ -118,7 +118,7 @@ async function signOut(page: Page) {
 }
 
 async function openHistory(page: Page) {
-  const sidebar = page.getByRole('complementary', { name: 'Conversations' });
+  const sidebar = page.getByRole('dialog', { name: 'Conversations' });
   const toggle = page.getByRole('button', { name: 'Toggle conversations sidebar' });
   if (await toggle.isVisible() && (await toggle.getAttribute('aria-expanded')) !== 'true') {
     await toggle.click();
@@ -190,7 +190,7 @@ test.describe('real backend', () => {
     await expect(sidebar.locator('.conversation-item-button').first()).toBeVisible({ timeout: 20000 });
     await sidebar.locator('.conversation-item-button').first().click();
 
-    await expect(page.getByText(prompt, { exact: false }).first()).toBeVisible({ timeout: 20000 });
+    await expect(page.locator('.messages-list').getByText(prompt, { exact: false }).first()).toBeVisible({ timeout: 20000 });
     await expect(page.getByText(STUB_TEXT).first()).toBeVisible({ timeout: 20000 });
   });
 
@@ -398,6 +398,9 @@ test.describe('real backend', () => {
     await expect(openRouterCardAgain.getByText(/No verified model inventory/i)).toBeVisible();
     await settingsAgain.getByRole('button', { name: 'Close provider plug-ins' }).click();
 
+    await page.getByRole('button', { name: 'Compare · 2 models' }).click();
+    await routingPanel.getByLabel('Workflow').selectOption('chat');
+    await routingPanel.getByRole('button', { name: 'Close routing details' }).click();
     await picker.click();
     await expect(page.getByRole('option', { name: /openai:gpt-6\.2-sol/i })).toHaveCount(0);
     await page.keyboard.press('Escape');

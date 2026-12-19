@@ -2,7 +2,8 @@
 
 .search-modal-backdrop {
   position: fixed;
-  inset: 0;
+  inset: var(--px-top, 0px) 0 auto;
+  height: var(--px-height, 100dvh);
   background: rgba(10, 15, 22, 0.75);
   backdrop-filter: blur(4px);
   z-index: 1000;
@@ -14,7 +15,7 @@
 
 .search-modal-container {
   width: min(44rem, 100%);
-  max-height: calc(100vh - 6rem);
+  max-height: 100%;
   background: var(--color-surface-elevated, #1a222d);
   border: 1px solid var(--color-border-strong, #2f3b4c);
   border-radius: var(--radius-lg, 12px);
@@ -160,13 +161,13 @@
 
 .search-role-badge.user {
   background: rgba(59, 130, 246, 0.2);
-  color: #60a5fa;
+  color: var(--color-text);
   border: 1px solid rgba(59, 130, 246, 0.3);
 }
 
 .search-role-badge.assistant {
   background: rgba(78, 205, 196, 0.2);
-  color: #4ecdc4;
+  color: var(--color-text);
   border: 1px solid rgba(78, 205, 196, 0.3);
 }
 
@@ -188,7 +189,7 @@
 
 .search-result-snippet mark {
   background: rgba(255, 196, 70, 0.25);
-  color: #ffc446;
+  color: var(--color-text);
   padding: 0.05rem 0.2rem;
   border-radius: 2px;
   font-weight: 600;
@@ -213,4 +214,16 @@
 
 .search-load-more-btn:hover:not(:disabled) {
   border-color: var(--color-primary, #4ecdc4);
+}
+
+.search-modal-container, .search-input-wrapper, .search-modal-input { min-width: 0; }
+.search-modal-container .search-modal-input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 0; }
+.search-state-message, .search-result-snippet { overflow-wrap: anywhere; }
+@media (max-width: 600px), (max-height: 500px) {
+  .search-modal-backdrop { padding: max(8px, env(safe-area-inset-top)) 8px 8px; }
+  .search-modal-container { max-height: min(100%, calc(100dvh - 16px)); }
+  .search-modal-header { padding: 8px; }
+  .search-input-wrapper { padding: 0 4px; gap: 4px; }
+  .search-modal-input { font-size: 16px; min-height: 44px; }
+  .search-modal-close, .search-clear-btn { min-height: 44px; min-width: 44px; }
 }

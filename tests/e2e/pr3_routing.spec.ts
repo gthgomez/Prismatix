@@ -143,7 +143,7 @@ test.describe('PR 3 Research and Routing Intelligence (E2E)', () => {
     }
   });
 
-  test('F15: routing feedback thumbs-up toggles on and off on assistant messages', async ({ page, isMobile }) => {
+  test('F15: routing feedback thumbs-up toggles on and off on assistant messages', async ({ page }) => {
     await setupAuthenticatedMock(page, {
       hasProviderKey: true,
       messages: [
@@ -175,11 +175,7 @@ test.describe('PR 3 Research and Routing Intelligence (E2E)', () => {
 
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Open first conversation
     const convItem = page.locator('.conversation-item').first();
@@ -187,6 +183,7 @@ test.describe('PR 3 Research and Routing Intelligence (E2E)', () => {
     await convItem.click();
 
     // Find thumbs up button within feedback-btn-group
+    await page.locator('.message-assistant .message-more > summary').click();
     const thumbsUpBtn = page.locator('.feedback-btn-group button').first();
     await expect(thumbsUpBtn).toBeVisible({ timeout: 5000 });
     await expect(thumbsUpBtn).toHaveAttribute('aria-pressed', 'false');

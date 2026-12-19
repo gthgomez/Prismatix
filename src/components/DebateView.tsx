@@ -68,14 +68,14 @@ export const DebateView: React.FC<DebateViewProps> = ({ participants, executionM
           <polyline points='6 9 12 15 18 9' />
         </svg>
         <span className='debate-view-label'>
-          Debate View
+          Compare viewpoints
         </span>
         <span className='debate-view-count'>
-          {participants.length} participants
+          {participants.length} {participants.length === 1 ? 'participant' : 'participants'}
         </span>
         {executionMode && (
           <span className={`debate-view-mode-tag ${executionMode}`}>
-            {executionMode === 'manual' ? 'Manual Peer Pairing' : 'Optimal Auto Pairing'}
+            {executionMode === 'manual' ? 'Manual pairing' : 'Automatic pairing'}
           </span>
         )}
         {profile && (
@@ -105,7 +105,7 @@ export const DebateView: React.FC<DebateViewProps> = ({ participants, executionM
               >
                 <div className='debate-panel-header'>
                   <div className='debate-panel-role-group'>
-                    <span className='debate-role-badge' style={{ background: color }}>
+                    <span className='debate-role-badge'>
                       {label}
                     </span>
                     <span className='debate-panel-model'>{participant.model}</span>
@@ -134,6 +134,8 @@ export const DebateView: React.FC<DebateViewProps> = ({ participants, executionM
                   <button
                     type='button'
                     className='debate-panel-expand'
+                    aria-expanded={isPanelExpanded}
+                    aria-label={`${isPanelExpanded ? 'Show less' : 'Show full response'} from ${label}`}
                     onClick={() => togglePanel(idx)}
                   >
                     {isPanelExpanded ? 'Show less' : 'Show full response'}

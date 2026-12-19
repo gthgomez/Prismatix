@@ -1,4 +1,5 @@
 import React from 'react';
+import '../styles/CompactComposer.css';
 import { AttachmentPreview } from './AttachmentPreview';
 import { FileUpload } from './FileUpload';
 import { ComposerModelPicker } from './ComposerModelPicker';
@@ -33,6 +34,7 @@ export interface ChatInputComposerProps {
   currentModel: RouterModel;
   manualModelOverride: string | null;
   debateSelection: DebateSelection;
+  comparisonMode?: boolean;
   enabledProviders: ReadonlySet<ProviderId>;
   routes: ServingRoute[];
   preferences: ModelPickerPreferencesHook;
@@ -58,6 +60,10 @@ export interface ChatInputComposerProps {
   onOpenUrlIngestion?: () => void;
   onOpenDocComparison?: () => void;
   onOpenImageGen?: () => void;
+  webSearchEnabled?: boolean;
+  onToggleWebSearch?: () => void;
+  researchMode?: boolean;
+  onToggleResearch?: () => void;
   isRecordingVoice?: boolean;
   onToggleVoiceDictation?: () => void;
 }
@@ -84,6 +90,7 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   currentModel,
   manualModelOverride,
   debateSelection,
+  comparisonMode = false,
   enabledProviders,
   routes,
   preferences,
@@ -109,11 +116,28 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   onOpenUrlIngestion,
   onOpenDocComparison,
   onOpenImageGen,
+  webSearchEnabled = false,
+  onToggleWebSearch,
+  researchMode = false,
+  onToggleResearch,
   isRecordingVoice = false,
   onToggleVoiceDictation,
 }) => {
+  const tools = React.useRef<HTMLDialogElement>(null);
+  const busy = isStreaming || isSendPending;
+  const switches = [
+    { name: 'Search web', title: 'Web search with your provider key', enabled: webSearchEnabled, toggle: onToggleWebSearch },
+    { name: 'Research', title: 'Multi-source research workflow', enabled: researchMode, toggle: onToggleResearch },
+  ];
+  const actions = [
+    { name: 'Prompt templates library', className: 'prompt-library-btn', run: onOpenPromptLibrary },
+    { name: 'Read web page URL', className: 'url-ingest-btn', run: onOpenUrlIngestion },
+    { name: 'Compare two documents', className: 'doc-compare-btn', run: onOpenDocComparison },
+    { name: 'Generate image (BYOK)', className: 'image-gen-btn', run: onOpenImageGen },
+  ];
+
   return (
-    <div className='chat-input-container'>
+    <div className='chat-input-container compact-composer'>
       <div className='input-wrapper'>
         {isSendPending && <div className='send-preflight-status' role='status'>Checking your daily budget before sending. Your draft is held in this tab.</div>}
         {providerSetupBlocked && (
@@ -144,30 +168,127 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
         {/* Input Row */}
         <div className='input-row glass-surface' data-glass-variant='floating' data-glass-mode='glass'>
           <div className='composer-primary-row'>
-          <FileUpload
-            onFileContent={onFileSelect}
-            onMultipleFiles={onMultipleFiles}
-            onPickerReady={onFilePickerReady}
-            disabled={isStreaming || isSendPending}
-            maxFiles={10}
-          />
-          <textarea
-            ref={inputRef}
-            value={input}
-            onChange={onChange}
-            onKeyDown={onKeyDown}
-            placeholder={
-              draftAttachments.length > 0
-                ? hasPendingVideoUploads
-                  ? 'Video is processing... sending is disabled until ready.'
-                  : 'Add a message (optional)...'
-                : 'Ask anything…'
-            }
-            aria-label='Message Prismatix'
-            className='chat-input'
-            disabled={isStreaming || isSendPending}
-            rows={1}
-          />
+            <textarea
+              ref={inputRef}
+              value={input}
+              onChange={onChange}
+              onKeyDown={onKeyDown}
+              placeholder={
+                draftAttachments.length > 0
+                  ? hasPendingVideoUploads
+                    ? 'Video is processing... sending is disabled until ready.'
+                    : 'Add a message (optional)...'
+                  : 'Ask anything…'
+              }
+              aria-label='Message Prismatix'
+              className='chat-input'
+              disabled={busy}
+              rows={1}
+            />
+          </div>
+          <div className='composer-tool-row'>
+            <button
+              type='button'
+              className='composer-tool-btn add-tools'
+              aria-label='Add files and tools'
+              title='Add files and tools'
+              aria-haspopup='dialog'
+              disabled={busy}
+              onClick={(event) => { event.currentTarget.focus(); tools.current?.showModal(); }}
+            >
+              <svg width='20' height='20' viewBox='0 0 20 20' aria-hidden='true'>
+                <path d='M3 10h14M10 3v14' fill='none' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round' />
+              </svg>
+            </button>
+            {/* Keep the native input mounted for direct attachment shortcuts. */}
+            <dialog
+              className='composer-tools-dialog'
+              ref={tools}
+              aria-label='Add files and tools'
+              onClick={(event) => {
+                if (event.target === event.currentTarget) tools.current?.close();
+              }}
+            >
+              <div role='group' aria-label='Composer tools' className='composer-tools-list'>
+                <header>
+                  <strong>Files and tools</strong>
+                  <button type='button' aria-label='Close tools' onClick={() => tools.current?.close()}>×</button>
+                </header>
+                <div className='composer-file-action' onClick={(event) => {
+                  if ((event.target as Element).closest('button')) tools.current?.close();
+                }}>
+                  <FileUpload
+                    onFileContent={onFileSelect}
+                    onMultipleFiles={onMultipleFiles}
+                    onPickerReady={onFilePickerReady}
+                    disabled={busy}
+                    maxFiles={10}
+                  />
+                </div>
+                {switches.map(({ name, title, enabled, toggle }) => toggle && (
+                  <button key={name} type='button' disabled={busy} title={title} aria-pressed={enabled}
+                    onClick={() => { tools.current?.close(); toggle(); }}>
+                    {name}<span aria-hidden='true'>{enabled ? 'On' : 'Off'}</span>
+                  </button>
+                ))}
+                {actions.map(({ name, className, run }) => run && (
+                  <button key={name} type='button' className={className} disabled={busy}
+                    onClick={() => { tools.current?.close(); run(); }}>
+                    {name}
+                  </button>
+                ))}
+              </div>
+            </dialog>
+          </div>
+          {switches.some(({ enabled, toggle }) => enabled && toggle) && (
+            <div className='composer-active-tools'>
+              {switches.map(({ name, enabled, toggle }) => enabled && toggle && (
+                <button key={name} type='button' disabled={busy} aria-label={`Turn off ${name}`} onClick={toggle}>
+                  {name} <span aria-hidden='true'>×</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className='composer-model-bar'>
+            {comparisonMode ? (
+              <button type="button" className="composer-mode-switch" disabled={busy}
+                onClick={openRoutingDebateMenu} aria-controls="arctic-routing-panel">
+                Compare · 2 models
+              </button>
+            ) : <ComposerModelPicker
+              currentModel={currentModel}
+              manualModelOverride={manualModelOverride}
+              enabledProviders={enabledProviders}
+              routes={routes}
+              preferences={preferences}
+              inputRef={inputRef}
+              geminiFlashThinkingLevel={geminiFlashThinkingLevel}
+              debateSelection={debateSelection}
+              onModelSelect={onModelSelect}
+              onClearOverride={onClearOverride}
+              onGeminiThinkingChange={onGeminiThinkingChange}
+              onOpenProviderSettings={onOpenProviderSettings}
+              disabled={busy}
+            />}
+          </div>
+          {onToggleVoiceDictation && (
+            <button
+              type='button'
+              className={`composer-tool-btn voice-dictation-btn ${isRecordingVoice ? 'is-recording' : ''}`}
+              onClick={onToggleVoiceDictation}
+              disabled={busy}
+              aria-label={isRecordingVoice ? 'Stop voice recording' : 'Voice dictation'}
+              title={isRecordingVoice ? 'Stop voice recording' : 'Voice dictation (speech to text)'}
+              aria-pressed={isRecordingVoice}
+            >
+              <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                <path d='M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z' />
+                <path d='M19 10v2a7 7 0 0 1-14 0v-2' />
+                <line x1='12' y1='19' x2='12' y2='23' />
+                <line x1='8' y1='23' x2='16' y2='23' />
+              </svg>
+            </button>
+          )}
           <button
             type='button'
             onClick={onSend}
@@ -213,109 +334,6 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
               </svg>
             </button>
           )}
-          </div>
-          {(onOpenPromptLibrary || onOpenUrlIngestion || onOpenDocComparison || onOpenImageGen || onToggleVoiceDictation) && (
-            <div className='composer-tool-row' role='toolbar' aria-label='Composer tools'>
-              {onOpenPromptLibrary && (
-                <button
-                  type='button'
-                  className='composer-tool-btn prompt-library-btn'
-                  onClick={onOpenPromptLibrary}
-                  disabled={isStreaming || isSendPending}
-                  aria-label='Prompt templates library'
-                  title='Prompt templates library'
-                >
-                  <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <path d='M4 19.5A2.5 2.5 0 0 1 6.5 17H20' />
-                    <path d='M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z' />
-                  </svg>
-                </button>
-              )}
-              {onOpenUrlIngestion && (
-                <button
-                  type='button'
-                  className='composer-tool-btn url-ingest-btn'
-                  onClick={onOpenUrlIngestion}
-                  disabled={isStreaming || isSendPending}
-                  aria-label='Read web page URL'
-                  title='Read web page URL'
-                >
-                  <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <path d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' />
-                    <path d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' />
-                  </svg>
-                </button>
-              )}
-              {onOpenDocComparison && (
-                <button
-                  type='button'
-                  className='composer-tool-btn doc-compare-btn'
-                  onClick={onOpenDocComparison}
-                  disabled={isStreaming || isSendPending}
-                  aria-label='Compare two documents'
-                  title='Compare two documents side-by-side'
-                >
-                  <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <path d='M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8z' />
-                    <polyline points='14 3 14 8 20 8' />
-                    <line x1='9' y1='13' x2='15' y2='13' />
-                    <line x1='9' y1='17' x2='13' y2='17' />
-                  </svg>
-                </button>
-              )}
-              {onOpenImageGen && (
-                <button
-                  type='button'
-                  className='composer-tool-btn image-gen-btn'
-                  onClick={onOpenImageGen}
-                  disabled={isStreaming || isSendPending}
-                  aria-label='Generate image (BYOK)'
-                  title='Generate image with BYOK model'
-                >
-                  <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <rect x='3' y='3' width='18' height='18' rx='2' ry='2' />
-                    <circle cx='8.5' cy='8.5' r='1.5' />
-                    <polyline points='21 15 16 10 5 21' />
-                  </svg>
-                </button>
-              )}
-              {onToggleVoiceDictation && (
-                <button
-                  type='button'
-                  className={`composer-tool-btn voice-dictation-btn ${isRecordingVoice ? 'is-recording' : ''}`}
-                  onClick={onToggleVoiceDictation}
-                  disabled={isStreaming || isSendPending}
-                  aria-label={isRecordingVoice ? 'Stop voice recording' : 'Voice dictation'}
-                  title={isRecordingVoice ? 'Stop voice recording' : 'Voice dictation (speech to text)'}
-                  aria-pressed={isRecordingVoice}
-                >
-                  <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <path d='M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z' />
-                    <path d='M19 10v2a7 7 0 0 1-14 0v-2' />
-                    <line x1='12' y1='19' x2='12' y2='23' />
-                    <line x1='8' y1='23' x2='16' y2='23' />
-                  </svg>
-                </button>
-              )}
-            </div>
-          )}
-          <div className='composer-model-bar'>
-            <ComposerModelPicker
-              currentModel={currentModel}
-              manualModelOverride={manualModelOverride}
-              enabledProviders={enabledProviders}
-              routes={routes}
-              preferences={preferences}
-              inputRef={inputRef}
-              geminiFlashThinkingLevel={geminiFlashThinkingLevel}
-              debateSelection={debateSelection}
-              onModelSelect={onModelSelect}
-              onClearOverride={onClearOverride}
-              onGeminiThinkingChange={onGeminiThinkingChange}
-              onOpenProviderSettings={onOpenProviderSettings}
-              disabled={isStreaming || isSendPending}
-            />
-          </div>
         </div>
 
         {showPromptStarters && (

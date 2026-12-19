@@ -24,16 +24,15 @@ for (const viewport of viewports) {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await setupAuthenticatedMock(page, { hasProviderKey: false, conversations: [], messages: [] });
     await signInAsMockUser(page);
-    if (viewport.width > 768) await expect(page.locator('.conversation-sidebar')).toBeVisible();
+    await expect(page.locator('.conversation-sidebar')).toBeHidden();
     await expect(page.locator('.first-run-card')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Connect provider' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Try the public demo' })).toBeVisible();
 
-    if (viewport.width <= 768) {
-      await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
-      await expect(page.locator('.conversation-sidebar')).toBeVisible();
-      await page.getByRole('button', { name: 'Close sidebar' }).click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
+    await expect(page.locator('.conversation-sidebar')).toBeVisible();
+    await page.getByRole('button', { name: 'Close sidebar' }).click();
+    await expect(page.locator('.conversation-sidebar')).toBeHidden();
 
     await expect(page.getByRole('toolbar', { name: 'Routing and research controls' })).toBeHidden();
 

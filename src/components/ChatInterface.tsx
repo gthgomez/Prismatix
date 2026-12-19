@@ -20,7 +20,7 @@ import { BudgetGuard } from './BudgetGuard';
 import { evaluateBudget } from '../utils/budgetEvaluator';
 import { CostEstimator } from './CostEstimator';
 import { SpendTracker } from './SpendTracker';
-import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { useChatWorkspace } from '../hooks/useChatWorkspace';
 import { ConversationSidebar } from './ConversationSidebar';
 import { ChatBackdrop } from './ChatBackdrop';
 import { ChatMessageItem } from './ChatMessageItem';
@@ -33,6 +33,7 @@ import {
   SEND_BLOCKED_TITLES,
 } from './chatTypes';
 import '../styles/ChatInterface.css';
+import '../styles/ChatWorkspace.css';
 
 // Shown when the user submits while provider readiness is still resolving.
 // It is intentionally transient: it clears as soon as the check completes and
@@ -209,7 +210,6 @@ const DAILY_BUDGET_LIMIT_USD = 2.0;
 // Backend-first rollout: enable only after PX08 is applied in the target Supabase project.
 const PX08_COMPARE_DURABILITY_ENABLED = import.meta.env.VITE_PX08_COMPARE_DURABILITY === 'true';
 const VIDEO_NAME_PATTERN = /\.(mp4|mov|avi|mkv|webm|m4v)$/i;
-const CHATS_HIDDEN_KEY = 'prismatix.sidebar.chatsHidden';
 const spendCapSelectValue = (value: number | null) => value === null ? 'none' : value.toFixed(2);
 
 const PROMPT_STARTERS: PromptStarter[] = [
@@ -411,9 +411,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const sendLockRef = useRef<{ userId?: string; accountGeneration: number; conversationId: string | null } | null>(null);
   const [isWaitingFirstToken, setIsWaitingFirstToken] = useState(false);
   const [currentModel, setCurrentModel] = useState<RouterModel>('gemini-3.8-flash');
-  const [currentComplexity, setCurrentComplexity] = useState<number>(50);
+
   const [showUserMenu, setShowUserMenu] = useState(false);
-  const [showModelSelector, setShowModelSelector] = useState(false);
   // Server/client tariff skew (PX02 release identity): subtle hint only.
   const [catalogSkewed, setCatalogSkewed] = useState(isCatalogSkewed());
   useEffect(() => subscribeCatalogSkew(() => setCatalogSkewed(isCatalogSkewed())), []);
@@ -587,7 +586,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   }, [user?.id]);
   const [comparisonModelA, setComparisonModelA] = useState('');
   const [comparisonModelB, setComparisonModelB] = useState('');
-  const [routingPanelOpen, setRoutingPanelOpen] = useState(false);
+  const { routingPanelOpen, setRoutingPanelOpen, sidebarOpen, pinned, togglePin,
+    closeHistory, closeFloating, handleSidebarToggle } = useChatWorkspace();
+  const [globalQuery, setGlobalQuery] = useState('');
   const routingPanelRef = useRef<HTMLElement>(null);
   const routingToggleRef = useRef<HTMLButtonElement>(null);
   const filePickerRef = useRef<(() => void) | null>(null);
@@ -616,19 +617,25 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   }, [setComparisonEnabled]);
 
   useEffect(() => {
-    const closeCompactDrawerAtWideBreakpoint = () => {
-      if (window.innerWidth > 1200) setRoutingPanelOpen(false);
-    };
-    window.addEventListener('resize', closeCompactDrawerAtWideBreakpoint);
-    return () => window.removeEventListener('resize', closeCompactDrawerAtWideBreakpoint);
-  }, []);
-
-  useEffect(() => {
     const toggle = routingToggleRef.current;
-    if (!routingPanelOpen || window.innerWidth > 1200) return;
+    if (!routingPanelOpen) return;
     const closeButton = routingPanelRef.current?.querySelector<HTMLButtonElement>('.arctic-routing-close');
     closeButton?.focus();
     const handleRoutingKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Tab' && routingPanelRef.current) {
+        const tabbable = Array.from(routingPanelRef.current.querySelectorAll<HTMLElement>(
+          'button:enabled, select:enabled, input:enabled, summary, a[href], [tabindex="0"]',
+        )).filter(node => node.getClientRects().length > 0);
+        const first = tabbable[0];
+        const last = tabbable[tabbable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
+      }
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         setRoutingPanelOpen(false);
@@ -637,9 +644,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     window.addEventListener('keydown', handleRoutingKeyDown);
     return () => {
       window.removeEventListener('keydown', handleRoutingKeyDown);
-      if (toggle?.isConnected) toggle.focus();
+      if (toggle?.isConnected && !document.querySelector('dialog[open]')) toggle.focus({ preventScroll: true });
     };
-  }, [routingPanelOpen]);
+  }, [routingPanelOpen, setRoutingPanelOpen]);
   const [routingProfile, setRoutingProfile] = useState(() => getLocalPreferences(user?.id).routingProfile);
   const [maxSpendCap, setMaxSpendCap] = useState(() => getLocalPreferences(user?.id).maxSpendCap);
 
@@ -647,24 +654,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const [actionNotice, setActionNotice] = useState<{ message: string; type: 'error' | 'success' } | null>(null);
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
-  useEffect(() => {
-    if (!routingPanelOpen || (!selectedConversationId && messages.length === 0)) return;
-    const closeCompactRoutingPanel = () => {
-      if (window.innerWidth > 1200) setRoutingPanelOpen(false);
-    };
-    window.addEventListener('resize', closeCompactRoutingPanel);
-    return () => window.removeEventListener('resize', closeCompactRoutingPanel);
-  }, [routingPanelOpen, selectedConversationId, messages.length]);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  // Past-chats visibility, persisted per browser. Hidden means the list is
-  // collapsed; the header history button brings it back.
-  const [chatsHidden, setChatsHidden] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem(CHATS_HIDDEN_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
   const [contextExcludedCount, setContextExcludedCount] = useState(0);
   const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
@@ -725,7 +714,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const userMenuRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const modelSelectorRef = useRef<HTMLDivElement>(null);
   const [chatHeaderElement, setChatHeaderElement] = useState<HTMLElement | null>(null);
   const costEstimatorHideTimeoutRef = useRef<number | null>(null);
   // PX06: the in-flight request's abort controller (Stop control) and the
@@ -817,7 +805,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   // Scroll only when a new message bubble is created, and only if user is near bottom.
   useEffect(() => {
     if (messages.length === 0) return;
-    if (!shouldStickToBottomRef.current && !isStreaming) return;
+    if (!shouldStickToBottomRef.current) return;
     if (isStreaming) {
       messagesEndRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'end' });
       return;
@@ -933,9 +921,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const handleClickOutside = (e: MouseEvent) => {
       if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
         setShowUserMenu(false);
-      }
-      if (modelSelectorRef.current && !modelSelectorRef.current.contains(e.target as Node)) {
-        setShowModelSelector(false);
       }
       const target = e.target as HTMLElement;
       if (expandedMetadataIdx !== null && !target.closest('.message-metadata-container')) {
@@ -1066,13 +1051,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setManualModelOverride(model);
     const route = providerPlugins.routes.find((candidate) => candidate.id === model);
     setCurrentModel((route?.canonicalId ?? model) as RouterModel);
-    setShowModelSelector(false);
   };
 
   // Clear manual override (let router decide)
   const clearModelOverride = () => {
     setManualModelOverride(null);
-    setShowModelSelector(false);
   };
 
   const clearCostEstimatorHideTimer = () => {
@@ -1133,33 +1116,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       root.style.removeProperty('--prismatix-chat-header-h');
     };
   }, [chatHeaderElement]);
-
-  // The compact saved-chat action rail scrolls horizontally. Anchor its model
-  // menu to the trigger in viewport coordinates so the fixed popover can escape
-  // that rail's overflow clip without changing the wide or mobile variants.
-  useLayoutEffect(() => {
-    const root = document.documentElement;
-    if (!showModelSelector) {
-      root.style.removeProperty('--prismatix-model-dropdown-right');
-      return;
-    }
-    const apply = () => {
-      const trigger = modelSelectorRef.current?.querySelector<HTMLElement>('.model-indicator-button');
-      if (!trigger) return;
-      const rightInset = Math.max(8, window.innerWidth - trigger.getBoundingClientRect().right);
-      root.style.setProperty('--prismatix-model-dropdown-right', `${Math.ceil(rightInset)}px`);
-    };
-    apply();
-    window.addEventListener('resize', apply);
-    window.addEventListener('scroll', apply, true);
-    window.visualViewport?.addEventListener('resize', apply);
-    return () => {
-      window.removeEventListener('resize', apply);
-      window.removeEventListener('scroll', apply, true);
-      window.visualViewport?.removeEventListener('resize', apply);
-      root.style.removeProperty('--prismatix-model-dropdown-right');
-    };
-  }, [showModelSelector, chatHeaderElement]);
 
   // ── PX07 conversation continuity ─────────────────────────────────────────
   const mapLoadedMessages = async (loaded: LoadedMessage[]): Promise<Message[]> => {
@@ -1768,35 +1724,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setDuplicateNotice(null);
     setContextExcludedCount(0);
     setConversationLoadError(null);
-  };
-
-  const toggleChatsHidden = () => {
-    const restoringChats = chatsHidden;
-    setChatsHidden((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(CHATS_HIDDEN_KEY, next ? '1' : '0');
-      } catch {
-        // Storage unavailable (private mode etc.) — state still toggles for the session.
-      }
-      return next;
-    });
-    if (!chatsHidden) setSidebarOpen(false);
-    else if (restoringChats && window.innerWidth > 768) {
-      window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.conversation-new-button')?.focus());
-    }
-  };
-
-  const handleSidebarToggle = () => {
-    if (chatsHidden) {
-      setChatsHidden(false);
-      try {
-        window.localStorage.setItem(CHATS_HIDDEN_KEY, '0');
-      } catch {
-        // ignore
-      }
-    }
-    setSidebarOpen((prev) => !prev);
   };
 
   const handleArchiveConversation = async (id: string, archived: boolean) => {
@@ -2499,7 +2426,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         model,
         reportedModel,
         provider,
-        complexityScore,
         modelId,
         modelOverride: appliedOverride,
         geminiFlashThinkingLevel: appliedGeminiThinkingLevel,
@@ -2547,7 +2473,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       setReportedCostModel(model ? undefined : reportedModel);
       setRouterPricingVersion(costPricingVersion ?? undefined);
       setRouterEstimateUsd(costEstimateUsd);
-      setCurrentComplexity(complexityScore);
 
       const streamStartMs = Date.now();
       const recoveryId = executionId || clientRequestId || `${sendConversationId}-${streamStartMs}`;
@@ -3327,7 +3252,36 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog.provider-settings[open], dialog.composer-model-popover[open]')) return;
+      if (e.defaultPrevented) return;
+      if (showUserMenu && e.key === 'Escape') {
+        e.preventDefault();
+        setShowUserMenu(false);
+        userMenuRef.current?.querySelector<HTMLButtonElement>('.user-button')?.focus();
+        return;
+      }
+      if (showUserMenu && (e.ctrlKey || e.metaKey || e.key === '?')) setShowUserMenu(false);
+      if (document.querySelector('dialog[open]')) {
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && ['k', 'm'].includes(e.key.toLowerCase()) &&
+            document.querySelector('dialog.composer-model-popover[open]')) {
+          e.preventDefault();
+          document.querySelector<HTMLButtonElement>('.composer-model-close')?.click();
+        }
+        return;
+      }
+      const modal = document.querySelector('[aria-modal="true"]:not([hidden])');
+      if (routingPanelOpen || modal || (sidebarOpen && !pinned)) {
+        if (!(e.metaKey || e.ctrlKey)) return;
+        const key = e.key.toLowerCase();
+        if (e.shiftKey && key === 'f' && isGlobalSearchOpen) {
+          e.preventDefault();
+          setIsGlobalSearchOpen(false);
+          setGlobalQuery('');
+          return;
+        }
+        if (!['s', 'o', 'f', 'k', 'm'].includes(key)) return;
+        e.preventDefault();
+        if (!(sidebarOpen && !pinned && e.shiftKey && ['s', 'f', 'o'].includes(key))) return;
+      }
       const activeTag = (document.activeElement?.tagName || '').toLowerCase();
       const isInputFocused =
         activeTag === 'input' ||
@@ -3348,31 +3302,34 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 'o' || e.key === 'O')) {
         e.preventDefault();
+        closeFloating();
         handleNewChatRef.current();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 's' || e.key === 'S')) {
         e.preventDefault();
-        setSidebarOpen((prev) => !prev);
+        handleSidebarToggle();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 'f' || e.key === 'F')) {
         e.preventDefault();
+        closeFloating();
+        setGlobalQuery('');
         setIsGlobalSearchOpen((prev) => !prev);
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
-        setShowModelSelector((prev) => !prev);
+        document.querySelector<HTMLButtonElement>('.composer-model-pill, .composer-mode-switch')?.click();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
-        setShowModelSelector((prev) => !prev);
+        document.querySelector<HTMLButtonElement>('.composer-model-pill, .composer-mode-switch')?.click();
         return;
       }
 
@@ -3387,7 +3344,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     return () => {
       window.removeEventListener('keydown', handleGlobalShortcuts);
     };
-  }, [isShortcutsOpen, isStreaming]);
+  }, [showUserMenu, isShortcutsOpen, isStreaming, isGlobalSearchOpen, routingPanelOpen, sidebarOpen, pinned, closeFloating, handleSidebarToggle]);
 
   const handleCloseShortcuts = useCallback(() => {
     setIsShortcutsOpen(false);
@@ -3417,11 +3374,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       // Start a fresh deterministic conversation (New Chat) and clear selection.
       handleNewChat();
       setCurrentModel('gemini-3.8-flash');
-      setCurrentComplexity(50);
       setDraftAttachments([]);
       setManualModelOverride(null);
       setGeminiFlashThinkingLevel('high');
-      setDebateSelection('off');
+      selectWorkspaceMode('chat');
       setBudgetConfirm(null);
       setCurrentUsage(null);
       setSessionCostTotal(0);
@@ -3460,12 +3416,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   // Server-selected IDs can be ahead of the deployed catalog; degrade, never crash.
   const modelConfig = getCatalogEntry(currentModel);
   const selectedServingRoute = providerPlugins.routes.find((route) => route.id === manualModelOverride);
-  const routingDraftText = [
+  const lastAnswer = routingPanelOpen ? messages.slice().reverse().find(message => message.role === 'assistant') : undefined;
+  const routingDraftText = routingPanelOpen ? [
     ...messages.map((message) => `${message.role}: ${extractTextContent(message.content)}`),
     `user: ${input.trim() || (draftAttachments.length ? 'Analyze the attached files.' : '')}`,
-  ].filter(Boolean).join('\n');
+  ].filter(Boolean).join('\n') : '';
   const routingImageCount = draftAttachments.filter((file) => file.isImage).length;
-  const routingDraftEstimate = input.trim() || draftAttachments.length > 0
+  const routingDraftEstimate = routingPanelOpen && (input.trim() || draftAttachments.length > 0)
     ? comparisonMode
       ? (() => {
           const estimateA = estimateIdentifierCost(comparisonModelA, routingDraftText, routingImageCount, providerPlugins.routes);
@@ -3504,7 +3461,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   const openRoutingDebateMenu = () => {
     setShowUserMenu(false);
-    setShowModelSelector(true);
+    setRoutingPanelOpen(true);
   };
 
   const currentConversationForExport: ExportableConversation | null = selectedConversationId
@@ -3547,46 +3504,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               onClick={handleSidebarToggle}
               aria-label='Toggle conversations sidebar'
               aria-expanded={sidebarOpen}
+              aria-controls='conversation-sidebar'
             >
               ☰
             </button>
-            <button
-              type='button'
-              className='header-button chats-toggle-button'
-              onClick={toggleChatsHidden}
-              aria-pressed={!chatsHidden}
-              aria-label={chatsHidden ? 'Show past chats' : 'Hide past chats'}
-              data-tooltip={chatsHidden ? 'Show past chats' : 'Hide past chats'}
-              title={chatsHidden ? 'Show past chats' : 'Hide past chats'}
-            >
-              <svg
-                width='18'
-                height='18'
-                viewBox='0 0 24 24'
-                fill='none'
-                stroke='currentColor'
-                strokeWidth='2'
-                aria-hidden='true'
-              >
-                {chatsHidden ? (
-                  <>
-                    <path d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' />
-                    <path d='M3 3v5h5' />
-                    <polyline points='12 7 12 12 15 15' />
-                  </>
-                ) : (
-                  <>
-                    <path d='M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' />
-                    <path d='M21 3v5h-5' />
-                    <polyline points='12 7 12 12 9 15' />
-                  </>
-                )}
+            <button type="button" className="px-new" aria-label="New chat" title="New chat (Ctrl+Shift+O)"
+              disabled={isStreaming || isSendPending} onClick={handleNewChat}>
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <path d="M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-9M10 14l1-4 8-8 3 3-8 8z"/>
               </svg>
             </button>
-            <div className='header-title'>
-              <img className='header-brand-mark' src='/prismatix-icon-draft.svg' alt='' />
-              <h1>Prismatix</h1>
-            </div>
+            <span className="px-title">{conversations.find(item => item.id === selectedConversationId)?.title || 'Prismatix'}</span>
           </div>
           <div className='header-actions'>
           {showCostEstimator && !showProviderSettings && (
@@ -3616,8 +3544,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             ref={routingToggleRef}
             aria-expanded={routingPanelOpen}
             aria-controls='arctic-routing-panel'
-            aria-label={routingPanelOpen ? 'Close routing details' : 'Routing details'}
-            onClick={() => setRoutingPanelOpen((open) => !open)}
+            aria-label='Routing details'
+            onClick={() => { closeFloating(); setRoutingPanelOpen((open) => !open); }}
           >
             <span className='arctic-routing-toggle-label'>{routingPanelOpen ? 'Close routing details' : 'Routing details'}</span>
             <svg className='arctic-routing-toggle-icon' viewBox='0 0 24 24' width='18' height='18' fill='none' stroke='currentColor' strokeWidth='2' aria-hidden='true'>
@@ -3657,146 +3585,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             </button>
           </div>
 
-            {/* Model Selector - CLICKABLE */}
-            <div className='model-selector-container' ref={modelSelectorRef}>
-              <button
-                type='button'
-                className='model-indicator-button'
-                aria-label={manualModelOverride ? `Choose model: ${selectedServingRoute?.name ?? modelConfig.name}` : 'Choose routing mode: automatic'}
-                aria-expanded={showModelSelector}
-                onClick={() => setShowModelSelector(!showModelSelector)}
-                style={{ '--model-color': manualModelOverride ? modelConfig.color : 'var(--color-primary)' } as React.CSSProperties}
-                title={manualModelOverride
-                  ? `Manual: ${selectedServingRoute?.name ?? modelConfig.name}`
-                  : 'Automatic model selection; choose a manual override'}
-              >
-                {manualModelOverride && <span className='model-icon' aria-hidden='true'>{modelConfig.icon}</span>}
-                <span className='model-name'>
-                  {manualModelOverride ? selectedServingRoute?.name ?? modelConfig.name : (
-                    <><span className='routing-label-wide'>Auto routing</span><span className='routing-label-compact'>Auto</span></>
-                  )}
-                </span>
-                {manualModelOverride && <span className='manual-badge'>Manual</span>}
-                {debateSelection !== 'off' && (
-                  <span className='debate-badge'>
-                    {debateSelection === 'auto' ? 'Debate (Auto)' : 'Debate'}
-                  </span>
-                )}
-                <svg
-                  className={`dropdown-chevron ${showModelSelector ? 'open' : ''}`}
-                  width='12'
-                  height='12'
-                  viewBox='0 0 24 24'
-                  fill='none'
-                  stroke='currentColor'
-                  strokeWidth='3'
-                >
-                  <polyline points='6 9 12 15 18 9' />
-                </svg>
-              </button>
-
-              {/* Model Dropdown */}
-              {showModelSelector && (
-                <ModelSelectorDropdown
-                  currentModel={currentModel}
-                  currentComplexity={currentComplexity}
-                  manualModelOverride={manualModelOverride}
-                  geminiFlashThinkingLevel={geminiFlashThinkingLevel}
-                  debateSelection={debateSelection}
-                  sendValidationError={sendValidationError}
-                  enabledProviders={enabledProviders}
-                  routes={providerPlugins.routes}
-                  preferences={modelPreferences}
-                  onModelSelect={handleModelSelect}
-                  onClearOverride={clearModelOverride}
-                  onGeminiThinkingChange={setGeminiFlashThinkingLevel}
-                  onDebateChange={(sel) => {
-                    setDebateSelection(sel);
-                    if (sel !== 'off') {
-                      setComparisonEnabled(false);
-                    }
-                    if (sendValidationError) setSendValidationError(null);
-                  }}
-                  onClearValidationError={() => setSendValidationError(null)}
-                  onOpenProviderSettings={() => {
-                    setShowProviderSettings(true);
-                    setShowModelSelector(false);
-                  }}
-                  onClose={() => setShowModelSelector(false)}
-                />
-              )}
-            </div>
-
             <div className='header-utility-bar header-utility-bar-trailing'>
-            <button
-              type='button'
-              onClick={() => setIsGlobalSearchOpen(true)}
-              className='header-button search-button'
-              title='Global Search (Ctrl+K)'
-              aria-label='Search all past conversations and messages'
-              data-tooltip='Global Search'
-            >
-              <svg
-                width='18'
-                height='18'
-                viewBox='0 0 24 24'
-                fill='none'
-                stroke='currentColor'
-                strokeWidth='2'
-                aria-hidden='true'
-              >
-                <circle cx='11' cy='11' r='8' />
-                <line x1='21' y1='21' x2='16.65' y2='16.65' />
-              </svg>
-            </button>
-            <button type='button' className='header-button memory-trigger' aria-label={lastRecall?.conversationId === selectedConversationId ? `Memory: ${lastRecall.hits} recalled` : 'Memory'} aria-haspopup='dialog' aria-expanded={showMemorySettings} onClick={() => setShowMemorySettings(true)}>
-              <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' aria-hidden='true'><rect x='5' y='5' width='14' height='14' rx='3' /><path d='M9 1v4m6-4v4M9 19v4m6-4v4M1 9h4m-4 6h4m14-6h4m-4 6h4' /></svg>
-              <span className='memory-trigger-label'>Memory</span>
-              {lastRecall?.conversationId === selectedConversationId && <span className='memory-recall-count' aria-hidden='true'>{lastRecall.hits}</span>}
-            </button>
-            <button
-              type='button'
-              onClick={() => setShowProviderSettings(true)}
-              className='header-button provider-plugins-button'
-              title='Provider plug-ins'
-              aria-label='Provider plug-ins'
-              data-tooltip='Provider plug-ins'
-              aria-haspopup='dialog'
-              aria-expanded={showProviderSettings}
-            >
-              <svg
-                width='18'
-                height='18'
-                viewBox='0 0 24 24'
-                fill='none'
-                stroke='currentColor'
-                strokeWidth='2'
-                aria-hidden='true'
-              >
-                <path d='M12 22v-5' />
-                <path d='M9 8V2' />
-                <path d='M15 8V2' />
-                <path d='M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z' />
-              </svg>
-            </button>
-
-            {canInstallPwa && (
-              <button
-                type='button'
-                className='header-button install-pwa-button'
-                onClick={handleInstallPwa}
-                title='Install Prismatix as web app'
-                aria-label='Install Prismatix as web app'
-              >
-                <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' aria-hidden='true'>
-                  <path d='M12 3v12' />
-                  <path d='m7 10 5 5 5-5' />
-                  <path d='M5 21h14' />
-                </svg>
-                <span className='install-pwa-label'>Install</span>
-              </button>
-            )}
-
             {/* User Menu */}
             <div className='user-menu-container' ref={userMenuRef}>
               <button
@@ -3851,6 +3640,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                     </svg>
                     Provider plug-ins
                   </button>
+                  <button type="button" className="dropdown-item" onClick={() => { setShowUserMenu(false); setShowMemorySettings(true); }}>
+                    Memory{lastRecall?.conversationId === selectedConversationId && lastRecall ? ' · ' + lastRecall.hits + ' recalled' : ''}
+                  </button>
+                  <button type="button" className="dropdown-item" onClick={() => { setShowUserMenu(false); setIsShortcutsOpen(true); }}>Keyboard shortcuts</button>
                   {onToggleTheme && (
                     <button type='button' className='dropdown-item' aria-pressed={theme === 'dark'} onClick={onToggleTheme}>
                       Dark theme
@@ -3890,8 +3683,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   );
 
   return (
-    <div className={`app-with-sidebar arctic-workbench arctic-new-chat ${messages.length > 0 || selectedConversationId ? 'arctic-has-history' : ''} ${failedTurnDraft ? 'arctic-recovering' : ''} ${chatsHidden ? 'chats-hidden' : ''}`}>
-      {!chatsHidden && (
+    <div className={`app-with-sidebar arctic-workbench arctic-new-chat ${messages.length > 0 || selectedConversationId ? 'arctic-has-history' : ''} ${failedTurnDraft ? 'arctic-recovering' : ''} px-shell ${pinned ? 'px-pinned' : ''}`}>
         <ConversationSidebar
           preferenceScope={user?.id ?? null}
           conversations={conversations}
@@ -3899,17 +3691,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           isLoading={conversationsLoading}
           disabled={isStreaming || isSendPending}
           isOpen={sidebarOpen}
+          pinned={pinned}
+          onTogglePin={togglePin}
           hasMore={hasMoreConversations}
           isLoadingMore={isLoadingMoreConversations}
           loadMoreError={loadMoreConversationsError}
           loadError={conversationsError}
           onRetry={() => void refreshConversations(activeProjectId)}
           onLoadMore={() => void handleLoadMoreConversations()}
-          onOpenSearch={() => {
+          onOpenSearch={(query = '') => {
+            setGlobalQuery(query);
             setIsGlobalSearchOpen(true);
-            if (window.innerWidth <= 768) setSidebarOpen(false);
+            closeFloating();
           }}
-          onClose={() => setSidebarOpen(false)}
+          onClose={pinned ? closeHistory : closeFloating}
           onRename={(id, title) => void handleRenameConversation(id, title)}
           onSelect={handleSelectConversation}
           onNewChat={handleNewChat}
@@ -3923,24 +3718,23 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           onOpenNewProject={() => {
             setEditingProject(null);
             setIsProjectModalOpen(true);
-            if (window.innerWidth <= 768) setSidebarOpen(false);
+            closeFloating();
           }}
           onOpenExport={() => {
             setIsExportModalOpen(true);
-            if (window.innerWidth <= 768) setSidebarOpen(false);
+            closeFloating();
           }}
           onOpenImport={() => {
             setIsImportModalOpen(true);
-            if (window.innerWidth <= 768) setSidebarOpen(false);
+            closeFloating();
           }}
           onOpenPromptLibrary={() => {
             setIsPromptLibraryOpen(true);
-            if (window.innerWidth <= 768) setSidebarOpen(false);
+            closeFloating();
           }}
           onArchiveConversation={handleArchiveConversation}
           onSetConversationTags={handleSetConversationTags}
         />
-      )}
       {chatHeader}
       <div className={`chat-container ${messages.length === 0 ? 'is-empty' : ''} ${messages.length === 0 && !providerCanAttemptRouterSend ? 'provider-setup-blocked' : ''}`}>
       <ChatBackdrop />
@@ -4080,7 +3874,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               ) : (
                 <>
                   {!providerVerified && (
-                    <p className='arctic-provider-unknown-status' role='status'>{providerChecksNeedAttention ? 'One or more saved provider checks need attention. The router evaluates each route when you send.' : 'A saved key has not been checked this session. The router will authorize each send.'}</p>
+                    <p className='arctic-provider-unknown-status' role='status'>{providerChecksNeedAttention ? 'One or more saved provider checks need attention. The router evaluates each route when you send.' : 'Key verification pending'}</p>
                   )}
                   <img className='arctic-hero-mark' src='/prismatix-arctic-mark.svg' alt='' />
                   <h2 className="empty-state-hero-title">What can I help you with?</h2>
@@ -4159,7 +3953,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                 const isLast = idx === messages.length - 1;
                 return (
                   <ChatMessageItem
-                    key={idx}
+                    key={msg.id ?? `${selectedConversationId ?? "draft"}:${msg.timestamp}:${idx}`}
                     message={msg}
                     index={idx}
                     isStreaming={isStreaming && isLast}
@@ -4198,12 +3992,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               <div ref={messagesEndRef} />
             </div>
           )}
-        <ScrollToBottomButton
+      </main>
+      <ScrollToBottomButton
           visible={showScrollButton && messages.length > 0}
           isStreaming={isStreaming}
           onClick={handleScrollToBottom}
         />
-      </main>
 
       {/* Action Notice (Shared Quality Requirement) */}
       {actionNotice && (
@@ -4265,104 +4059,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         </div>
       )}
 
-      {/* PR 3 Routing Intelligence Bar (F11, F12, F13) */}
-      <div className='routing-intelligence-bar' role='toolbar' aria-label='Routing and research controls'>
-        <div className='routing-controls-group'>
-          <button
-            type='button'
-            className={`web-search-toggle-btn ${webSearchEnabled ? 'active' : ''}`}
-            onClick={() => updateRoutingPreferences({ webSearchEnabled: !webSearchEnabled })}
-            title='Toggle web search augmentation (BYOK)'
-            aria-pressed={webSearchEnabled}
-          >
-            <span>🌐</span>
-            <span>Search web</span>
-          </button>
-
-          <button
-            type='button'
-            className={`web-search-toggle-btn ${comparisonMode ? 'active' : ''}`}
-            onClick={() => selectWorkspaceMode(comparisonMode ? 'chat' : 'compare')}
-            title='Toggle side-by-side model comparison'
-            aria-pressed={comparisonMode}
-          >
-            <span>⚖️</span>
-            <span>Compare</span>
-          </button>
-
-          <button
-            type='button'
-            className={`web-search-toggle-btn ${researchMode ? 'active' : ''}`}
-            onClick={() => setResearchEnabled(!researchMode)}
-            title='Toggle multi-source research workflow mode'
-            aria-pressed={researchMode}
-          >
-            <span>🔬</span>
-            <span>Research</span>
-          </button>
-
-          {comparisonMode && (
-            <div className='routing-comparison-pair'>
-              <select
-                aria-label='Select comparison model A'
-                value={comparisonModelA}
-                onChange={(e) => setComparisonModelA(e.target.value)}
-                className='routing-profile-select'
-              >
-                <option value='' disabled>Choose a route</option>
-                {comparisonModelA.includes(':') && !servingRouteFor(comparisonModelA, providerPlugins.routes) && <option value={comparisonModelA} disabled>{comparisonModelA} (route unavailable)</option>}
-                {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
-              </select>
-              <span>vs</span>
-              <select
-                aria-label='Select comparison model B'
-                value={comparisonModelB}
-                onChange={(e) => setComparisonModelB(e.target.value)}
-                className='routing-profile-select'
-              >
-                <option value='' disabled>Choose a route</option>
-                {comparisonModelB.includes(':') && !servingRouteFor(comparisonModelB, providerPlugins.routes) && <option value={comparisonModelB} disabled>{comparisonModelB} (route unavailable)</option>}
-                {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
-              </select>
-            </div>
-          )}
-        </div>
-
-        <div className='routing-controls-group'>
-          <label className='routing-field' htmlFor='routing-profile-select'>
-            <span>Profile</span>
-          <select
-            id='routing-profile-select'
-            aria-label='Select routing profile'
-            value={routingProfile}
-            onChange={(event) => updateRoutingPreferences({ routingProfile: event.target.value as RoutingProfile })}
-            className='routing-profile-select'
-          >
-            <option value='balanced'>Balanced</option>
-            <option value='economy'>Economy</option>
-            <option value='capability'>Capability</option>
-          </select>
-          </label>
-
-          <label className='routing-field' htmlFor='spend-cap-select'>
-            <span>Cap</span>
-          <select
-            id='spend-cap-select'
-            aria-label='Select per-turn spend cap'
-            value={spendCapSelectValue(maxSpendCap)}
-            onChange={(event) => updateRoutingPreferences({ maxSpendCap: event.target.value === 'none' ? null : Number(event.target.value) })}
-            className='spend-cap-select'
-          >
-            <option value='none'>No Cap</option>
-            <option value='0.01'>$0.01</option>
-            <option value='0.05'>$0.05</option>
-            <option value='0.10'>$0.10</option>
-            <option value='0.25'>$0.25</option>
-          </select>
-          </label>
-        </div>
-      </div>
-
       {/* Saved chats need the same provider readiness and recovery controls as New Chat. */}
       {messages.length > 0 && providerPlugins.loading && (
         <div className='provider-readiness-banner' role='status'>Checking provider setup…</div>
@@ -4382,7 +4078,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       )}
       {messages.length > 0 && !providerPlugins.loading && !providerPlugins.error && providerPlugins.isConfigured && !providerVerified && (
         <div className='provider-readiness-banner' role={providerVerificationRequiresAction ? 'alert' : 'status'}>
-          <span>{routeRecoveryApplies ? 'The router recently rejected this route. Verify or update its provider before retrying it.' : providerVerificationRequiresAction ? providerPlugins.verificationLoading ? 'Provider verification is in progress. Sending is paused.' : 'A recent first-run check could not confirm this key. Verify or update it before sending.' : providerChecksNeedAttention ? 'One or more provider keys need attention. The router evaluates each route when you send.' : 'Saved provider keys have not been checked this session. The router will authorize each send.'}</span>
+          <span>{routeRecoveryApplies ? 'The router recently rejected this route. Verify or update its provider before retrying it.' : providerVerificationRequiresAction ? providerPlugins.verificationLoading ? 'Provider verification is in progress. Sending is paused.' : 'A recent first-run check could not confirm this key. Verify or update it before sending.' : providerChecksNeedAttention ? 'One or more provider keys need attention. The router evaluates each route when you send.' : 'Key verification pending'}</span>
           {providerVerificationRequiresAction && <button type='button' disabled={providerPlugins.verificationLoading} onClick={() => void handleVerifyProviders()}>{providerPlugins.verificationLoading ? 'Verifying…' : 'Verify provider keys'}</button>}
           <button type='button' onClick={() => setShowProviderSettings(true)}>Provider Settings</button>
         </div>
@@ -4390,6 +4086,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       {/* Input Area */}
       <ChatInputComposer
+        comparisonMode={comparisonMode}
+        webSearchEnabled={webSearchEnabled}
+        onToggleWebSearch={() => updateRoutingPreferences({ webSearchEnabled: !webSearchEnabled })}
+        researchMode={researchMode}
+        onToggleResearch={() => setResearchEnabled(!researchMode)}
         input={input}
         inputRef={inputRef}
         onChange={handleInputChange}
@@ -4460,7 +4161,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       <GlobalSearchModal
         client={supabase}
         isOpen={isGlobalSearchOpen}
-        onClose={() => setIsGlobalSearchOpen(false)}
+        initialQuery={globalQuery}
+        onClose={() => { setGlobalQuery(''); setIsGlobalSearchOpen(false); }}
         onSelectResult={handleSelectSearchResult}
       />
 
@@ -4570,6 +4272,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }}
       />
       </div>
+      {routingPanelOpen && <div className="px-curtain" aria-hidden="true" onClick={() => setRoutingPanelOpen(false)} />}
       <aside
         ref={routingPanelRef}
         className={`arctic-routing-panel ${routingPanelOpen ? 'is-open' : ''}`}
@@ -4590,11 +4293,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           <h3>Selected model</h3>
           <p>{workspaceMode === 'compare'
             ? 'Two selected models'
-            : manualModelOverride ? selectedServingRoute?.name ?? getCatalogEntry(manualModelOverride).shortName : messages.length ? getCatalogEntry(currentModel).shortName : 'Not chosen yet'}</p>
+            : manualModelOverride ? selectedServingRoute?.name ?? getCatalogEntry(manualModelOverride).shortName : 'Auto-select'}</p>
+          {workspaceMode === 'chat' && lastAnswer && (
+            <small>Last response · {lastAnswer.provider ? lastAnswer.provider + ' / ' : ''}{lastAnswer.model ?? 'Model not reported'}</small>
+          )}
           {workspaceMode === 'compare' && <small>A · {servingRouteFor(comparisonModelA, providerPlugins.routes)?.name ?? getCatalogEntry(comparisonModelA).shortName}<br />B · {servingRouteFor(comparisonModelB, providerPlugins.routes)?.name ?? getCatalogEntry(comparisonModelB).shortName}</small>}
         </section>
         <section className='arctic-route-field'>
-          <h3>Why?</h3>
+          <h3>Why this model?</h3>
           <p>{workspaceMode === 'compare'
             ? 'Each selected model receives the same prompt independently. The estimate includes both requests.'
             : workspaceMode === 'debate'
@@ -4616,9 +4322,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                   : 'Connect an AI provider before sending a request.'}</p>
         </section>
         <section className='arctic-route-field'>
-          <h3>Estimated cost</h3>
+          <h3>{!routingDraftEstimate && finalMessageCost !== null ? 'Last response cost' : 'Estimated cost'}</h3>
           <p>{routingCostLabel}</p>
+          {workspaceMode === 'debate' && <small>Debate may use multiple calls. The draft estimate does not include every round.</small>}
         </section>
+        <label className="px-mode">Workflow
+          <select aria-label="Workflow" value={workspaceMode} onChange={e => selectWorkspaceMode(e.target.value as typeof workspaceMode)}>
+            <option value="chat">Chat</option><option value="compare">Compare</option><option value="debate">Debate</option>
+          </select>
+        </label>
         <details className='arctic-route-accordion'>
           <summary>Model options</summary>
           {workspaceMode === 'compare' && <div className='arctic-comparison-models'>
@@ -4633,7 +4345,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
             </select>
           </div>}
-          <button type='button' onClick={() => { setRoutingPanelOpen(false); document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click(); }}>Choose a model or routing profile</button>
+          {!comparisonMode && <button type='button' onClick={() => { setRoutingPanelOpen(false); document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click(); }}>Choose a model</button>}
           <button type='button' onClick={() => { setShowProviderSettings(true); setRoutingPanelOpen(false); }}>Provider settings</button>
           <button type='button' onClick={() => { setShowMemorySettings(true); setRoutingPanelOpen(false); }}>Memory settings</button>
           <button type='button' onClick={() => { setIsShortcutsOpen(true); setRoutingPanelOpen(false); }}>Keyboard shortcuts</button>

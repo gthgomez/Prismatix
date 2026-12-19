@@ -32,6 +32,33 @@ describe('CostBadge', () => {
     });
   });
 
+  it('does not infer a model, free tariff or output speed from missing usage', async () => {
+    const root = createRoot(container!);
+    await act(async () => root.render(
+      <CostBadge cost={{ status: 'settled', finalUsd: 0.0007, breakdownSource: 'unavailable' }}
+        durationMs={1000} content='Legacy response without token counts' />,
+    ));
+    const trigger = container!.querySelector<HTMLButtonElement>('.cost-badge-interactive')!;
+    await act(async () => trigger.click());
+    expect(container!.querySelector('.cost-amount')?.textContent).toContain('$0.0007');
+    expect(container!.querySelector('.popover-tariffs')?.textContent).not.toContain('gemini');
+    expect(container!.querySelector('.popover-tariffs')?.textContent).toContain('Unavailable');
+    expect(container!.querySelector('.cost-savings-banner')).toBeNull();
+    expect(container!.textContent).not.toContain('t/s');
+    await act(async () => container!.querySelector<HTMLButtonElement>('.cost-close')!.click());
+    expect(document.activeElement).toBe(trigger);
+    await act(async () => root.unmount());
+  });
+
+  it('does not present a stale estimate as an unknown or settled amount', async () => {
+    const root = createRoot(container!);
+    for (const status of ['unknown', 'settled'] as const) {
+      await act(async () => root.render(<CostBadge cost={{ status, estimatedUsd: 0.0011 }} />));
+      expect(container!.querySelector('.cost-badge-label')?.textContent).not.toContain('$');
+    }
+    await act(async () => root.unmount());
+  });
+
   it('renders estimated cost with proper label and class', async () => {
     const root = createRoot(container!);
     await act(async () => {

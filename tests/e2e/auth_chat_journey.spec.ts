@@ -299,6 +299,7 @@ test.describe('Authenticated chat journey (mock provider)', () => {
     });
     await signInAsMockUser(page);
     await expect(page.getByText('Account A private transcript')).toBeVisible();
+    await page.getByRole('button', { name: 'Add files and tools' }).click();
     await page.getByRole('button', { name: /generate image/i }).click();
     await expect(page.locator('.image-generation-modal')).toBeVisible();
 
@@ -319,7 +320,6 @@ test.describe('Authenticated chat journey (mock provider)', () => {
 
   test('resume chat, attach document, inspect sources, recover provider outage, reload session', async ({
     page,
-    isMobile,
   }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' });
 
@@ -346,12 +346,7 @@ test.describe('Authenticated chat journey (mock provider)', () => {
     // Authorized shell
     await expect(page.getByRole('textbox', { name: /message prismatix/i })).toBeVisible();
 
-    if (isMobile) {
-      const toggle = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      if (await toggle.isVisible()) {
-        await toggle.click();
-      }
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Resume existing conversation
     await expect(page.getByText('Grounded Doc Q&A')).toBeVisible();

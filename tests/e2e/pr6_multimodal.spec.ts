@@ -15,6 +15,7 @@ test.describe('PR 6 Multimodal & Polished Product (E2E)', () => {
     await signInAsMockUser(page);
 
     // Locate Image Generation button in composer
+    await page.getByRole('button', { name: 'Add files and tools' }).click();
     const imgGenBtn = page.getByRole('button', { name: /generate image/i });
     await expect(imgGenBtn).toBeVisible();
     await imgGenBtn.click();
@@ -32,7 +33,8 @@ test.describe('PR 6 Multimodal & Polished Product (E2E)', () => {
     await expect(close).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(modal).not.toBeVisible();
-    await expect(imgGenBtn).toBeFocused();
+    await expect(page.getByRole('button', { name: 'Add files and tools' })).toBeFocused();
+    await page.getByRole('button', { name: 'Add files and tools' }).click();
     await imgGenBtn.click();
     await expect(modal).toBeVisible();
 
@@ -105,6 +107,7 @@ test.describe('PR 6 Multimodal & Polished Product (E2E)', () => {
     await expect(assistantMsg).toBeVisible();
 
     // Check for Artifact action button in message toolbar (unconditional, strictly asserted)
+    await assistantMsg.locator('.message-more > summary').click();
     const artifactBtn = assistantMsg.getByRole('button', { name: /view and edit extracted artifacts/i });
     await expect(artifactBtn).toBeVisible({ timeout: 10000 });
     await artifactBtn.click();

@@ -220,6 +220,7 @@ test('history distinguishes loading, failure, and a successfully empty result', 
   });
 
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   const history = page.locator('.conversation-sidebar');
   try {
     await expect(history.getByRole('status').filter({ hasText: 'Loading' })).toBeVisible();

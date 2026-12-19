@@ -108,6 +108,7 @@ test('enabled Compare reloads both responses and leaves message persistence to t
   await routingPanel.getByText('Model options', { exact: true }).click();
   await routingPanel.getByLabel('Model A').selectOption(routeA.id);
   await routingPanel.getByLabel('Model B').selectOption(routeB.id);
+  await page.locator('.arctic-routing-panel').getByRole('button', { name: 'Close routing details' }).click();
   const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
   await composer.fill(prompt);
   await composer.press('Enter');
@@ -121,6 +122,8 @@ test('enabled Compare reloads both responses and leaves message persistence to t
   await expect(firstPreference).toHaveAttribute('aria-pressed', 'false');
   rejectPreference = false;
   const secondPreference = page.locator('.comparison-column.model-b').getByRole('button', { name: /Prefer.* model/ });
+  const showB = page.getByRole('button', { name: 'Show model B' });
+  if (await showB.isVisible()) await showB.click();
   await secondPreference.click();
   await expect(secondPreference).toHaveAttribute('aria-pressed', 'true');
   await page.reload();
@@ -152,6 +155,7 @@ test('history restores a failed Compare card after its unchanged saved prompt', 
     }] });
   });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await page.getByText('Failed comparison', { exact: true }).click();
   await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
   await expect(page.locator('.comparison-column').getByText('Failed', { exact: true })).toHaveCount(2);

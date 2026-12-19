@@ -15,15 +15,12 @@ const successfulStream = (text: string, executionId: string) => ({
 });
 
 async function selectHistory(page: Page, title: string) {
-  const sidebar = page.getByRole('complementary', { name: 'Conversations' });
+  const sidebar = page.getByRole('dialog', { name: 'Conversations' });
   const toggle = page.getByRole('button', { name: 'Toggle conversations sidebar' });
-  const mobileDrawer = await toggle.isVisible();
-  if (mobileDrawer && await toggle.getAttribute('aria-expanded') !== 'true') {
-    await toggle.click();
-  }
+  await toggle.click();
   await expect(sidebar).toBeVisible();
   await sidebar.getByText(title, { exact: true }).click();
-  if (mobileDrawer) await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
 }
 
 test('failed-send text survives reload in its tab without auto-dispatch', async ({ page }) => {
@@ -181,6 +178,8 @@ test('Compare preserves interrupted model outcome and warns when either transcri
   await expect(page.getByText('Partial answer A')).toBeVisible();
   await expect(page.locator('.transcript-unsaved-notice')).toContainText('could not be saved');
   await expect(page.getByText('Interrupted · partial response')).toBeVisible();
+  const showB = page.getByRole('button', { name: 'Show model B' });
+  if (await showB.isVisible()) await showB.click();
   await expect(page.getByText('Complete answer B')).toBeVisible();
   expect(requests).toBe(2);
   await page.reload();
@@ -701,11 +700,8 @@ test('late budget response after sign-out cannot dispatch into another account',
   await page.getByRole('button', { name: 'Send message' }).click();
   await spendStarted;
   await expect(page.locator('.send-preflight-status')).toContainText('Checking your daily budget');
-  // The mobile drawer starts collapsed, so New Chat is intentionally not in
-  // the accessibility tree. Assert the visible send control is locked there;
-  // desktop additionally exposes and locks the New Chat action.
   await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled();
-  if (!narrowMobile) await expect(page.getByRole('button', { name: /new chat/i })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /new chat/i })).toBeDisabled();
   await page.getByRole('button', { name: 'Account menu' }).click();
   await page.getByRole('button', { name: 'Sign Out' }).click();
   await expect(page.locator('#email')).toBeVisible();
@@ -1025,11 +1021,10 @@ for (const unrelatedStatus of ['invalid_revoked', 'unavailable'] as const) {
     await composer.press('Enter');
     await expect(page.getByText('Mock response 1')).toBeVisible();
 
-    await page.getByRole('button', { name: 'Choose routing mode: automatic' }).click();
-    await page.getByRole('tab', { name: 'Models' }).click();
-    await page.getByRole('searchbox', { name: 'Search models' }).fill(currentPricedModelName);
-    await page.locator('.model-option').filter({ hasText: currentPricedModelName }).click();
-    await expect(page.getByRole('button', { name: `Choose model: ${currentPricedModelName}` })).toBeVisible();
+    await page.locator('.composer-model-pill').click();
+    await page.locator('.composer-model-popover').getByRole('searchbox').fill(currentPricedModelName);
+    await page.locator('.composer-account-route').filter({ hasText: currentPricedModelName }).click();
+    await expect(page.locator('.composer-model-pill')).toContainText(currentPricedModelName);
     await composer.fill('Use a current-priced model manually');
     await composer.press('Enter');
     await expect(page.getByText('Mock response 2')).toBeVisible();
@@ -1078,10 +1073,9 @@ test('stale legacy model stays out of the executable model picker', async ({ pag
   await composer.fill('Establish a chat before selecting a model');
   await composer.press('Enter');
   await expect(page.getByText('Initial current-priced response')).toBeVisible();
-  await page.getByRole('button', { name: 'Choose routing mode: automatic' }).click();
-  await page.getByRole('tab', { name: 'Models' }).click();
-  await page.getByRole('searchbox', { name: 'Search models' }).fill(getCatalogEntry('gemini-2.5-flash').shortName);
-  await expect(page.locator('.model-option')).toHaveCount(0);
+  await page.locator('.composer-model-pill').click();
+  await page.locator('.composer-model-popover').getByRole('searchbox').fill(getCatalogEntry('gemini-2.5-flash').shortName);
+  await expect(page.locator('.composer-account-route')).toHaveCount(0);
   expect(routerRequests).toBe(1);
 });
 
@@ -1266,9 +1260,11 @@ test('history failure keeps cached rows and Retry retains the selected workspace
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(chats) });
   });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   const sidebar = page.locator('.conversation-sidebar');
   await expect(sidebar.getByRole('button', { name: /^Workspace A chat/ })).toBeVisible();
   await expect(sidebar.getByRole('button', { name: /^Workspace B chat/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Chat display options' }).click();
   await sidebar.getByLabel('Filter by project workspace').selectOption('project-b');
   await expect(sidebar.getByRole('alert')).toContainText('Your loaded history is still available');
   await expect(sidebar.getByRole('button', { name: /^Workspace A chat/ })).toBeVisible();
@@ -1326,6 +1322,7 @@ test('saved history exposes provider-check retry and keeps drafts blocked until 
     await route.fulfill(successfulStream('Saved chat recovered', 'saved-ready'));
   });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
   await expect(page.locator('.provider-readiness-banner')).toContainText('Could not check provider setup');
   const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
@@ -1334,7 +1331,7 @@ test('saved history exposes provider-check retry and keeps drafts blocked until 
   expect(sends).toBe(0);
   await expect(composer).toHaveValue('Saved chat draft');
   await page.getByRole('button', { name: 'Retry check' }).click();
-  await expect(page.locator('.provider-readiness-banner[role="status"]')).toContainText('not been checked this session');
+  await expect(page.locator('.provider-readiness-banner[role="status"]')).toContainText('Key verification pending');
   await expect(page.getByRole('button', { name: 'Verify provider keys', exact: true })).toHaveCount(0);
   await composer.press('Enter');
   await expect(page.getByText('Saved chat recovered')).toBeVisible();
@@ -1456,6 +1453,7 @@ test('saved chat keeps Routing details reachable at wide desktop sizes', async (
     ],
   });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await expect(page.getByText('Saved routing fixture')).toBeVisible();
   await page.getByText('Saved routing fixture').click();
   await expect(page.locator('.arctic-workbench')).toHaveClass(/arctic-has-history/);

@@ -340,3 +340,72 @@ describe('ChatMessageItem', () => {
     expect(comparison?.textContent).toContain('Cost unknown');
   });
 });
+
+describe('Responsive transcript interactions', () => {
+  const defaults = { index: 1, isStreaming: false, isWaitingFirstToken: false,
+    defaultModelColor: '#4ECDC4', isMetadataExpanded: false, onToggleMetadata: vi.fn() };
+  const answer: Message = { role: 'assistant', content: 'An answer', timestamp: 1700000000000 };
+
+  it('restores a preferred response and allows inspection without changing the vote', () => {
+    const onSelectComparisonPreference = vi.fn();
+    root = render(<ChatMessageItem {...defaults} onSelectComparisonPreference={onSelectComparisonPreference}
+      message={{ ...answer, comparisonResults: {
+        modelA: { model: 'test-a', content: 'A draft', status: 'interrupted' },
+        modelB: { model: 'test-b', content: 'B response', status: 'completed' }, preferred: 'B',
+      } }} />);
+    const switchA = container.querySelector<HTMLButtonElement>('[aria-label="Show model A"]')!;
+    expect(container.querySelector('.model-b')?.getAttribute('data-selected')).toBe('true');
+    expect(switchA.textContent).toContain('interrupted');
+    act(() => switchA.click());
+    expect(switchA.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('.model-a')?.getAttribute('data-selected')).toBe('true');
+    expect(container.querySelector('.model-a button[aria-pressed]')?.hasAttribute('disabled')).toBe(true);
+    expect(container.querySelector('.model-b button[aria-pressed]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(onSelectComparisonPreference).not.toHaveBeenCalled();
+  });
+
+  it('labels the synthesis and expands long participant arguments separately', () => {
+    root = render(<ChatMessageItem {...defaults}
+      message={{ ...answer, debateParticipants: [
+        { model: 'gemini-3.8-flash', role: 'proposer', response: 'One'.repeat(180) + 'conclusion' },
+        { model: 'gpt-6-sol', role: 'skeptic', response: 'An alternative', keyPoints: ['Missing data'] },
+      ] }} />);
+    expect(container.querySelector('.debate-synthesis')?.textContent).toContain('Debate synthesis');
+    act(() => container.querySelector<HTMLButtonElement>('.debate-view-toggle')!.click());
+    expect(container.textContent).toContain('Critical Skeptic');
+    expect(container.textContent).toContain('Missing data');
+    expect(container.textContent).not.toContain('conclusion');
+    const expand = container.querySelector<HTMLButtonElement>('.debate-panel-expand')!;
+    act(() => expand.click());
+    expect(expand.getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('conclusion');
+  });
+
+  it('keeps one version navigator and recovers the selected version if clipboard access fails', async () => {
+    const original = navigator.clipboard;
+    Object.assign(navigator, { clipboard: undefined });
+    try {
+      root = render(<ChatMessageItem {...defaults}
+        message={{ ...answer, metadata: { versions: [{ version: 1, content: 'First answer' }] } }} />);
+      expect(container.querySelectorAll('[aria-label^="Previous"]')).toHaveLength(1);
+      act(() => container.querySelector<HTMLButtonElement>('.prev-version')!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Copy response"]')!.click());
+      expect(container.querySelector<HTMLTextAreaElement>('.copy-recovery-fallback textarea')?.value).toBe('First answer');
+      expect(container.querySelector('.is-copied')).toBeNull();
+    } finally {
+      Object.assign(navigator, { clipboard: original });
+    }
+  });
+
+  it('keeps actions available through an Escape-dismissible disclosure', () => {
+    root = render(<ChatMessageItem {...defaults} message={answer} onBranch={vi.fn()} />);
+    const details = container.querySelector<HTMLDetailsElement>('.message-more')!;
+    expect(details.open).toBe(false);
+    act(() => details.querySelector('summary')!.click());
+    const branch = details.querySelector<HTMLButtonElement>('.message-branch-btn')!;
+    branch.focus();
+    act(() => { branch.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(details.open).toBe(false);
+    expect(document.activeElement).toBe(details.querySelector('summary'));
+  });
+});

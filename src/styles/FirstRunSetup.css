@@ -184,3 +184,23 @@
 .chat-container:has(.first-run-card) .provider-setup-composer-status button {
   display: none;
 }
+
+.first-run-card .first-run-desc,
+.first-run-card .first-run-form {
+  margin-bottom: 0.75rem;
+}
+.first-run-card .first-run-actions {
+  padding-top: 0.5rem;
+  gap: 0.5rem;
+}
+.first-run-card .first-run-status.success {
+  background: var(--color-surface-success);
+  color: var(--color-content-on-success);
+}
+.first-run-card .first-run-status.error {
+  background: var(--color-surface-error);
+  color: var(--color-content-on-error);
+}
+.first-run-card .first-run-input-row > * {
+  min-height: 44px;
+}

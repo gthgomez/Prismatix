@@ -21,7 +21,7 @@ async function openRoutingTools(panel: Locator) {
 
 async function expectModelOptionReceivesPointer(page: import('@playwright/test').Page, option: Locator) {
   await expect(option).toBeVisible();
-  const modelName = (await option.locator('.option-name').textContent())?.trim() ?? 'unknown model';
+  const modelName = (await option.locator('.composer-model-name').textContent())?.trim() ?? 'unknown model';
   const geometry = await option.evaluate((element) => {
     const rect = element.getBoundingClientRect();
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -55,9 +55,15 @@ test('New Chat reference composition at 1672x941', async ({ page }, testInfo) =>
   });
   await signInAsMockUser(page);
   await expect(page.getByRole('group', { name: 'Chat workflow' }).getByRole('button', { name: 'Chat', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.arctic-routing-panel')).toBeHidden();
+  await page.getByRole('button', { name: 'Routing details', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Routing details' })).toBeVisible();
+  await page.locator('.arctic-routing-panel').getByRole('button', { name: 'Close routing details' }).click();
+  await expect(page.locator('.conversation-sidebar')).toBeHidden();
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await expect(page.getByRole('button', { name: '+ New Chat' })).toBeVisible();
   await expect(page.getByRole('button', { name: /^App architecture/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Close sidebar' }).click();
   const unnamedIconActions = await page.locator('button').evaluateAll((buttons) => buttons.filter((button) => {
     const style = window.getComputedStyle(button);
     const visible = style.display !== 'none' && style.visibility !== 'hidden' && button.getClientRects().length > 0;
@@ -127,6 +133,8 @@ test('New Chat keeps Chat, Compare and Debate dispatches isolated', async ({ pag
   expect(validationRequests).toBe(validationRequestsBeforeReload);
   await expect(page.getByRole('heading', { name: 'What can I help you with?' })).toBeVisible();
   await expect(page.getByRole('group', { name: 'Chat workflow' }).getByRole('button', { name: 'Compare' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.arctic-routing-panel')).toBeHidden();
+  await page.getByRole('button', { name: 'Routing details', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Routing details' })).toBeVisible();
   await expect(page.getByText('Two selected models')).toBeVisible();
 
@@ -134,12 +142,16 @@ test('New Chat keeps Chat, Compare and Debate dispatches isolated', async ({ pag
   await mkdir(evidenceDir, { recursive: true });
   await page.screenshot({ path: `${evidenceDir}/restored-compare-state-1672x941.png`, fullPage: true });
 
+  await page.locator('.arctic-routing-panel').getByRole('button', { name: 'Close routing details' }).click();
   const workflow = page.getByRole('group', { name: 'Chat workflow' });
   const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
   const sendPrompt = async (prompt: string, isCompare = false) => {
     await composer.fill(prompt);
     const routingDetails = page.locator('.arctic-routing-panel');
+    await page.getByRole('button', { name: 'Routing details', exact: true }).click();
+    await expect(routingDetails).toBeVisible();
     await expect(routingDetails).toContainText(isCompare ? 'combined for both models' : 'before sending');
+    await routingDetails.getByRole('button', { name: 'Close routing details' }).click();
     await composer.press('Enter');
   };
 
@@ -239,10 +251,10 @@ test('compact header measurements follow New Chat, first send, saved history and
   await expect(page.getByText('Reply to Header measurement fixture')).toBeVisible();
   await expect(page.locator('.arctic-workbench')).toHaveClass(/arctic-new-chat/);
   await expectHeaderMeasurement();
-  await page.getByRole('button', { name: 'Choose routing mode: automatic' }).click();
-  await expect(page.locator('.model-dropdown')).toBeVisible();
+  await page.locator('.composer-model-pill').click();
+  await expect(page.locator('.composer-model-popover')).toBeVisible();
   await expectHeaderMeasurement();
-  const savedPickerTop = await page.locator('.model-dropdown').evaluate((menu) => menu.getBoundingClientRect().top);
+  const savedPickerTop = await page.locator('.composer-model-popover').evaluate((menu) => menu.getBoundingClientRect().top);
   const savedHeaderBottom = await page.locator('.chat-header').evaluate((header) => header.getBoundingClientRect().bottom);
   expect(savedPickerTop).toBeGreaterThan(savedHeaderBottom);
   await page.keyboard.press('Escape');
@@ -262,57 +274,54 @@ test('saved-chat model picker stays hittable outside the compact scrolling heade
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await setupAuthenticatedMock(page, { hasProviderKey: true });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
   await expect(page.locator('.arctic-workbench')).toHaveClass(/arctic-has-history/);
-  const hideChats = page.getByRole('button', { name: 'Hide past chats' });
-  if (await hideChats.isVisible()) await hideChats.click();
-  await expect(page.locator('.arctic-workbench')).toHaveClass(/chats-hidden/);
+  await expect(page.locator('.conversation-sidebar')).toBeHidden();
 
   const compactChatWidth = await page.locator('.chat-container').evaluate((element) => element.getBoundingClientRect().width);
   console.log(`Saved-chat width with past chats collapsed at 1160px: ${compactChatWidth}px`);
   const evidenceDir = process.env.UI_BENCHMARK_EVIDENCE_DIR ?? testInfo.outputPath();
   await mkdir(evidenceDir, { recursive: true });
-  const compactPicker = page.getByRole('button', { name: 'Choose routing mode: automatic' });
+  const compactPicker = page.locator('.composer-model-pill');
   await compactPicker.click();
-  await page.getByRole('tab', { name: 'Models' }).click();
   await page.screenshot({ path: `${evidenceDir}/model-picker-1160x800-before-pointer.png`, animations: 'disabled' });
-  const compactMenuAnchor = await page.locator('.model-dropdown').evaluate((menu) => {
-    const trigger = document.querySelector('.model-indicator-button')!.getBoundingClientRect();
+  const compactMenuAnchor = await page.locator('.composer-model-popover').evaluate((menu) => {
+    const trigger = document.querySelector('.composer-model-pill')!.getBoundingClientRect();
     const menuRect = menu.getBoundingClientRect();
-    return { position: getComputedStyle(menu).position, rightDelta: Math.abs(menuRect.right - trigger.right) };
+    return { position: getComputedStyle(menu).position, bottomDelta: Math.abs(menuRect.bottom - (trigger.top - 8)) };
   });
   expect(compactMenuAnchor.position).toBe('fixed');
-  expect(compactMenuAnchor.rightDelta).toBeLessThanOrEqual(1);
-  const compactOption = page.locator('.model-option').first();
-  const compactModelName = (await compactOption.locator('.option-name').textContent())?.trim() ?? 'unknown model';
+  expect(compactMenuAnchor.bottomDelta).toBeLessThanOrEqual(1);
+  const compactOption = page.locator('.composer-account-route').first();
+  const compactModelName = (await compactOption.locator('.composer-model-name').textContent())?.trim() ?? 'unknown model';
   const compactHit = await expectModelOptionReceivesPointer(page, compactOption);
   // Use the previously measured center directly. Locator.click would auto-scroll
   // the hidden part of this clipped option and mask the regression.
   await page.mouse.click(compactHit.x, compactHit.y);
-  const compactModelPicker = page.locator('.model-indicator-button');
+  const compactModelPicker = page.locator('.composer-model-pill');
   await expect(compactModelPicker).toContainText(compactModelName);
-  await expect(page.locator('.model-dropdown')).toBeHidden();
+  await expect(page.locator('.composer-model-popover')).toBeHidden();
   await page.screenshot({ path: `${evidenceDir}/model-picker-1160x800-selected.png`, animations: 'disabled' });
 
   // The normal wide popover keeps both pointer geometry and keyboard selection.
   await page.setViewportSize({ width: 1440, height: 900 });
-  const widePicker = page.locator('.model-indicator-button');
+  const widePicker = page.locator('.composer-model-pill');
   await widePicker.click();
-  await page.getByRole('tab', { name: 'Models' }).click();
   await page.screenshot({ path: `${evidenceDir}/model-picker-1440x900-open.png`, animations: 'disabled' });
-  const wideOption = page.locator('.model-option:not(.manual)').first();
-  const wideModelName = (await wideOption.locator('.option-name').textContent())?.trim() ?? 'unknown model';
+  const wideOption = page.locator('.composer-account-route[aria-selected=false]').first();
+  const wideModelName = (await wideOption.locator('.composer-model-name').textContent())?.trim() ?? 'unknown model';
   await expectModelOptionReceivesPointer(page, wideOption);
   await wideOption.focus();
   await page.keyboard.press('Enter');
-  const selectedWidePicker = page.locator('.model-indicator-button');
+  const selectedWidePicker = page.locator('.composer-model-pill');
   await expect(selectedWidePicker).toContainText(wideModelName);
-  await expect(page.locator('.model-dropdown')).toBeHidden();
+  await expect(page.locator('.composer-model-popover')).toBeHidden();
 
   // Mobile retains its fixed sheet and Escape returns focus to the opener.
   await page.setViewportSize({ width: 390, height: 844 });
   await selectedWidePicker.click();
-  const mobileMenu = page.locator('.model-dropdown');
+  const mobileMenu = page.locator('.composer-model-popover');
   await expect(mobileMenu).toBeVisible();
   const mobileMenuGeometry = await mobileMenu.evaluate((menu) => ({
     position: getComputedStyle(menu).position,
@@ -321,13 +330,12 @@ test('saved-chat model picker stays hittable outside the compact scrolling heade
   }));
   expect(mobileMenuGeometry.position).toBe('fixed');
   expect(mobileMenuGeometry.top).toBeGreaterThan(mobileMenuGeometry.headerBottom);
-  await page.getByRole('tab', { name: 'Models' }).click();
   await page.screenshot({ path: `${evidenceDir}/model-picker-390x844-open.png`, animations: 'disabled' });
-  const mobileOption = page.locator('.model-option:not(.manual)').first();
-  const mobileModelName = (await mobileOption.locator('.option-name').textContent())?.trim() ?? 'unknown model';
+  const mobileOption = page.locator('.composer-account-route[aria-selected=false]').first();
+  const mobileModelName = (await mobileOption.locator('.composer-model-name').textContent())?.trim() ?? 'unknown model';
   await mobileOption.focus();
   await page.keyboard.press('Enter');
-  const mobilePicker = page.locator('.model-indicator-button');
+  const mobilePicker = page.locator('.composer-model-pill');
   await expect(mobilePicker).toContainText(mobileModelName);
   await mobilePicker.click();
   await expect(mobileMenu).toBeVisible();
@@ -351,7 +359,7 @@ test('New Chat keeps shortcuts and composer tools reachable as the workspace nar
       return rect('.empty-state-capabilities').bottom <= bottom + 1;
     }), `starter cards at ${width}px`).toBe(true);
     // The shell measures the new viewport height in its resize handler.
-    const covered = () => page.locator('.capability-card, .composer-tool-btn, .composer-model-pill').evaluateAll((buttons) =>
+    const covered = () => page.locator('.capability-card, .composer-tool-btn:visible, .composer-model-pill').evaluateAll((buttons) =>
       buttons.filter((button) => {
         const box = button.getBoundingClientRect();
         const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
@@ -385,14 +393,18 @@ test.describe('landscape touch controls', () => {
     await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
     await signInAsMockUser(page);
     const cards = page.locator('.empty-state-capabilities');
-    const search = page.getByRole('button', { name: /Search web/i });
+    const tools = page.getByRole('button', { name: 'Add files and tools' });
     await expect(cards).toBeVisible();
     for (const [width, height] of [[667, 375], [640, 360]] as const) {
       await page.setViewportSize({ width, height });
       await expect(cards).toBeInViewport({ ratio: 1 });
-      await expect(search).toBeInViewport({ ratio: 1 });
-      expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expect(tools).toBeInViewport({ ratio: 1 });
+      expect((await tools.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await tools.tap();
+      const search = page.getByRole('group', { name: 'Composer tools' }).getByRole('button', { name: 'Search web' });
       await search.tap({ trial: true });
+      expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await page.getByRole('button', { name: 'Close tools' }).tap();
       for (const shortcut of await cards.getByRole('button').all()) {
         await shortcut.tap({ trial: true });
       }
@@ -515,6 +527,7 @@ test('model picker scrolls long provider filters without triggering shortcuts in
     } });
   });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
   const transcript = page.locator('.messages-list .message').first();
   await expect(transcript).toBeVisible();
@@ -553,7 +566,7 @@ test('compact-height New Chat keeps the welcome heading intact and starter cards
   await cards.scrollIntoViewIfNeeded();
   await expect(cards).toBeInViewport();
   await expect(cards.getByText('Analyze a file', { exact: true })).toBeVisible();
-  expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+  await expect(cards).toBeInViewport({ ratio: 1 });
   const evidenceDir = process.env.UI_BENCHMARK_EVIDENCE_DIR ?? testInfo.outputPath();
   await mkdir(evidenceDir, { recursive: true });
   await page.screenshot({ path: `${evidenceDir}/${testInfo.project.name}-compact-1024x600-cards-reachable.png` });
@@ -598,6 +611,7 @@ test('New Chat keeps local profile, web search and spend cap edits over late ser
   await expect.poll(() => preferenceReadStarted).toBe(true);
 
   const routingPanel = page.locator('.arctic-routing-panel');
+  await page.getByRole('button', { name: 'Routing details', exact: true }).click();
   await openRoutingTools(routingPanel);
   const profile = routingPanel.locator('#arctic-routing-profile');
   const cap = routingPanel.locator('#arctic-spend-cap');
@@ -622,7 +636,7 @@ for (const viewport of [
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await setupAuthenticatedMock(page, { hasProviderKey: true });
     await signInAsMockUser(page);
-    if (viewport.width <= 768) await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
     await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
     await expect(page.locator('.arctic-workbench')).toHaveClass(/arctic-new-chat/);
 
@@ -647,23 +661,31 @@ test('desktop New Chat can restore the past-chats sidebar when hidden by prefere
   await page.addInitScript(() => localStorage.setItem('prismatix.sidebar.chatsHidden', '1'));
   await signInAsMockUser(page);
 
-  const showChats = page.getByRole('button', { name: 'Show past chats' });
+  const showChats = page.getByRole('button', { name: 'Toggle conversations sidebar' });
   await expect(showChats).toBeVisible();
   await showChats.click();
   await expect(page.locator('.conversation-sidebar')).toBeVisible();
   await expect(page.getByRole('button', { name: '+ New Chat' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(showChats).toBeFocused();
+  await page.keyboard.press('Control+Shift+s');
+  await expect(page.locator('.conversation-sidebar')).toBeVisible();
+  await expect(showChats).toHaveAttribute('aria-expanded', 'true');
 });
 
-test('saved-chat Routing details closes when widening past the compact drawer breakpoint', async ({ page }) => {
+test('saved-chat Routing details stays open when widening and closes on request', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 600 });
   await setupAuthenticatedMock(page, { hasProviderKey: true });
   await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   await page.getByRole('button', { name: /^Architectural Discussion/ }).click();
   const toggle = page.getByRole('button', { name: 'Routing details' });
   await toggle.click();
   await expect(page.locator('.arctic-routing-panel')).toBeVisible();
 
   await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator('.arctic-routing-panel')).toBeVisible();
+  await page.locator('.arctic-routing-panel').getByRole('button', { name: 'Close routing details' }).click();
   await expect(page.locator('.arctic-routing-panel')).toBeHidden();
   await expect(page.locator('.arctic-routing-toggle')).toHaveAttribute('aria-expanded', 'false');
 
@@ -682,6 +704,7 @@ test('Arctic spend cap keeps $0.10 selected and persisted after controlled reren
   await signInAsMockUser(page);
 
   const routingPanel = page.locator('.arctic-routing-panel');
+  await page.getByRole('button', { name: 'Routing details', exact: true }).click();
   await openRoutingTools(routingPanel);
   const cap = routingPanel.locator('#arctic-spend-cap');
   await expect(cap).toHaveValue('none');
@@ -696,6 +719,7 @@ test('Arctic spend cap keeps $0.10 selected and persisted after controlled reren
   await expect(cap).toHaveValue('0.10');
   await expect.poll(savedCap).toBe(0.1);
   await page.reload();
+  await page.getByRole('button', { name: 'Routing details', exact: true }).click();
   await openRoutingTools(routingPanel);
   await expect(cap).toHaveValue('0.10');
 });
@@ -717,12 +741,15 @@ for (const viewport of [
     await mkdir(evidenceDir, { recursive: true });
     await page.screenshot({ path: `${evidenceDir}/${testInfo.project.name}-${viewport.name}-${viewport.width}x${viewport.height}.png`, fullPage: true });
     if (viewport.width <= 1200) {
-      await expect(page.locator('.routing-intelligence-bar').getByRole('button', { name: 'Compare', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Compare', exact: true })).toHaveCount(1);
       if (viewport.width <= 768) {
         await expect(page.locator('#routing-profile-select')).toBeHidden();
         await expect(page.locator('#spend-cap-select')).toBeHidden();
-        await expect(page.locator('.routing-intelligence-bar')).toContainText('Search web');
-        await expect(page.locator('.routing-intelligence-bar')).toContainText('Research');
+        await page.getByRole('button', { name: 'Add files and tools' }).click();
+        const chooser = page.getByRole('group', { name: 'Composer tools' });
+        await expect(chooser.getByRole('button', { name: /Search web/ })).toBeVisible();
+        await expect(chooser.getByRole('button', { name: /Research/ })).toBeVisible();
+        await page.keyboard.press('Escape');
       }
       const toggle = page.getByRole('button', { name: 'Routing details' });
       await toggle.click();
@@ -770,6 +797,7 @@ test('Arctic tokens persist from sign-in through saved chat, settings, and reloa
   expect(darkSurface).not.toBe(lightSurface);
   await account.click();
 
+  await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
   const chat = page.locator('.conversation-item-button').first();
   await chat.click();
   await expect(chat).toHaveAttribute('aria-current', 'true');

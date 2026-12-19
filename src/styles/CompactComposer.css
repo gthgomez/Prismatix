@@ -1,0 +1,209 @@
+/* The draft and the action row share a height budget, even while the
+   virtual keyboard shrinks the visible viewport. */
+.arctic-new-chat .chat-container:not(.provider-setup-blocked) .compact-composer {
+  --composer-vh: var(--px-height, 100dvh);
+  padding: 0 max(10px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  max-height: 55%;
+  overflow-y: auto;
+}
+.arctic-new-chat .compact-composer .input-wrapper {
+  max-width: 800px;
+  gap: 4px;
+}
+.arctic-new-chat .chat-container:not(.provider-setup-blocked) .compact-composer .input-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto auto 44px;
+  grid-template-rows: auto auto auto;
+  gap: 0 4px;
+  min-height: 0;
+  border-radius: 20px;
+  padding: 5px 8px;
+  background: var(--color-surface);
+  box-shadow: 0 2px 8px rgb(32 76 125 / 6%);
+}
+.arctic-new-chat .compact-composer .input-row:focus-within { border-color: var(--color-focus); }
+.arctic-new-chat .compact-composer .composer-primary-row .chat-input {
+  grid-area: 1 / 1 / 2 / -1;
+  padding: 6px 8px;
+  font-size: 1rem;
+  line-height: 1.5rem;
+  min-height: 36px;
+  max-height: max(36px, calc(var(--composer-vh) * 0.3 - 58px));
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.arctic-new-chat .compact-composer .chat-input:placeholder-shown { max-height: 36px; }
+.arctic-new-chat .compact-composer .composer-tool-row {
+  grid-area: 3 / 1;
+  overflow: visible;
+}
+.arctic-new-chat .compact-composer .composer-model-bar {
+  grid-area: 3 / 2;
+  justify-content: flex-start;
+  max-width: 100%;
+  margin: 0;
+}
+.arctic-new-chat .compact-composer .composer-model-pill-wrapper {
+  padding: 0;
+  gap: 0;
+  border: none;
+  box-shadow: none;
+}
+.arctic-new-chat .compact-composer .composer-model-pill {
+  padding: 4px 8px;
+  min-height: 44px;
+  font-size: 0.875rem;
+}
+.arctic-new-chat .compact-composer .composer-pill-badge.auto { display: none; }
+.arctic-new-chat .compact-composer .voice-dictation-btn { grid-area: 3 / 4; }
+.arctic-new-chat .compact-composer :is(.send-button, .stop-button) { grid-area: 3 / 5; }
+.arctic-new-chat .compact-composer :is(.send-button, .stop-button, .composer-tool-btn) {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+.arctic-new-chat .compact-composer .composer-tool-btn:not(.is-recording) {
+  background: transparent;
+  border: none;
+}
+.arctic-new-chat .compact-composer .composer-tool-btn:hover:not(:disabled, .is-recording),
+.arctic-new-chat .compact-composer .composer-model-pill:hover:not(:disabled) { background: var(--color-surface-selected); }
+.chat-container.provider-setup-blocked .compact-composer :is(.voice-dictation-btn, .composer-active-tools) { display: none; }
+.compact-composer .composer-active-tools {
+  grid-area: 2 / 1 / 3 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.compact-composer .composer-active-tools button {
+  background: var(--color-surface-selected);
+  color: var(--color-text);
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  font: inherit;
+  font-size: 0.8125rem;
+  padding: 4px 10px;
+  min-height: 34px;
+  cursor: pointer;
+}
+.compact-composer:has(.file-upload-button.processing) .add-tools {
+  box-shadow: inset 0 0 0 2px var(--color-primary);
+}
+.compact-composer .composer-tools-dialog {
+  width: min(320px, 94vw);
+  max-height: calc(var(--px-height, 100dvh) - 32px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 18px;
+}
+.composer-tools-dialog::backdrop { background: rgb(12 30 51 / 26%); }
+.composer-tools-list { padding: 8px; }
+.composer-tools-list header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 12px;
+}
+.compact-composer .composer-tools-list button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-radius: 10px;
+  width: 100%;
+  min-height: 44px;
+  background: transparent;
+  border: none;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.compact-composer .composer-tools-list header button { width: 44px; font-size: 1.25rem; justify-content: center; }
+.compact-composer .composer-tools-list .file-upload-button { justify-content: flex-start; gap: 8px; }
+.composer-tools-list .file-upload-button::after { content: 'Attach files'; }
+.compact-composer .composer-tools-list button[aria-pressed='true'] { background: var(--color-surface-selected); }
+.compact-composer .composer-tools-list button:hover:not(:disabled) {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+.compact-composer .draft-preview-container {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+}
+.compact-composer .draft-preview-header {
+  margin: 0;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.compact-composer .draft-files-list {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 2px;
+  scrollbar-width: thin;
+}
+.compact-composer .draft-file-item {
+  flex: none;
+  max-width: 100%;
+  padding: 0 2px;
+  gap: 4px;
+}
+.compact-composer .draft-remove-btn { flex: none; width: 44px; height: 44px; }
+@container chat (max-width: 500px) {
+  .compact-composer .draft-preview-header > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+}
+.arctic-new-chat .compact-composer .stream-outcome { color: var(--color-text-dim); overflow-wrap: anywhere; }
+
+@container chat (min-width: 640px) {
+  .compact-composer .composer-active-tools { grid-area: 3 / 3; }
+}
+@container chat (max-width: 639px) {
+  .compact-composer .input-row:has(.composer-active-tools) .composer-primary-row .chat-input {
+    max-height: max(36px, calc(var(--composer-vh) * 0.3 - 102px));
+  }
+}
+@container chat (max-width: 500px) {
+  .arctic-new-chat .compact-composer .composer-pill-icon,
+  .arctic-new-chat .compact-composer .composer-pill-badge { display: none; }
+  .arctic-new-chat .compact-composer .composer-thinking-pill { font-size: 0; width: 44px; }
+  .arctic-new-chat .compact-composer .composer-thinking-pill::before { content: '🧠'; font-size: 16px; }
+  .arctic-new-chat .compact-composer .composer-model-pill { padding-inline: 3px; }
+  .arctic-new-chat .compact-composer .composer-model-pill-wrapper:has(.composer-thinking-pill) .composer-pill-chevron {
+    display: none;
+  }
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .arctic-new-chat .chat-container:not(.provider-setup-blocked) .compact-composer {
+    padding-bottom: calc(5px + env(safe-area-inset-bottom));
+  }
+  .arctic-new-chat .chat-container:not(.provider-setup-blocked) .compact-composer .input-row {
+    border-radius: 18px;
+    padding: 3px 5px;
+  }
+  .compact-composer .composer-active-tools button { min-height: 44px; }
+}
+.compact-composer .composer-mode-switch {
+  min-height: 44px;
+  font: inherit;
+  font-weight: 600;
+  font-size: .8125rem;
+  color: var(--color-text);
+  background: var(--color-surface-selected);
+  border: 0;
+  border-radius: 12px;
+  padding: 4px 8px;
+  cursor: pointer;
+}

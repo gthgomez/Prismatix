@@ -460,18 +460,13 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             {manualModelOverride ? activeEntry.icon : '✨'}
           </span>
           <span className='composer-pill-label'>
+            {debateSelection && debateSelection !== 'off' && (debateSelection === 'auto' ? 'Auto debate · ' : 'Debate · ')}
             {manualModelOverride ? activeRoute?.name ?? activeEntry.shortName : 'Auto Router'}
           </span>
 
           <span className={`composer-pill-badge ${manualModelOverride ? 'manual' : 'auto'}`}>
             {manualModelOverride ? 'Manual' : 'Auto'}
           </span>
-
-          {debateSelection && debateSelection !== 'off' && (
-            <span className='composer-pill-badge debate'>
-              {debateSelection === 'auto' ? 'Debate (Auto)' : 'Debate'}
-            </span>
-          )}
 
           <span className={`composer-pill-chevron ${isOpen ? 'is-open' : ''}`} aria-hidden='true'>
             ▾

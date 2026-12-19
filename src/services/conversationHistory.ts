@@ -3,9 +3,9 @@ export interface ChatListPreferences {
   width: number;
 }
 
-export const DEFAULT_CHAT_LIST_PREFERENCES: ChatListPreferences = { density: 'compact', width: 296 };
-export const MIN_CHAT_LIST_WIDTH = 260;
-export const MAX_CHAT_LIST_WIDTH = 360;
+export const DEFAULT_CHAT_LIST_PREFERENCES: ChatListPreferences = { density: 'compact', width: 240 };
+export const MIN_CHAT_LIST_WIDTH = 216;
+export const MAX_CHAT_LIST_WIDTH = 288;
 
 export function clampChatListWidth(width: number): number {
   return Number.isFinite(width)
