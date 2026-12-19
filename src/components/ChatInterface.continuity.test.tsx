@@ -73,6 +73,8 @@ let root: Root | null = null;
 const onSignOut = vi.fn(async () => {});
 
 beforeEach(() => {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
   localStorage.clear();
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -246,20 +248,20 @@ describe('ChatInterface in-flight conversation load invalidation', () => {
     root = renderInto(container, <ChatInterface user={USER_A} onSignOut={onSignOut} />);
     await flush();
 
-    expect(container.querySelector('.model-dropdown')).toBeNull();
+    expect(document.querySelector('.composer-model-popover')).toBeNull();
 
     // Trigger Ctrl+K
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
     });
 
-    expect(container.querySelector('.model-dropdown')).not.toBeNull();
+    expect(document.querySelector('.composer-model-popover')).not.toBeNull();
 
     // Trigger Ctrl+K again to dismiss
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
     });
 
-    expect(container.querySelector('.model-dropdown')).toBeNull();
+    expect(document.querySelector('.composer-model-popover')).toBeNull();
   });
 });

@@ -28,6 +28,8 @@ function inconclusiveVerificationMessage(provider: ProviderId): string {
 export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, preferences, onClose }) => {
   const { providers, defaultProvider, loading, error, refresh } = plugins;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [filter, setFilter] = useState('all');
+  const [query, setQuery] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedModelsProvider, setExpandedModelsProvider] = useState<string | null>(null);
@@ -118,6 +120,13 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       return result.saved;
     });
 
+  // Keep drafts and preferences outside the filtered list so narrowing the list
+  // cannot discard edits. Only search public provider names, never key values.
+  const visibleProviders = providers.filter((provider) =>
+    (filter === 'all' || (filter === 'saved' ? provider.hasKey : !provider.hasKey)) &&
+    provider.label.toLowerCase().includes(query.trim().toLowerCase())
+  );
+
   return createPortal(
     <dialog
       className='provider-settings'
@@ -156,9 +165,33 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       </div>
 
       <p className='provider-settings-intro'>
-        Connect and manage your own provider keys. Auto Router can use model routes from your enabled connections.
+        Auto Router uses eligible models from enabled connections. Your provider may charge for usage.
       </p>
 
+      {providers.length > 1 && (
+        <div className='provider-filters' role='group' aria-label='Find a provider'>
+          <input
+            type='search'
+            placeholder='Find a provider'
+            aria-label='Search providers'
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          <select value={filter} aria-label='Filter providers' onChange={(event) => setFilter(event.target.value)}>
+            <option value='all'>All providers</option>
+            <option value='saved'>Saved keys</option>
+            <option value='new'>No key</option>
+          </select>
+        </div>
+      )}
+      {!loading && !error && providers.length > 0 && visibleProviders.length === 0 && (
+        <div className='provider-settings-note' role='status'>
+          No matching providers.{' '}
+          <button type='button' className='provider-settings-close' onClick={() => { setFilter('all'); setQuery(''); }}>
+            Clear filters
+          </button>
+        </div>
+      )}
       {loading && <div className='provider-settings-note'>Loading providers…</div>}
       {error && (
         <div className='provider-settings-error' role='alert'>
@@ -171,7 +204,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
       {notice && <div className='provider-settings-notice' role='status'>{notice}</div>}
 
       <div className='provider-settings-list'>
-        {[...providers].sort((a, b) => {
+        {visibleProviders.sort((a, b) => {
           const rank = (id: string) => id === 'openrouter' ? 0 : id === 'opencode' ? 2 : 1;
           return rank(a.id) - rank(b.id);
         }).map((provider) => {
@@ -185,7 +218,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
           const modelCount = provider.availableModelCount ?? providerRoutes.length;
 
           return (
-            <div key={provider.id} className='provider-card'>
+            <div key={provider.id} className='provider-card' role='group' aria-label={provider.label}>
               <div className='provider-card-head'>
                 <div className='provider-card-title'>
                   <span className='provider-card-label'>{provider.label}</span>
@@ -289,6 +322,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                           ? `Saved ••••${provider.keyLast4 ?? ''}`
                           : plugin.keyPlaceholder
                       }
+                      disabled={busy !== null}
                       value={draft}
                       onChange={(e) =>
                         setDrafts((prev) => ({ ...prev, [provider.id]: e.target.value }))
@@ -312,6 +346,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                         onClick={() =>
                           void run(`test:${provider.id}`, async () => {
                             const res = await plugins.validateKey(provider.id, draft.trim() || undefined);
+                            if (res.stale) return false;
                             setNotice(
                               `${provider.label}: ${
                                 res.status === 'enabled'
@@ -351,10 +386,6 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       </button>
                     )}
                   </div>
-
-                  {!provider.hasKey && (
-                    <div className='provider-card-note'>Add a key to turn this provider on.</div>
-                  )}
                 </>
               )}
 

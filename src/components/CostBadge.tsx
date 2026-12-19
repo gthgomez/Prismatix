@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { CostStatus, MessageCost, RouterModel } from '../types';
 import { computeCostSavings } from '../utils/costSavingsCalculator';
+import '../styles/CostDetails.css';
 import { formatUsd } from '../utils/costFormat';
 
 export interface CostBadgeProps {
@@ -16,30 +17,30 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
   cost,
   model,
   durationMs,
-  content,
   promptTokens,
   completionTokens,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const containerRef = useRef<HTMLSpanElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+  // A top-layer dialog stays reachable even inside a scrolled transcript.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    const trigger = triggerRef.current;
+    dialog.showModal?.();
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
         setIsOpen(false);
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', dismiss);
     return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', dismiss);
+      dialog.close?.();
+      trigger?.focus({ preventScroll: true });
     };
   }, [isOpen]);
 
@@ -53,12 +54,9 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
       ? 'estimated'
       : 'unknown');
 
-  const value = status === 'settled'
-    ? cost.finalUsd
-    : status === 'unmetered'
-      ? undefined
-      : cost.estimatedUsd;
-  if (value === undefined && status !== 'pending' && status !== 'unknown' && status !== 'unmetered') return null;
+  const amount = status === 'settled' ? cost.finalUsd
+    : status === 'estimated' || status === 'pending' ? cost.estimatedUsd : undefined;
+  const value = typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? amount : undefined;
 
   const label =
     status === 'settled'
@@ -70,7 +68,8 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
       : status === 'unmetered'
       ? 'unmetered'
       : 'est';
-  const displayCost = value !== undefined ? `${formatUsd(value)} ${label}` : label;
+  const displayCost = value !== undefined ? `${formatUsd(value)} ${status === 'pending' ? 'est · pending' : label}`
+    : status === 'settled' || status === 'estimated' ? 'amount unavailable' : label;
 
   // A settled total does not imply the component usage is settled. Legacy
   // messages carry no provenance: if they carry client token counts, label
@@ -88,8 +87,11 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
     promptTokens: tokensAvailable ? resolvedPromptTokens : undefined,
     completionTokens: tokensAvailable ? resolvedCompletionTokens : undefined,
     durationMs: durationMs ?? cost.durationMs,
-    content,
   });
+
+  const showIllustration = value !== undefined && tokensAvailable &&
+    resolvedPromptTokens !== undefined && resolvedCompletionTokens !== undefined &&
+    analysis.baselineCostUsd > 0 && analysis.baselineCostUsd !== analysis.actualCostUsd;
 
   const tokenLabel = (count: number | undefined): string => {
     if (!tokensAvailable || count === undefined) return 'unavailable';
@@ -113,8 +115,9 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
       : 'Pre-flight Estimate';
 
   return (
-    <span ref={containerRef} className='cost-badge-container'>
+    <span className='cost-badge-container'>
       <button
+        ref={triggerRef}
         type='button'
         className={`message-model-override cost-badge-interactive ${isOpen ? 'popover-open' : ''}`}
         title={cost.pricingVersion || 'cost'}
@@ -129,23 +132,35 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
       </button>
 
       {isOpen && (
-        <div
+        <dialog
+          ref={dialogRef}
           className='cost-intelligence-popover'
+          onCancel={() => setIsOpen(false)}
           role='dialog'
           aria-label='Cost and performance intelligence'
-          onClick={(e) => e.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (event.target === event.currentTarget) {
+              const bounds = event.currentTarget.getBoundingClientRect();
+              if (event.clientX < bounds.left || event.clientX > bounds.right ||
+                  event.clientY < bounds.top || event.clientY > bounds.bottom) setIsOpen(false);
+            }
+          }}
         >
           <div className='popover-header'>
             <div className='popover-title'>
-              <span className='popover-icon' aria-hidden='true'>⚡</span>
               <span>Cost & Performance</span>
             </div>
+            <button type='button' className='cost-close' aria-label='Close cost details' onClick={() => setIsOpen(false)}>×</button>
+          </div>
+          <div className='cost-amount'>
+            <strong>{value === undefined ? 'Amount unavailable' : `${formatUsd(value)}${status === 'pending' ? ' est.' : ''}`}</strong>
             <span className={`popover-status-badge ${status}`}>
               {statusBadgeText}
             </span>
           </div>
 
-          {status !== 'unknown' && status !== 'unmetered' && analysis.baselineCostUsd > 0 && analysis.baselineCostUsd !== analysis.actualCostUsd && (
+          {showIllustration && (
             <div className='cost-savings-banner'>
               <span className='savings-tag'>Price Illustration</span>
               <div className='savings-metric'>
@@ -165,7 +180,7 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
             </div>
             <div className='metric-box'>
               <span className='metric-label'>Speed</span>
-              <span className='metric-val'>{analysis.tokensPerSec ? `${analysis.tokensPerSec} t/s` : '—'}</span>
+              <span className='metric-val'>{analysis.tokensPerSec ? `${analysis.tokensPerSec} t/s${breakdownSource === 'estimated' ? ' est.' : ''}` : '—'}</span>
             </div>
             <div className='metric-box'>
               <span className='metric-label'>Duration</span>
@@ -175,12 +190,13 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
 
           {status !== 'unknown' && status !== 'unmetered' && <div className='popover-tariffs'>
             <div className='tariff-row'>
-              <span>Model Tier:</span>
-              <code>{analysis.model}</code>
+              <span>Model</span>
+              <code>{model || 'Unavailable'}</code>
             </div>
             <div className='tariff-row'>
-              <span>Tariff (In / Out):</span>
-              <span>${analysis.modelPricing.inputRatePer1M.toFixed(2)} / ${analysis.modelPricing.outputRatePer1M.toFixed(2)} per 1M</span>
+              <span>Catalog rates (in / out)</span>
+              <span>{!model || analysis.modelPricing.isUnknown ? 'Unavailable'
+                : `${formatUsd(analysis.modelPricing.inputRatePer1M)} / ${formatUsd(analysis.modelPricing.outputRatePer1M)} per 1M`}</span>
             </div>
             <div className='tariff-row'>
               <span>Breakdown:</span>
@@ -193,7 +209,7 @@ export const CostBadge: React.FC<CostBadgeProps> = ({
               </div>
             )}
           </div>}
-        </div>
+        </dialog>
       )}
     </span>
   );

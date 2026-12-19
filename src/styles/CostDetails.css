@@ -1,0 +1,77 @@
+dialog.cost-intelligence-popover {
+  position: fixed;
+  inset: 0;
+  width: min(23rem, calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 1rem;
+  font-size: 0.875rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+  border-color: var(--color-border);
+  box-shadow: var(--shadow-elevated);
+}
+dialog.cost-intelligence-popover::backdrop { background: rgb(3 7 11 / 42%); }
+.cost-intelligence-popover .popover-header,
+.cost-intelligence-popover .popover-tariffs { border-color: var(--color-border); }
+.cost-intelligence-popover .popover-header {
+  position: sticky;
+  top: -1rem;
+  background: var(--color-surface-elevated);
+}
+.cost-close {
+  font-size: 1.25rem;
+  color: var(--color-text);
+  width: 44px;
+  height: 44px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.cost-amount {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-bottom: 0.75rem;
+}
+dialog.cost-intelligence-popover :is(.popover-status-badge, .metric-label, .popover-tariffs, .savings-tag, .savings-metric) {
+  font-size: 0.8125rem;
+  color: var(--color-text-dim);
+}
+dialog.cost-intelligence-popover :is(.metric-val, .popover-title, .savings-metric strong, .savings-metric code) {
+  color: var(--color-text);
+  font-size: 0.875rem;
+}
+dialog.cost-intelligence-popover :is(.metric-box, .cost-savings-banner, .popover-status-badge) {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+}
+.cost-intelligence-popover .tariff-row { gap: 0.5rem; flex-wrap: wrap; }
+.route-explanation .route-heading {
+  display: block;
+  padding: 0.5rem;
+  font-size: 0.875rem;
+}
+.route-explanation .metadata-item {
+  font-size: 0.8125rem;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  line-height: 1.5;
+}
+.route-explanation .route-reason .item-value {
+  max-width: none;
+  text-align: start;
+}
+.route-explanation .route-price-warning {
+  font-size: 0.8125rem;
+  color: var(--color-content-on-warning);
+  background: var(--color-surface-warning);
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog.cost-intelligence-popover { animation: none; }
+}

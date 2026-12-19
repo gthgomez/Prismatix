@@ -24,6 +24,7 @@ export interface MessageActionToolbarProps {
   content: string;
   isStreaming?: boolean;
   onCopy?: () => void;
+  onCopyFailure?: (text: string) => void;
   // User actions
   onEdit?: () => void;
   onBranch?: () => void;
@@ -40,6 +41,7 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
   content,
   isStreaming = false,
   onCopy,
+  onCopyFailure,
   onEdit,
   onBranch,
   onRegenerate,
@@ -57,11 +59,11 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
   useEffect(() => {
     return () => {
       if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
-      if (role === 'assistant' && (ttsState === 'playing' || ttsState === 'paused')) {
+      if (role === 'assistant' && defaultTTSPlaybackService.getCurrentText() === content) {
         defaultTTSPlaybackService.stop();
       }
     };
-  }, [role, ttsState]);
+  }, [role, content]);
 
   const handleTtsToggle = () => {
     if (ttsState === 'playing') {
@@ -98,6 +100,7 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsMenuOpen(false);
+        menuRef.current?.querySelector<HTMLButtonElement>('.message-regenerate-menu-btn')?.focus();
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
@@ -110,17 +113,17 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
 
   const handleCopy = async () => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(content);
-      }
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(content);
       setCopied(true);
       onCopy?.();
       if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
       copyTimeoutRef.current = setTimeout(() => {
         setCopied(false);
       }, 2000);
-    } catch (err) {
-      console.warn('Failed to copy message content to clipboard:', err);
+    } catch {
+      setCopied(false);
+      onCopyFailure?.(content);
     }
   };
 
@@ -163,25 +166,6 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
           </>
         )}
       </button>
-
-      {/* Branch Action */}
-      {onBranch && (
-        <button
-          type='button'
-          className='message-action-btn message-branch-btn'
-          onClick={onBranch}
-          title='Branch conversation from here'
-          aria-label='Branch conversation from here'
-        >
-          <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-            <line x1='6' y1='3' x2='6' y2='15' />
-            <circle cx='18' cy='6' r='3' />
-            <circle cx='6' cy='18' r='3' />
-            <path d='M18 9a9 9 0 0 1-9 9' />
-          </svg>
-          <span className='action-btn-label'>Branch</span>
-        </button>
-      )}
 
       {/* User Edit Action */}
       {role === 'user' && onEdit && (
@@ -227,7 +211,6 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
                 onClick={() => setIsMenuOpen((prev) => !prev)}
                 disabled={isStreaming}
                 aria-expanded={isMenuOpen}
-                aria-haspopup='menu'
                 title='Regenerate with different model'
                 aria-label='Regenerate with different model'
               >
@@ -237,14 +220,13 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
               </button>
 
               {isMenuOpen && (
-                <div className='regenerate-model-dropdown' role='menu' aria-label='Choose model to regenerate with'>
+                <div className='regenerate-model-dropdown' role='group' aria-label='Choose model to regenerate with'>
                   <div className='regenerate-dropdown-header'>Regenerate with:</div>
                   {REGENERATE_QUICK_MODELS.map((opt) => (
                     <button
                       key={opt.value}
                       type='button'
                       className='regenerate-dropdown-item'
-                      role='menuitem'
                       onClick={() => handleSelectModel(opt.value)}
                     >
                       <span className='model-opt-name'>{opt.label}</span>
@@ -256,109 +238,153 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
             </div>
           )}
 
-          {onFeedback && (
-            <div className='feedback-btn-group'>
-              <button
-                type='button'
-                className={`message-action-btn feedback-btn ${feedback === 'up' ? 'is-active' : ''}`}
-                onClick={() => onFeedback('up')}
-                title={feedback === 'up' ? 'Remove positive feedback' : 'Good response'}
-                aria-label={feedback === 'up' ? 'Remove positive feedback' : 'Good response'}
-                aria-pressed={feedback === 'up'}
-              >
-                <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                  <path d='M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3' />
-                </svg>
-              </button>
-
-              <button
-                type='button'
-                className={`message-action-btn feedback-btn ${feedback === 'down' ? 'is-active' : ''}`}
-                onClick={() => onFeedback('down')}
-                title={feedback === 'down' ? 'Remove negative feedback' : 'Bad response'}
-                aria-label={feedback === 'down' ? 'Remove negative feedback' : 'Bad response'}
-                aria-pressed={feedback === 'down'}
-              >
-                <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                  <path d='M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3' />
-                </svg>
-              </button>
-            </div>
-          )}
-
-          {/* Read Aloud / TTS Control */}
-          {isTTSSupported() && (
-            <div className='tts-btn-group' style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
-              <button
-                type='button'
-                className={`message-action-btn tts-play-btn ${ttsState === 'playing' ? 'is-playing' : ''}`}
-                onClick={handleTtsToggle}
-                disabled={isStreaming}
-                title={
-                  ttsState === 'playing'
-                    ? 'Pause read aloud'
-                    : ttsState === 'paused'
-                    ? 'Resume read aloud'
-                    : 'Read aloud response (Native TTS)'
-                }
-                aria-label={
-                  ttsState === 'playing'
-                    ? 'Pause read aloud'
-                    : ttsState === 'paused'
-                    ? 'Resume read aloud'
-                    : 'Read aloud response'
-                }
-              >
-                {ttsState === 'playing' ? (
-                  <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <rect x='6' y='4' width='4' height='16' />
-                    <rect x='14' y='4' width='4' height='16' />
-                  </svg>
-                ) : (
-                  <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                    <polygon points='11 5 6 9 2 9 2 15 6 15 11 19 11 5' />
-                    <path d='M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07' />
-                  </svg>
-                )}
-                <span className='action-btn-label'>
-                  {ttsState === 'playing' ? 'Pause' : ttsState === 'paused' ? 'Resume' : 'Listen'}
-                </span>
-              </button>
-
-              {(ttsState === 'playing' || ttsState === 'paused') && (
-                <button
-                  type='button'
-                  className='message-action-btn tts-stop-btn'
-                  onClick={handleTtsStop}
-                  title='Stop read aloud'
-                  aria-label='Stop read aloud'
-                >
-                  <svg width='11' height='11' viewBox='0 0 24 24' fill='currentColor' aria-hidden='true'>
-                    <rect x='4' y='4' width='16' height='16' rx='2' />
-                  </svg>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Artifact View Button */}
-          {hasArtifacts && onOpenArtifact && (
-            <button
-              type='button'
-              className='message-action-btn message-artifact-btn'
-              onClick={onOpenArtifact}
-              title='View and edit extracted artifacts'
-              aria-label='View and edit extracted artifacts'
-            >
-              <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                <path d='M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z' />
-                <polyline points='3.27 6.96 12 12.01 20.73 6.96' />
-                <line x1='12' y1='22.08' x2='12' y2='12' />
-              </svg>
-              <span className='action-btn-label'>Artifact</span>
-            </button>
-          )}
         </>
+      )}
+
+      {(onBranch || (role === 'assistant' && (onFeedback || isTTSSupported() || (hasArtifacts && onOpenArtifact)))) && (
+        <details className='message-more'
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && event.currentTarget.open) {
+              event.preventDefault();
+              event.stopPropagation();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector('summary')?.focus();
+            }
+          }}
+        >
+          <summary className='message-action-btn' aria-label='More message actions' title='More message actions'>
+            <svg width='16' height='16' viewBox='0 0 16 16' fill='currentColor' aria-hidden='true'>
+              <circle cx='3' cy='8' r='1.5' /><circle cx='8' cy='8' r='1.5' /><circle cx='13' cy='8' r='1.5' />
+            </svg>
+          </summary>
+          <div className='message-secondary-actions'>
+            {/* Branch Action */}
+            {onBranch && (
+              <button
+                type='button'
+                className='message-action-btn message-branch-btn'
+                onClick={onBranch}
+                title='Branch conversation from here'
+                aria-label='Branch conversation from here'
+              >
+                <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                  <line x1='6' y1='3' x2='6' y2='15' />
+                  <circle cx='18' cy='6' r='3' />
+                  <circle cx='6' cy='18' r='3' />
+                  <path d='M18 9a9 9 0 0 1-9 9' />
+                </svg>
+                <span className='action-btn-label'>Branch</span>
+              </button>
+            )}
+
+            {role === 'assistant' && (
+              <>
+                {onFeedback && (
+                  <div className='feedback-btn-group'>
+                    <button
+                      type='button'
+                      className={`message-action-btn feedback-btn ${feedback === 'up' ? 'is-active' : ''}`}
+                      onClick={() => onFeedback('up')}
+                      title={feedback === 'up' ? 'Remove positive feedback' : 'Good response'}
+                      aria-label={feedback === 'up' ? 'Remove positive feedback' : 'Good response'}
+                      aria-pressed={feedback === 'up'}
+                    >
+                      <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                        <path d='M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3' />
+                      </svg>
+                    </button>
+
+                    <button
+                      type='button'
+                      className={`message-action-btn feedback-btn ${feedback === 'down' ? 'is-active' : ''}`}
+                      onClick={() => onFeedback('down')}
+                      title={feedback === 'down' ? 'Remove negative feedback' : 'Bad response'}
+                      aria-label={feedback === 'down' ? 'Remove negative feedback' : 'Bad response'}
+                      aria-pressed={feedback === 'down'}
+                    >
+                      <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                        <path d='M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3' />
+                      </svg>
+                    </button>
+                  </div>
+                )}
+
+                {/* Read Aloud / TTS Control */}
+                {isTTSSupported() && (
+                  <div className='tts-btn-group' style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
+                    <button
+                      type='button'
+                      className={`message-action-btn tts-play-btn ${ttsState === 'playing' ? 'is-playing' : ''}`}
+                      onClick={handleTtsToggle}
+                      disabled={isStreaming}
+                      title={
+                        ttsState === 'playing'
+                          ? 'Pause read aloud'
+                          : ttsState === 'paused'
+                          ? 'Resume read aloud'
+                          : 'Read aloud response (Native TTS)'
+                      }
+                      aria-label={
+                        ttsState === 'playing'
+                          ? 'Pause read aloud'
+                          : ttsState === 'paused'
+                          ? 'Resume read aloud'
+                          : 'Read aloud response'
+                      }
+                    >
+                      {ttsState === 'playing' ? (
+                        <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                          <rect x='6' y='4' width='4' height='16' />
+                          <rect x='14' y='4' width='4' height='16' />
+                        </svg>
+                      ) : (
+                        <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                          <polygon points='11 5 6 9 2 9 2 15 6 15 11 19 11 5' />
+                          <path d='M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07' />
+                        </svg>
+                      )}
+                      <span className='action-btn-label'>
+                        {ttsState === 'playing' ? 'Pause' : ttsState === 'paused' ? 'Resume' : 'Listen'}
+                      </span>
+                    </button>
+
+                    {(ttsState === 'playing' || ttsState === 'paused') && (
+                      <button
+                        type='button'
+                        className='message-action-btn tts-stop-btn'
+                        onClick={handleTtsStop}
+                        title='Stop read aloud'
+                        aria-label='Stop read aloud'
+                      >
+                        <svg width='11' height='11' viewBox='0 0 24 24' fill='currentColor' aria-hidden='true'>
+                          <rect x='4' y='4' width='16' height='16' rx='2' />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Artifact View Button */}
+                {hasArtifacts && onOpenArtifact && (
+                  <button
+                    type='button'
+                    className='message-action-btn message-artifact-btn'
+                    onClick={onOpenArtifact}
+                    title='View and edit extracted artifacts'
+                    aria-label='View and edit extracted artifacts'
+                  >
+                    <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                      <path d='M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z' />
+                      <polyline points='3.27 6.96 12 12.01 20.73 6.96' />
+                      <line x1='12' y1='22.08' x2='12' y2='12' />
+                    </svg>
+                    <span className='action-btn-label'>Artifact</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </details>
       )}
     </div>
   );

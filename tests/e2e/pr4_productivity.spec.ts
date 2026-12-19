@@ -5,15 +5,11 @@ import { test, expect } from '@playwright/test';
 import { setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
 
 test.describe('PR 4 Productivity & Workflow (E2E)', () => {
-  test('F16: opens import modal and displays import workflow controls', async ({ page, isMobile }) => {
+  test('F16: opens import modal and displays import workflow controls', async ({ page }) => {
     await setupAuthenticatedMock(page, { hasProviderKey: true });
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Wait for sidebar and chat to render
     const sidebar = page.locator('.conversation-sidebar');
@@ -41,7 +37,7 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     await expect(modal).not.toBeVisible();
   });
 
-  test('F18: conversation status filters (Active, Archived, All) toggle visibility correctly', async ({ page, isMobile }) => {
+  test('F18: conversation status filters (Active, Archived, All) toggle visibility correctly', async ({ page }) => {
     await setupAuthenticatedMock(page, {
       hasProviderKey: true,
       conversations: [
@@ -55,15 +51,12 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     });
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     const sidebar = page.locator('.conversation-sidebar');
     await expect(sidebar).toBeVisible();
 
+    await page.getByRole('button', { name: 'Chat display options' }).click();
     // Status filter buttons
     const activeBtn = sidebar.getByRole('button', { name: /^active$/i });
     const archivedBtn = sidebar.getByRole('button', { name: /^archived$/i });
@@ -85,15 +78,11 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     await expect(sidebar.getByText('Active Project Discussion')).toBeVisible();
   });
 
-  test('F19: opens prompt library, fills variable, and inserts into composer', async ({ page, isMobile }) => {
+  test('F19: opens prompt library, fills variable, and inserts into composer', async ({ page }) => {
     await setupAuthenticatedMock(page, { hasProviderKey: true });
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Click Prompts button in sidebar
     const sidebar = page.locator('.conversation-sidebar');
@@ -130,7 +119,7 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     await expect(chatInput).toHaveValue(/function calculateSum\(a, b\)/);
   });
 
-  test('F17: message action toolbar displays branch button on messages', async ({ page, isMobile }) => {
+  test('F17: message action toolbar displays branch button on messages', async ({ page }) => {
     const testConvId = 'c-test-branch-1';
     await setupAuthenticatedMock(page, {
       hasProviderKey: true,
@@ -154,11 +143,7 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     });
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Open conversation
     const sidebar = page.locator('.conversation-sidebar');
@@ -171,6 +156,7 @@ test.describe('PR 4 Productivity & Workflow (E2E)', () => {
     await expect(msg).toBeVisible();
 
     // Branch button exists in toolbar
+    await msg.locator('.message-more > summary').click();
     const branchBtn = msg.getByRole('button', { name: /branch/i });
     await expect(branchBtn).toBeVisible();
   });

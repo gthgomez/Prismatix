@@ -97,6 +97,41 @@ describe('ChatInputComposer', () => {
     expect(onSelectPromptStarter).toHaveBeenCalledWith('Create a plan');
   });
 
+  it('keeps the file picker mounted and closes the tools dialog before handing off focus', () => {
+    const onOpenImageGen = vi.fn(() => expect(dialog.open).toBe(false));
+    root = render(<ChatInputComposer {...defaultProps} onOpenImageGen={onOpenImageGen} />);
+    const dialog = container.querySelector<HTMLDialogElement>('.composer-tools-dialog')!;
+    const trigger = container.querySelector<HTMLButtonElement>('.add-tools')!;
+    const input = dialog.querySelector('input[type=file]');
+    expect(input).not.toBeNull();
+    expect(dialog.open).toBe(false);
+    // jsdom has no top layer. Exercise the component's calls, with native
+    // focus management and Escape covered in the browser.
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    act(() => trigger.click());
+    expect(dialog.open).toBe(true);
+    act(() => dialog.querySelector<HTMLButtonElement>('.image-gen-btn')!.click());
+    expect(onOpenImageGen).toHaveBeenCalledOnce();
+    expect(dialog.querySelector('input[type=file]')).toBe(input);
+  });
+
+  it('exposes active switches directly and freezes tools while the request is pending', () => {
+    const onToggleResearch = vi.fn();
+    const props = { ...defaultProps, researchMode: true, onToggleResearch, onToggleWebSearch: vi.fn() };
+    root = render(<ChatInputComposer {...props} />);
+    const chip = container.querySelector<HTMLButtonElement>('.composer-active-tools button')!;
+    expect(chip.getAttribute('aria-label')).toBe('Turn off Research');
+    expect(container.querySelectorAll('.composer-active-tools button')).toHaveLength(1);
+    act(() => chip.click());
+    expect(onToggleResearch).toHaveBeenCalledOnce();
+    act(() => root!.render(<ChatInputComposer {...props} isSendPending />));
+    expect(chip.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('.add-tools')!.disabled).toBe(true);
+    act(() => chip.click());
+    expect(onToggleResearch).toHaveBeenCalledOnce();
+  });
+
   it('disables send button and reflects sendBlockedReason aria-label when empty', () => {
     root = render(<ChatInputComposer {...defaultProps} sendBlockedReason='empty' />);
 

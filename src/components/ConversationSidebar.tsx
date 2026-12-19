@@ -15,6 +15,7 @@ function isRenderedForFocus(element: HTMLElement): boolean {
   const visibility = window.getComputedStyle(element).visibility;
   if (visibility === 'hidden' || visibility === 'collapse') return false;
   for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node instanceof HTMLDetailsElement && !node.open && !node.querySelector('summary')?.contains(element)) return false;
     if (node.hidden || window.getComputedStyle(node).display === 'none') return false;
   }
   return true;
@@ -26,6 +27,8 @@ export interface ConversationSidebarProps {
   isLoading: boolean;
   disabled?: boolean;
   isOpen?: boolean;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   preferenceScope?: string | null;
   hasMore?: boolean;
   isLoadingMore?: boolean;
@@ -33,7 +36,7 @@ export interface ConversationSidebarProps {
   loadError?: string | null;
   onLoadMore?: () => void;
   onRetry?: () => void;
-  onOpenSearch?: () => void;
+  onOpenSearch?: (query: string) => void;
   onClose?: () => void;
   onRename?: (conversationId: string, title: string) => void;
   onSelect: (conversationId: string) => void;
@@ -62,6 +65,8 @@ function ChatHistory({
   isLoading,
   disabled = false,
   isOpen = false,
+  pinned = false,
+  onTogglePin,
   preferenceScope,
   hasMore = false,
   isLoadingMore = false,
@@ -105,15 +110,31 @@ function ChatHistory({
   const drawerRef = useRef<HTMLElement>(null);
   const titleButtons = useRef(new Map<string, HTMLButtonElement>());
   const actionButtons = useRef(new Map<string, HTMLButtonElement>());
+  const actionsRef = useRef<HTMLDetailsElement>(null);
+  const optionsRef = useRef<HTMLButtonElement>(null);
+  const floating = isOpen && !pinned;
   useEffect(() => {
-    if (!isOpen || window.innerWidth > 768) return;
+    if (!isOpen) {
+      setMenuId(null);
+      setEditingTagsId(null);
+      setShowPreferences(false);
+      setResizeStart(null);
+      if (actionsRef.current) actionsRef.current.open = false;
+      return;
+    }
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    drawerRef.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')?.focus();
+    const drawer = drawerRef.current;
+    if (!drawer?.contains(previous)) {
+      (drawer?.querySelector<HTMLButtonElement>('.conversation-new-button:enabled') ?? optionsRef.current)?.focus({ preventScroll: true });
+    }
     return () => {
-      if (previous?.isConnected) previous.focus();
+      if (previous?.isConnected && (drawer?.contains(document.activeElement) || document.activeElement === document.body)) {
+        previous.focus({ preventScroll: true });
+      }
     };
   }, [isOpen]);
 
+  const searchAll = () => onOpenSearch?.(query.trim());
   const trimmedQuery = query.trim().toLowerCase();
 
   // Extract all distinct tags across conversations
@@ -153,7 +174,8 @@ function ChatHistory({
     try {
       const key = `prismatix:pinned-chats:${preferenceScope ?? 'anonymous'}`;
       const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : [];
+      const ids: unknown = raw ? JSON.parse(raw) : [];
+      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
     } catch {
       return [];
     }
@@ -337,30 +359,25 @@ function ChatHistory({
             }}
             aria-current={selectedId === conversation.id ? 'true' : undefined}
             title={title}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              setMenuId(conversation.id);
+            }}
             onKeyDown={(event) => navigateTitles(event, conversation.id)}
             onClick={() => {
               setMenuId(null);
               onSelect(conversation.id);
-              onClose?.();
+              if (!pinned) onClose?.();
             }}
           >
             <span className='conversation-item-title'>
-              {isPinned && <span className='conversation-pin-badge' aria-label='Pinned'>📌 </span>}
-              {conversation.archived && <span className='conversation-pin-badge' aria-label='Archived'>📦 </span>}
+              {isPinned && <span className='conversation-pin-badge' aria-label='Pinned'>◆ </span>}
+              {conversation.archived && <span className='conversation-pin-badge'>Archived · </span>}
               {title}
               {Array.isArray(conversation.tags) && conversation.tags.length > 0 && (
-                <span style={{ display: 'inline-flex', gap: '0.2rem', marginLeft: '0.35rem' }}>
+                <span className='conversation-tags'>
                   {conversation.tags.map((t) => (
-                    <span
-                      key={t}
-                      style={{
-                        fontSize: '0.65rem',
-                        background: 'rgba(255,255,255,0.08)',
-                        padding: '0.05rem 0.3rem',
-                        borderRadius: '3px',
-                        color: '#4ecdc4',
-                      }}
-                    >
+                    <span key={t}>
                       #{t}
                     </span>
                   ))}
@@ -441,6 +458,7 @@ function ChatHistory({
               disabled={disabled}
               onClick={() => {
                 togglePin(conversation.id);
+                queueMicrotask(() => actionButtons.current.get(conversation.id)?.focus());
                 setMenuId(null);
               }}
             >
@@ -559,18 +577,26 @@ function ChatHistory({
   };
 
   return <>
-    {isOpen && <div className='conversation-sidebar-backdrop' onClick={onClose} aria-hidden='true' />}
+    {floating && <div className='conversation-sidebar-backdrop' onClick={onClose} aria-hidden='true' />}
     <aside ref={drawerRef} className={`conversation-sidebar ${isOpen ? 'open' : ''} ${resizeStart ? 'is-resizing' : ''}`}
+      id="conversation-sidebar" hidden={!isOpen} data-pinned={pinned}
+      role={floating ? 'dialog' : undefined} aria-modal={floating || undefined}
       data-density={preferences.density} aria-label='Conversations'
       style={{ '--chat-list-width': `${preferences.width}px` } as React.CSSProperties}
       onKeyDown={(event) => {
         if (event.key === 'Escape' && isOpen && !event.defaultPrevented) {
           event.stopPropagation();
-          onClose?.();
+          if (actionsRef.current?.open) {
+            actionsRef.current.open = false;
+            actionsRef.current.querySelector('summary')?.focus();
+          } else if (showPreferences) {
+            setShowPreferences(false);
+            optionsRef.current?.focus();
+          } else onClose?.();
         }
-        if (event.key !== 'Tab' || !isOpen || window.innerWidth > 768 || !drawerRef.current) return;
+        if (event.key !== 'Tab' || !floating || !drawerRef.current) return;
         const nodes = Array.from(drawerRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]',
         )).filter(isRenderedForFocus);
         const first = nodes[0];
         const last = nodes[nodes.length - 1];
@@ -583,13 +609,19 @@ function ChatHistory({
         }
       }}>
       <div className='conversation-sidebar-controls'>
-        <div className='arctic-sidebar-brand'>
-          <img src='/prismatix-arctic-mark.svg' alt='' />
-          <span>Prismatix</span>
-        </div>
         <div className='conversation-sidebar-heading'>
-          <h2>Recent chats</h2>
-          <button type='button' className='conversation-display-toggle' aria-label='Chat display options'
+          <h2>History</h2>
+          {onTogglePin && (
+            <button type='button' className='history-pin' onClick={onTogglePin}
+              aria-label={pinned ? 'Unpin history' : 'Pin history'} title={pinned ? 'Unpin history' : 'Pin history'}
+              aria-pressed={pinned}>
+              <svg width='18' height='18' viewBox='0 0 24 24' fill={pinned ? 'currentColor' : 'none'} stroke='currentColor' strokeWidth='1.7' strokeLinejoin='round' aria-hidden='true'>
+                <path d='M6 3h12l-2 2v5l3 4H5l3-4V5zM12 14v7' />
+              </svg>
+            </button>
+          )}
+          <button type='button' className='conversation-display-toggle' ref={optionsRef}
+            aria-label='Chat display options' title='Filter chats and adjust display'
             aria-expanded={showPreferences} onClick={() => setShowPreferences(previous => !previous)}>
             <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' aria-hidden='true'><path d='M4 7h16M4 17h16M9 4v6m6 4v6' /></svg>
           </button>
@@ -600,12 +632,12 @@ function ChatHistory({
             type='button'
             className='conversation-new-button'
             disabled={disabled}
-            onClick={() => { setMenuId(null); onNewChat(); onClose?.(); }}
+            onClick={() => { setMenuId(null); onNewChat(); if (!pinned) onClose?.(); }}
           >
             + New Chat
           </button>
           {(onOpenExport || onOpenImport || onOpenPromptLibrary) && (
-            <details className='conversation-secondary-actions'>
+            <details ref={actionsRef} className='conversation-secondary-actions'>
               <summary>More</summary>
               <div className='conversation-secondary-action-list'>
                 {onOpenExport && <button type='button' className='btn-secondary' title='Export conversation(s)' onClick={onOpenExport}>Export</button>}
@@ -616,72 +648,79 @@ function ChatHistory({
           )}
         </div>
 
-        <div className='project-filter-row' style={{ padding: '0.35rem 0', borderBottom: 'none' }}>
-          <select
-            className='project-select'
-            value={activeProjectId || ''}
-            onChange={(e) => onSelectProject?.(e.target.value ? e.target.value : null)}
-            aria-label='Filter by project workspace'
-          >
-            <option value=''>All workspaces</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          {onOpenNewProject && (
-            <button
-              type='button'
-              className='project-add-btn'
-              title='Create project workspace'
-              onClick={onOpenNewProject}
-              aria-label='Create project workspace'
-            >
-              +
-            </button>
-          )}
-        </div>
         <div className='conversation-search-wrap'>
           <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' aria-hidden='true'><circle cx='10' cy='10' r='6' /><path d='m15 15 6 6' /></svg>
-          <input type='search' className='conversation-search' placeholder='Filter loaded chats…' aria-label='Filter loaded chats' value={query}
+          <input type='search' className='conversation-search' placeholder='Search chats' aria-label='Search chats' value={query}
             onChange={event => { setQuery(event.target.value); setMenuId(null); }} onKeyDown={event => {
+              if (event.key === 'Enter' && onOpenSearch && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                searchAll();
+              }
               if (event.key === 'Escape' && query) {
                 event.preventDefault();
                 event.stopPropagation();
                 setQuery('');
               }
             }} />
+          {onOpenSearch && (
+            <button type='button' className='conversation-search-global-trigger'
+              onClick={searchAll} title='Search all conversations (Enter)' aria-label='Search all conversations'>
+              <svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' aria-hidden='true'>
+                <path d='M4 12h16m-7-7 7 7-7 7' />
+              </svg>
+            </button>
+          )}
         </div>
-        {onOpenSearch && (
-          <button
-            type='button'
-            className='conversation-search-global-trigger'
-            onClick={onOpenSearch}
-            title='Full history search (Ctrl+K)'
-          >
-            Search all conversations
+        {!showPreferences && (activeProjectId || statusFilter !== 'active' || selectedTag) && (
+          <button type='button' className='conversation-applied-filter' onClick={() => setShowPreferences(true)}>
+            {[projects.find(p => p.id === activeProjectId)?.name, statusFilter === 'archived' ? 'Archived' : statusFilter === 'all' ? 'All chats' : null, selectedTag && '#' + selectedTag].filter(Boolean).join(' · ') || 'Filtered history'}
           </button>
         )}
-        <div className='conversation-status-filter' role='group' aria-label='Conversation status'>
-          {(['active', 'archived', 'all'] as const).map((status) => (
-            <button key={status} type='button' aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)}>
-              {status === 'active' ? 'Active' : status === 'archived' ? 'Archived' : 'All'}
-            </button>
-          ))}
-        </div>
-
-        {allTags.length > 0 && (
-          <div className='conversation-tag-filter' role='group' aria-label='Conversation tags'>
-            <button type='button' aria-pressed={selectedTag === null} onClick={() => setSelectedTag(null)}>All tags</button>
-            {allTags.map((tag) => (
-              <button key={tag} type='button' aria-pressed={selectedTag === tag} onClick={() => setSelectedTag(tag)}>
-                #{tag}
+        {showPreferences && <div className='conversation-display-options'>
+          <div className='project-filter-row' style={{ padding: '0.35rem 0', borderBottom: 'none' }}>
+            <select
+              className='project-select'
+              value={activeProjectId || ''}
+              onChange={(e) => onSelectProject?.(e.target.value ? e.target.value : null)}
+              aria-label='Filter by project workspace'
+            >
+              <option value=''>All workspaces</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {onOpenNewProject && (
+              <button
+                type='button'
+                className='project-add-btn'
+                title='Create project workspace'
+                onClick={onOpenNewProject}
+                aria-label='Create project workspace'
+              >
+                +
+              </button>
+            )}
+          </div>
+          <div className='conversation-status-filter' role='group' aria-label='Conversation status'>
+            {(['active', 'archived', 'all'] as const).map((status) => (
+              <button key={status} type='button' aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)}>
+                {status === 'active' ? 'Active' : status === 'archived' ? 'Archived' : 'All'}
               </button>
             ))}
           </div>
-        )}
-        {showPreferences && <div className='conversation-display-options'>
+
+          {allTags.length > 0 && (
+            <div className='conversation-tag-filter' role='group' aria-label='Conversation tags'>
+              <button type='button' aria-pressed={selectedTag === null} onClick={() => setSelectedTag(null)}>All tags</button>
+              {allTags.map((tag) => (
+                <button key={tag} type='button' aria-pressed={selectedTag === tag} onClick={() => setSelectedTag(tag)}>
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          )}
           <label>Row density<select aria-label='Chat row density' value={preferences.density}
             onChange={event => updatePreferences({ ...preferences, density: event.target.value === 'comfortable' ? 'comfortable' : 'compact' })}>
             <option value='compact'>Compact</option><option value='comfortable'>Comfortable</option>
@@ -710,7 +749,7 @@ function ChatHistory({
               <button
                 type='button'
                 className='conversation-search-note-action'
-                onClick={onOpenSearch}
+                onClick={searchAll}
               >
                 Search all messages →
               </button>
@@ -720,14 +759,14 @@ function ChatHistory({
         <ul className='conversation-list'>
           {pinnedRows.length > 0 && (
             <>
-              <li className='conversation-group-heading conversation-pinned-heading'>📌 Pinned</li>
+              <li className='conversation-group-heading conversation-pinned-heading'>Pinned</li>
               {pinnedRows.map(renderConversationRow)}
             </>
           )}
           {unpinnedRows.map((row, index) => (
             <React.Fragment key={row.conversation.id}>
               {(index === 0 || unpinnedRows[index - 1]!.activity.group !== row.activity.group) && (
-                <li className='conversation-group-heading'>{row.activity.group}</li>
+                <li className='conversation-group-heading' data-today={row.activity.group === 'Today'}>{row.activity.group}</li>
               )}
               {renderConversationRow(row)}
             </React.Fragment>

@@ -1,3 +1,4 @@
+import '../styles/Transcript.css';
 import React, { useEffect, useState } from 'react';
 import type { Message, RouterModel } from '../types';
 import { assistantModelPillDisplay, buildRouteExplanationRows } from '../modelDisplay';
@@ -60,23 +61,22 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
   const isStreamingAssistant = isStreaming && message.role === 'assistant';
   const textContent = extractTextContent(message.content);
 
-  const storedVersions = (Array.isArray(message.metadata?.versions) ? message.metadata.versions : []) as Array<{
-    version: number;
-    content: string;
-    model?: string;
-    model_used?: string;
-    created_at?: string;
-    timestamp?: number;
-  }>;
-
   const allVersions = React.useMemo(() => {
+    const storedVersions = (Array.isArray(message.metadata?.versions) ? message.metadata.versions : []) as Array<{
+      version: number;
+      content: string;
+      model?: string;
+      model_used?: string;
+      created_at?: string;
+      timestamp?: number;
+    }>;
     if (storedVersions.length === 0) return [];
     const last = storedVersions[storedVersions.length - 1];
     if (last && last.content !== textContent) {
       return [...storedVersions, { version: storedVersions.length + 1, content: textContent, model_used: message.model, model: message.model }];
     }
     return storedVersions;
-  }, [storedVersions, textContent, message.model]);
+  }, [message.metadata?.versions, textContent, message.model]);
 
   const [selectedVersionIdx, setSelectedVersionIdx] = useState<number>(() =>
     allVersions.length > 0 ? allVersions.length - 1 : 0
@@ -94,13 +94,23 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(activeContent);
+  const [viewedSide, setViewedSide] = useState<'A' | 'B'>();
+  const activeSide = viewedSide ?? message.comparisonResults?.preferred ?? 'A';
+  const [copiedSide, setCopiedSide] = useState<'A' | 'B'>();
+  useEffect(() => {
+    if (!copiedSide) return;
+    const timeout = window.setTimeout(() => setCopiedSide(undefined), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [copiedSide]);
   const [copyFallback, setCopyFallback] = useState<string | null>(null);
-  const copyRecoveryText = async (text: string) => {
+  const copyRecoveryText = async (text: string, side: 'A' | 'B') => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(text);
+      setCopiedSide(side);
       setCopyFallback(null);
     } catch {
+      setCopiedSide(undefined);
       setCopyFallback(text);
     }
   };
@@ -149,52 +159,12 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
           <span className='message-role'>
             {message.role === 'user' ? 'You' : 'Assistant'}
           </span>
-          {allVersions.length > 1 && (
-            <div className='message-version-switcher' style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--color-text-dim, #9ca3af)', marginLeft: '0.5rem' }}>
-              <button
-                type='button'
-                aria-label='Previous response version'
-                disabled={selectedVersionIdx <= 0}
-                onClick={() => setSelectedVersionIdx((i) => Math.max(0, i - 1))}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: selectedVersionIdx <= 0 ? 'rgba(255,255,255,0.2)' : 'var(--color-primary, #4ecdc4)',
-                  cursor: selectedVersionIdx <= 0 ? 'default' : 'pointer',
-                  padding: '0 0.2rem',
-                  fontSize: '0.85rem',
-                  fontWeight: 'bold',
-                }}
-              >
-                ‹
-              </button>
-              <span aria-label={`Version ${selectedVersionIdx + 1} of ${allVersions.length}`}>
-                {selectedVersionIdx + 1} / {allVersions.length}
-              </span>
-              <button
-                type='button'
-                aria-label='Next response version'
-                disabled={selectedVersionIdx >= allVersions.length - 1}
-                onClick={() => setSelectedVersionIdx((i) => Math.min(allVersions.length - 1, i + 1))}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: selectedVersionIdx >= allVersions.length - 1 ? 'rgba(255,255,255,0.2)' : 'var(--color-primary, #4ecdc4)',
-                  cursor: selectedVersionIdx >= allVersions.length - 1 ? 'default' : 'pointer',
-                  padding: '0 0.2rem',
-                  fontSize: '0.85rem',
-                  fontWeight: 'bold',
-                }}
-              >
-                ›
-              </button>
-            </div>
-          )}
           {(message.model || message.reportedModel) && (
             <div className='message-metadata-container'>
               <button
                 type='button'
                 className={`message-model-pill ${isMetadataExpanded ? 'expanded' : ''}`}
+                aria-expanded={isMetadataExpanded}
                 onClick={() => onToggleMetadata(index)}
                 title={modelPillMeta?.title}
               >
@@ -276,7 +246,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                         <div className='metadata-item'>
                           <span className='item-label'>Mode</span>
                           <span className='item-value'>
-                            {message.debateExecutionMode === 'manual' ? 'Manual Peer Pairing' : 'Optimal Auto Pairing'}
+                            {message.debateExecutionMode === 'manual' ? 'Manual pairing' : 'Automatic pairing'}
                           </span>
                         </div>
                       )}
@@ -456,6 +426,12 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
           </div>
         ) : (
           <>
+            {message.role === 'assistant' && !message.debateDegraded && Boolean(message.debateParticipants?.length) && (
+              <strong className='debate-synthesis'>
+                {isStreamingAssistant ? 'Synthesizing responses…' : 'Debate synthesis'}
+                {message.debateModel && <span> · {message.debateModel}</span>}
+              </strong>
+            )}
             <div className='message-text'>
               <FormattedMessage
                 content={activeContent}
@@ -532,7 +508,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                   borderRadius: '4px',
                   background: 'rgba(245, 158, 11, 0.1)',
                   border: '1px solid rgba(245, 158, 11, 0.3)',
-                  color: '#f59e0b',
+                  color: 'var(--color-text)',
                   fontSize: '0.8rem',
                   display: 'flex',
                   alignItems: 'center',
@@ -582,6 +558,19 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
             {message.comparisonResults && (
               <div className='comparison-results-container'>
+                <div className='comparison-switch' role='group' aria-label='View comparison response'>
+                  {(['A', 'B'] as const).map((side) => {
+                    const result = side === 'A' ? message.comparisonResults!.modelA : message.comparisonResults!.modelB;
+                    return (
+                      <button type='button' className='comparison-action' key={side}
+                        aria-label={`Show model ${side}`} aria-pressed={activeSide === side}
+                        onClick={() => setViewedSide(side)}>
+                        {side} · {result.model}
+                        {result.status && result.status !== 'completed' && <span> · {result.status}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
                 {(['A', 'B'] as const).map((side) => {
                   const comparison = message.comparisonResults!;
                   const result = side === 'A' ? comparison.modelA : comparison.modelB;
@@ -589,7 +578,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                   const canChoose = !isStreaming && !comparison.preferencePending
                     && (!result.status || result.status === 'completed');
                   return (
-                    <div key={side} className={`comparison-column model-${side.toLowerCase()} ${preferred ? 'is-preferred' : ''}`}>
+                    <div key={side} data-selected={activeSide === side} className={`comparison-column model-${side.toLowerCase()} ${preferred ? 'is-preferred' : ''}`}>
                       <div className='comparison-header'>
                         <span className='comparison-model-badge'>{result.model}</span>
                         {result.status && result.status !== 'completed' && (
@@ -605,8 +594,8 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                         <FormattedMessage content={result.content} />
                       </div>
                       <div className='comparison-footer'>
-                        <button className='comparison-action' type='button' disabled={!result.content} onClick={() => void copyRecoveryText(result.content)}>
-                          Copy response
+                        <button className='comparison-action' type='button' disabled={!result.content} onClick={() => void copyRecoveryText(result.content, side)}>
+                          {copiedSide === side ? 'Copied' : 'Copy response'}
                         </button>
                         <button
                           className='comparison-action'
@@ -650,7 +639,8 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                 role={message.role}
                 content={activeContent}
                 isStreaming={isStreamingAssistant}
-                onCopy={() => onCopy?.(index)}
+                onCopy={() => { setCopyFallback(null); onCopy?.(index); }}
+                onCopyFailure={setCopyFallback}
                 onEdit={() => {
                   setEditText(activeContent);
                   setIsEditing(true);

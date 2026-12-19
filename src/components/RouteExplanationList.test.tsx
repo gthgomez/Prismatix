@@ -56,6 +56,8 @@ describe('RouteExplanationList (why Auto picked this)', () => {
 
     const text = container.textContent ?? '';
     expect(container.querySelector('[data-testid="route-explanation"]')).not.toBeNull();
+    expect(text).toContain('Why this model?');
+    expect(container.querySelector('.route-reason')?.textContent).toContain('Highest-ranked available model');
     expect(text).toContain('Auto routing');
     expect(text).toContain('Economy (cheapest)');
     expect(text).toContain('Highest-ranked available model');

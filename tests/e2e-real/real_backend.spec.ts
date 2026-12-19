@@ -118,7 +118,7 @@ async function signOut(page: Page) {
 }
 
 async function openHistory(page: Page) {
-  const sidebar = page.getByRole('complementary', { name: 'Conversations' });
+  const sidebar = page.getByRole('dialog', { name: 'Conversations' });
   const toggle = page.getByRole('button', { name: 'Toggle conversations sidebar' });
   if (await toggle.isVisible() && (await toggle.getAttribute('aria-expanded')) !== 'true') {
     await toggle.click();

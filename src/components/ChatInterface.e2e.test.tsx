@@ -163,6 +163,8 @@ describe('ChatInterface End-to-End Integration Flow', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
     localStorage.clear();
     providerPlugins.routes = [servingRouteFixture('openrouter', 'google/gemini-3.8-flash')];
     providerPlugins.providers = [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }];
@@ -182,21 +184,20 @@ describe('ChatInterface End-to-End Integration Flow', () => {
 
     const input = host.querySelector('textarea');
     expect(input?.getAttribute('aria-label')).toBe('Message Prismatix');
-    const selector = host.querySelector<HTMLButtonElement>('.model-indicator-button')!;
-    expect(selector.textContent).toContain('Auto routing');
+    const selector = host.querySelector<HTMLButtonElement>('.composer-model-pill')!;
+    expect(selector.textContent).toContain('Auto Router');
     expect(selector.getAttribute('aria-expanded')).toBe('false');
 
     act(() => selector.click());
     expect(selector.getAttribute('aria-expanded')).toBe('true');
-    act(() => host.querySelector<HTMLButtonElement>('[role="tab"]:nth-child(2)')!.click());
-    act(() => host.querySelector<HTMLButtonElement>('.model-option')!.click());
+    act(() => document.querySelector<HTMLButtonElement>('.composer-account-route')!.click());
     expect(selector.textContent).toContain('Manual');
-    expect(selector.textContent).not.toContain('Auto routing');
+    expect(selector.textContent).not.toContain('Auto Router');
     expect(selector.getAttribute('aria-expanded')).toBe('false');
 
     act(() => selector.click());
-    act(() => host.querySelector<HTMLButtonElement>('.auto-mode-btn')!.click());
-    expect(selector.textContent).toContain('Auto routing');
+    act(() => document.querySelector<HTMLButtonElement>('.composer-auto-route-card')!.click());
+    expect(selector.textContent).toContain('Auto Router');
     expect(selector.textContent).not.toContain('Manual');
   });
 
@@ -277,7 +278,7 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     });
 
     // Verify Header and Title
-    expect(host.querySelector('.header-title h1')?.textContent).toBe('Prismatix');
+    expect(host.querySelector('.px-title')?.textContent).toBe('Prismatix');
 
     // Verify Mobile Toggle Button
     const toggleBtn = host.querySelector('.sidebar-toggle-button') as HTMLButtonElement;
@@ -340,10 +341,11 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     const originalInput = host.querySelector<HTMLTextAreaElement>('textarea')!;
     expect(document.activeElement).toBe(originalInput);
     expect(originalInput.value.length).toBeGreaterThan(0);
-    act(() => host.querySelector<HTMLButtonElement>('.chats-toggle-button')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('.sidebar-toggle-button')!.click());
     expect(host.querySelector('textarea')).toBe(originalInput);
     expect(originalInput.value.length).toBeGreaterThan(0);
 
+    act(() => host.querySelector<HTMLButtonElement>('.conversation-sidebar-close')!.click());
     // Send Button should now be enabled
     const sendButton = host.querySelector('.send-button') as HTMLButtonElement;
     expect(sendButton).not.toBeNull();
@@ -379,7 +381,7 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     expect(modelPill).not.toBeNull();
     expect(modelPill?.textContent).toContain('DeepSeek V4 Flash');
 
-    act(() => host.querySelector<HTMLButtonElement>('.chats-toggle-button')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('.sidebar-toggle-button')!.click());
     act(() => host.querySelector<HTMLButtonElement>('.conversation-new-button')!.click());
     expect(host.querySelector('textarea')).toBe(originalInput);
     expect(host.querySelector('.prompt-starters-section')).not.toBeNull();
@@ -397,7 +399,7 @@ describe('ChatInterface End-to-End Integration Flow', () => {
 
     root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
     await act(async () => { await flushPromises(); });
-    const selector = host.querySelector<HTMLButtonElement>('.model-indicator-button')!;
+    const selector = host.querySelector<HTMLButtonElement>('.composer-model-pill')!;
     const selectionBefore = selector.textContent;
     const input = host.querySelector<HTMLTextAreaElement>('textarea')!;
     act(() => setTextareaValue(input, 'Which model answered?'));

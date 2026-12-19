@@ -31,7 +31,16 @@ test('Compare, Markdown and code remain readable in both Arctic themes', async (
   const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
   await composer.fill('Render both formatted results.');
   await composer.press('Enter');
-  await expect(page.getByRole('heading', { name: 'Fixture comparison' })).toHaveCount(2);
+  const first = page.locator('.comparison-column.model-a');
+  const second = page.locator('.comparison-column.model-b');
+  await expect(first.getByRole('heading', { name: 'Fixture comparison' })).toBeVisible();
+  await expect(second).toBeHidden();
+  await page.getByRole('button', { name: 'Show model B' }).click();
+  await expect(first).toBeHidden();
+  await expect(second.getByRole('heading', { name: 'Fixture comparison' })).toBeVisible();
+  await page.getByRole('button', { name: 'Show model A' }).click();
+  await expect(first).toBeVisible();
+  await expect(second).toBeHidden();
   const table = page.getByRole('region', { name: 'Scrollable table' }).first();
   await table.focus();
   await expect(table).toBeFocused();

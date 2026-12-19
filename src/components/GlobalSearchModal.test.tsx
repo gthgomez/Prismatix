@@ -170,6 +170,22 @@ describe('GlobalSearchModal', () => {
     expect(mockOnClose).toHaveBeenCalled();
   });
 
+  it('runs a forwarded history query and discards its result after clearing', async () => {
+    let resolve!: (items: searchService.ChatSearchResult[]) => void;
+    vi.mocked(searchService.searchChatHistory).mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    root = renderInto(container, <GlobalSearchModal client={mockClient} isOpen initialQuery='old'
+      onClose={mockOnClose} onSelectResult={mockOnSelectResult} />);
+    await flush(300);
+    expect(searchService.searchChatHistory).toHaveBeenCalledWith(mockClient, 'old', { limit: 20, offset: 0 });
+    act(() => container.querySelector<HTMLButtonElement>('.search-clear-btn')!.click());
+    await act(async () => {
+      resolve([{ conversationId: 'a', conversationTitle: 'Old result', messageId: 'b', role: 'user',
+        snippet: 'old', createdAt: '2026-11-07T00:00:00Z', matchType: 'message' }]);
+    });
+    expect(container.querySelector('.search-result-item')).toBeNull();
+    expect(container.querySelector('.search-hint-message')).not.toBeNull();
+  });
+
   it('closes on Escape key press', async () => {
     root = renderInto(
       container,

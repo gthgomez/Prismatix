@@ -32,6 +32,7 @@ test.describe('PR 5 Knowledge & Grounded Research (E2E)', () => {
     await signInAsMockUser(page);
 
     // Click the URL ingestion button in composer
+    await page.getByRole('button', { name: 'Add files and tools' }).click();
     const urlBtn = page.getByRole('button', { name: /read web page url/i });
     await expect(urlBtn).toBeVisible();
     await urlBtn.click();
@@ -65,6 +66,7 @@ test.describe('PR 5 Knowledge & Grounded Research (E2E)', () => {
     await signInAsMockUser(page);
 
     // Click Document comparison button in composer
+    await page.getByRole('button', { name: 'Add files and tools' }).click();
     const compareDocsBtn = page.getByRole('button', { name: /compare two documents/i });
     await expect(compareDocsBtn).toBeVisible();
     await compareDocsBtn.click();

@@ -92,7 +92,12 @@ for (const viewport of cases) {
       return {
         fullyInsideTranscript: !!viewport && target.top >= viewport.top && target.bottom <= viewport.bottom,
         receivesPointer: hit === element || element.contains(hit),
-        panelCanScroll: element.closest('.cost-estimator')!.scrollHeight > element.closest('.cost-estimator')!.clientHeight,
+        panelAccessible: (() => {
+          const panel = element.closest('.cost-estimator')!;
+          const bounds = panel.getBoundingClientRect();
+          return !!viewport && bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1 &&
+            (panel.scrollHeight <= panel.clientHeight || ['auto', 'scroll'].includes(getComputedStyle(panel).overflowY));
+        })(),
         rect: { top: target.top, bottom: target.bottom },
         clip: viewport && { top: viewport.top, bottom: viewport.bottom },
         hitClass: (hit as HTMLElement | null)?.className,
@@ -101,7 +106,7 @@ for (const viewport of cases) {
     console.log(`Details hit geometry ${viewport.width}x${viewport.height}: ${JSON.stringify(detailsHit)}`);
     expect(detailsHit.fullyInsideTranscript, `Details must be fully within transcript clip: ${JSON.stringify(detailsHit)}`).toBe(true);
     expect(detailsHit.receivesPointer, `Details center must hit its real button: ${JSON.stringify(detailsHit)}`).toBe(true);
-    if (viewport.width === 1024) expect(detailsHit.panelCanScroll, 'all cost content must remain scrollable inside the short transcript').toBe(true);
+    if (viewport.width === 1024) expect(detailsHit.panelAccessible, 'cost content must fit or scroll within the transcript').toBe(true);
     await page.screenshot({ path: `${dir}/after-details-revealed-${viewport.width}x${viewport.height}.png`, animations: 'disabled' });
     await panel.evaluate((element) => { element.scrollTop = 0; });
     for (const selector of ['.cost-estimator-title', '.cost-estimator-row', '.cost-estimator-total', '.cost-estimator-session']) {

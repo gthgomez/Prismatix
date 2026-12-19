@@ -85,7 +85,7 @@ test.describe('PR 1 Daily-Use Foundation (E2E)', () => {
     await expect(composer).toHaveValue(testPrompt);
   });
 
-  test('F03 & F05: conversation sidebar lists chats and global search modal finds records', async ({ page, isMobile }) => {
+  test('F03 & F05: conversation sidebar lists chats and global search modal finds records', async ({ page }) => {
     const mockChats = [
       {
         id: 'c1111111-1111-4111-8111-111111111111',
@@ -106,12 +106,7 @@ test.describe('PR 1 Daily-Use Foundation (E2E)', () => {
 
     await signInAsMockUser(page);
 
-    if (isMobile) {
-      // In mobile, open sidebar via toggle button
-      const toggleSidebarBtn = page.locator('button[aria-label="Toggle conversations sidebar"]');
-      await toggleSidebarBtn.waitFor({ state: 'visible', timeout: 5000 });
-      await toggleSidebarBtn.click();
-    }
+    await page.getByRole('button', { name: 'Toggle conversations sidebar' }).click();
 
     // Sidebar must render loaded conversations
     const sidebar = page.locator('.conversation-sidebar');

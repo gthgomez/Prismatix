@@ -9,17 +9,21 @@ import '../styles/GlobalSearchModal.css';
 interface GlobalSearchModalProps {
   client: SupabaseClient;
   isOpen: boolean;
+  initialQuery?: string;
   onClose: () => void;
   onSelectResult: (conversationId: string, messageId: string | null) => void;
 }
 
-export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
+export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({ isOpen, ...props }) =>
+  isOpen ? <SearchSession {...props} /> : null;
+
+const SearchSession: React.FC<Omit<GlobalSearchModalProps, 'isOpen'>> = ({
   client,
-  isOpen,
+  initialQuery = '',
   onClose,
   onSelectResult,
 }) => {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [results, setResults] = useState<ChatSearchResult[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,26 +33,19 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
   const inputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  const requestVersion = useRef(0);
+  const invalidateSearch = useCallback(() => { requestVersion.current++; }, []);
   const PAGE_SIZE = 20;
 
-  // Focus management
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setResults([]);
-      setError(null);
-      setOffset(0);
-      setHasMore(false);
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
-    }
-  }, [isOpen]);
+    const previous = document.activeElement;
+    inputRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected && document.activeElement === document.body) previous.focus();
+    };
+  }, []);
 
-  // Handle escape to close
   useEffect(() => {
-    if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -57,10 +54,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [onClose]);
 
   const executeSearch = useCallback(
     async (searchQuery: string, searchOffset = 0, append = false) => {
+      const version = ++requestVersion.current;
       const trimmed = searchQuery.trim();
       if (!trimmed) {
         setResults([]);
@@ -78,6 +76,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           offset: searchOffset,
         });
 
+        if (version !== requestVersion.current) return;
         if (append) {
           setResults((prev) => [...prev, ...matches]);
         } else {
@@ -88,23 +87,27 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         setOffset(searchOffset);
         setHasMore(matches.length === PAGE_SIZE);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Search failed');
+        if (version === requestVersion.current) setError(err instanceof Error ? err.message : 'Search failed');
       } finally {
-        setIsLoading(false);
+        if (version === requestVersion.current) setIsLoading(false);
       }
     },
     [client],
   );
 
-  const handleQueryChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value;
-    setQuery(val);
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-
-    debounceTimerRef.current = setTimeout(() => {
-      void executeSearch(val, 0, false);
-    }, 250);
-  };
+  useEffect(() => {
+    setResults([]);
+    setError(null);
+    setOffset(0);
+    setHasMore(false);
+    setSelectedIndex(0);
+    setIsLoading(Boolean(query.trim()));
+    const timer = setTimeout(() => { void executeSearch(query); }, 250);
+    return () => {
+      clearTimeout(timer);
+      invalidateSearch();
+    };
+  }, [query, executeSearch, invalidateSearch]);
 
   const handleLoadMore = () => {
     const nextOffset = offset + PAGE_SIZE;
@@ -112,14 +115,23 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (results.length === 0) return;
+    if (e.key === 'Tab') {
+      const controls = e.currentTarget.querySelectorAll<HTMLElement>('input, button:enabled');
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if ((e.shiftKey && e.target === first) || (!e.shiftKey && e.target === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
+    if (results.length === 0 || e.target !== inputRef.current || e.nativeEvent.isComposing) return;
 
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev + 1) % results.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
+      const next = (selectedIndex + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
+      setSelectedIndex(next);
+      modalRef.current?.querySelector(`#chat-search-${next}`)?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const target = results[selectedIndex];
@@ -129,8 +141,6 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       }
     }
   };
-
-  if (!isOpen) return null;
 
   return (
     <div className='search-modal-backdrop' onClick={onClose}>
@@ -145,14 +155,20 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       >
         <div className='search-modal-header'>
           <div className='search-input-wrapper'>
-            <span className='search-icon' aria-hidden='true'>🔍</span>
+            <svg className='search-icon' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' aria-hidden='true'>
+              <circle cx='10' cy='10' r='6' /><path d='m15 15 6 6' />
+            </svg>
             <input
               ref={inputRef}
               type='text'
               className='search-modal-input'
               placeholder='Search messages and conversations across your account…'
               value={query}
-              onChange={handleQueryChange}
+              onChange={(e) => setQuery(e.target.value)}
+              role="combobox"
+              aria-expanded={results.length > 0}
+              aria-controls={results.length ? 'chat-search-results' : undefined}
+              aria-activedescendant={results.length ? `chat-search-${selectedIndex}` : undefined}
               aria-label='Search query'
               autoComplete='off'
               spellCheck='false'
@@ -208,10 +224,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           )}
 
           {results.length > 0 && (
-            <div className='search-results-list' role='listbox' aria-label='Search results'>
+            <div id='chat-search-results' className='search-results-list' role='listbox' aria-label='Search results'>
               {results.map((item, idx) => (
                 <div
                   key={`${item.conversationId}-${item.messageId ?? 'conv'}-${idx}`}
+                  id={`chat-search-${idx}`}
                   role='option'
                   aria-selected={idx === selectedIndex}
                   className={`search-result-item ${idx === selectedIndex ? 'selected' : ''}`}
@@ -228,12 +245,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
                         {item.role === 'user' ? 'You' : 'Assistant'}
                       </span>
                     )}
-                    <span className='search-result-date'>
-                      {new Date(item.createdAt).toLocaleDateString(undefined, {
-                        month: 'short',
-                        day: 'numeric',
-                      })}
-                    </span>
+                    {Number.isFinite(Date.parse(item.createdAt)) && (
+                      <time className='search-result-date' dateTime={item.createdAt}>
+                        {new Date(item.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                      </time>
+                    )}
                   </div>
                   <div
                     className='search-result-snippet'
@@ -241,19 +257,18 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
                   />
                 </div>
               ))}
-
-              {hasMore && (
-                <div className='search-load-more-row'>
-                  <button
-                    type='button'
-                    className='search-load-more-btn'
-                    onClick={handleLoadMore}
-                    disabled={isLoading}
-                  >
-                    {isLoading ? 'Loading more…' : 'Load more results'}
-                  </button>
-                </div>
-              )}
+            </div>
+          )}
+          {hasMore && (
+            <div className='search-load-more-row'>
+              <button
+                type='button'
+                className='search-load-more-btn'
+                onClick={handleLoadMore}
+                disabled={isLoading}
+              >
+                {isLoading ? 'Loading more…' : 'Load more results'}
+              </button>
             </div>
           )}
         </div>
