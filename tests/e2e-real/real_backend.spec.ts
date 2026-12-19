@@ -190,7 +190,7 @@ test.describe('real backend', () => {
     await expect(sidebar.locator('.conversation-item-button').first()).toBeVisible({ timeout: 20000 });
     await sidebar.locator('.conversation-item-button').first().click();
 
-    await expect(page.getByText(prompt, { exact: false }).first()).toBeVisible({ timeout: 20000 });
+    await expect(page.locator('.messages-list').getByText(prompt, { exact: false }).first()).toBeVisible({ timeout: 20000 });
     await expect(page.getByText(STUB_TEXT).first()).toBeVisible({ timeout: 20000 });
   });
 

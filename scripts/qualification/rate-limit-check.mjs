@@ -129,6 +129,12 @@ async function main() {
   await stubControl('zero');
   const conversationId = await createConversation(token, userId);
 
+  // This local database groups starts by date_trunc('minute', now()).
+  // Keep the entire burst in one window, including on slower CI runners.
+  // Never discard an unexpected result or retry an individual assertion.
+  const remainingMs = 60_000 - Date.now() % 60_000;
+  if (remainingMs < 30_000) await sleep(remainingMs + 250);
+  const startedInMinute = Math.floor(Date.now() / 60_000);
   const admitted = [];
   for (let i = 1; i <= LIMIT; i += 1) {
     const result = await runTurn(token, conversationId);
@@ -141,6 +147,7 @@ async function main() {
   const messagesBefore = await countMessages(token, conversationId);
   const providerCallsBefore = await stubRequestCount();
   const rejected = await runTurn(token, conversationId);
+  const finishedInMinute = Math.floor(Date.now() / 60_000);
   const providerCallsAfter = await stubRequestCount();
   const messagesAfter = await countMessages(token, conversationId);
 
@@ -149,6 +156,8 @@ async function main() {
     if (!condition) failures.push({ label, detail });
   };
 
+  check(startedInMinute === finishedInMinute, 'the admission sample remains in one database minute',
+    { startedInMinute, finishedInMinute });
   check(rejected.status === 429, 'the request after the limit is HTTP 429', rejected);
   check(rejected.code === 'rate_limited', 'the rejection is the rate limiter, not budget', rejected.code);
   const retryAfter = Number(rejected.retryAfter);
