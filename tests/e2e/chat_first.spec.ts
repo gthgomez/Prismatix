@@ -67,7 +67,7 @@ test('small phones and landscape keep the draft, history and Send reachable', as
   const input = page.getByRole('textbox', { name: 'Message Prismatix' });
   const draft = 'A line in the draft\n'.repeat(15);
   await input.fill(draft);
-  for (const [width, height] of [[320,568], [390,844], [844,390], [915,412], [412,915]]) {
+  for (const [width, height] of [[320,568], [390,844], [844,390], [915,412], [412,915]] as const) {
     await page.setViewportSize({ width, height });
     await expect(input).toHaveValue(draft);
     await reachable(toggle);
