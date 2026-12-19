@@ -195,3 +195,15 @@
   }
   .compact-composer .composer-active-tools button { min-height: 44px; }
 }
+.compact-composer .composer-mode-switch {
+  min-height: 44px;
+  font: inherit;
+  font-weight: 600;
+  font-size: .8125rem;
+  color: var(--color-text);
+  background: var(--color-surface-selected);
+  border: 0;
+  border-radius: 12px;
+  padding: 4px 8px;
+  cursor: pointer;
+}

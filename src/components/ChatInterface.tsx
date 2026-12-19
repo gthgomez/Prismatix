@@ -3253,6 +3253,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (showUserMenu && e.key === 'Escape') {
+        e.preventDefault();
+        setShowUserMenu(false);
+        userMenuRef.current?.querySelector<HTMLButtonElement>('.user-button')?.focus();
+        return;
+      }
+      if (showUserMenu && (e.ctrlKey || e.metaKey || e.key === '?')) setShowUserMenu(false);
       if (document.querySelector('dialog[open]')) {
         if ((e.metaKey || e.ctrlKey) && !e.shiftKey && ['k', 'm'].includes(e.key.toLowerCase()) &&
             document.querySelector('dialog.composer-model-popover[open]')) {
@@ -3316,13 +3323,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
-        document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click();
+        document.querySelector<HTMLButtonElement>('.composer-model-pill, .composer-mode-switch')?.click();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
-        document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click();
+        document.querySelector<HTMLButtonElement>('.composer-model-pill, .composer-mode-switch')?.click();
         return;
       }
 
@@ -3337,7 +3344,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     return () => {
       window.removeEventListener('keydown', handleGlobalShortcuts);
     };
-  }, [isShortcutsOpen, isStreaming, isGlobalSearchOpen, routingPanelOpen, sidebarOpen, pinned, closeFloating, handleSidebarToggle]);
+  }, [showUserMenu, isShortcutsOpen, isStreaming, isGlobalSearchOpen, routingPanelOpen, sidebarOpen, pinned, closeFloating, handleSidebarToggle]);
 
   const handleCloseShortcuts = useCallback(() => {
     setIsShortcutsOpen(false);
@@ -3370,7 +3377,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       setDraftAttachments([]);
       setManualModelOverride(null);
       setGeminiFlashThinkingLevel('high');
-      setDebateSelection('off');
+      selectWorkspaceMode('chat');
       setBudgetConfirm(null);
       setCurrentUsage(null);
       setSessionCostTotal(0);
@@ -4079,6 +4086,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       {/* Input Area */}
       <ChatInputComposer
+        comparisonMode={comparisonMode}
         webSearchEnabled={webSearchEnabled}
         onToggleWebSearch={() => updateRoutingPreferences({ webSearchEnabled: !webSearchEnabled })}
         researchMode={researchMode}
@@ -4316,6 +4324,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         <section className='arctic-route-field'>
           <h3>{!routingDraftEstimate && finalMessageCost !== null ? 'Last response cost' : 'Estimated cost'}</h3>
           <p>{routingCostLabel}</p>
+          {workspaceMode === 'debate' && <small>Debate may use multiple calls. The draft estimate does not include every round.</small>}
         </section>
         <label className="px-mode">Workflow
           <select aria-label="Workflow" value={workspaceMode} onChange={e => selectWorkspaceMode(e.target.value as typeof workspaceMode)}>
@@ -4336,7 +4345,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
             </select>
           </div>}
-          <button type='button' onClick={() => { setRoutingPanelOpen(false); document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click(); }}>Choose a model or routing profile</button>
+          {!comparisonMode && <button type='button' onClick={() => { setRoutingPanelOpen(false); document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click(); }}>Choose a model</button>}
           <button type='button' onClick={() => { setShowProviderSettings(true); setRoutingPanelOpen(false); }}>Provider settings</button>
           <button type='button' onClick={() => { setShowMemorySettings(true); setRoutingPanelOpen(false); }}>Memory settings</button>
           <button type='button' onClick={() => { setIsShortcutsOpen(true); setRoutingPanelOpen(false); }}>Keyboard shortcuts</button>

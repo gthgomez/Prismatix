@@ -398,6 +398,9 @@ test.describe('real backend', () => {
     await expect(openRouterCardAgain.getByText(/No verified model inventory/i)).toBeVisible();
     await settingsAgain.getByRole('button', { name: 'Close provider plug-ins' }).click();
 
+    await page.getByRole('button', { name: 'Compare · 2 models' }).click();
+    await routingPanel.getByLabel('Workflow').selectOption('chat');
+    await routingPanel.getByRole('button', { name: 'Close routing details' }).click();
     await picker.click();
     await expect(page.getByRole('option', { name: /openai:gpt-6\.2-sol/i })).toHaveCount(0);
     await page.keyboard.press('Escape');

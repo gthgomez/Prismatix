@@ -34,6 +34,7 @@ export interface ChatInputComposerProps {
   currentModel: RouterModel;
   manualModelOverride: string | null;
   debateSelection: DebateSelection;
+  comparisonMode?: boolean;
   enabledProviders: ReadonlySet<ProviderId>;
   routes: ServingRoute[];
   preferences: ModelPickerPreferencesHook;
@@ -89,6 +90,7 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   currentModel,
   manualModelOverride,
   debateSelection,
+  comparisonMode = false,
   enabledProviders,
   routes,
   preferences,
@@ -248,7 +250,12 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
             </div>
           )}
           <div className='composer-model-bar'>
-            <ComposerModelPicker
+            {comparisonMode ? (
+              <button type="button" className="composer-mode-switch" disabled={busy}
+                onClick={openRoutingDebateMenu} aria-controls="arctic-routing-panel">
+                Compare · 2 models
+              </button>
+            ) : <ComposerModelPicker
               currentModel={currentModel}
               manualModelOverride={manualModelOverride}
               enabledProviders={enabledProviders}
@@ -262,7 +269,7 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
               onGeminiThinkingChange={onGeminiThinkingChange}
               onOpenProviderSettings={onOpenProviderSettings}
               disabled={busy}
-            />
+            />}
           </div>
           {onToggleVoiceDictation && (
             <button

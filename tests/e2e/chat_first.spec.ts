@@ -78,3 +78,30 @@ test('small phones and landscape keep the draft, history and Send reachable', as
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
   }
 });
+
+test('saved chats disclose two-model sends and account menus dismiss before other overlays', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await setupAuthenticatedMock(page);
+  await signInAsMockUser(page);
+  const account = page.getByRole('button', { name: 'Account menu' });
+  await account.click();
+  await page.keyboard.press('Escape');
+  await expect(account).toBeFocused();
+  await expect(account).toHaveAttribute('aria-expanded', 'false');
+  await page.getByRole('group', { name: 'Chat workflow' }).getByRole('button', { name: 'Compare' }).click();
+  await account.click();
+  await page.keyboard.press('Control+Shift+s');
+  await expect(account).toHaveAttribute('aria-expanded', 'false');
+  await page.locator('.conversation-item-button').first().click();
+  await expect(page.locator('.message-assistant').first()).toBeVisible();
+  const compare = page.getByRole('button', { name: 'Compare · 2 models' });
+  await reachable(compare);
+  await compare.click();
+  const panel = page.locator('.arctic-routing-panel');
+  const workflow = panel.getByLabel('Workflow');
+  await expect(workflow).toHaveValue('compare');
+  await workflow.selectOption('chat');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await reachable(page.locator('.composer-model-pill'));
+});
