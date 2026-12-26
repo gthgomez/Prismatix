@@ -122,5 +122,6 @@ for file in $(find "$migration_dir" -maxdepth 1 -name '*.sql' | sort); do
 done
 
 sql -q < tests/integration/owner_policy_checks.sql
+sql -q < tests/integration/memory_spend_test.sql
 
 printf 'existing-replay: PASS (%d migrations applied over an existing install)\n' "$applied"

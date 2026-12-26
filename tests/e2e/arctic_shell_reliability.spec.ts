@@ -274,6 +274,27 @@ test('pending settlement never turns streamed cost metadata into a final charge'
   await expect(page.locator('.cost-estimator-title')).toHaveText('Estimated total');
 });
 
+test('sub-cent spend stays visible in the header and the settled total', async ({ page, isMobile }) => {
+  if (isMobile) await page.setViewportSize({ width: 320, height: 568 });
+  await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
+  const bucket = { settled: 0.003147, pending: 0, estimatedLegacy: 0 };
+  await page.route('**/functions/v1/spend_stats*', route => route.fulfill({ json: {
+    today: bucket.settled, thisWeek: bucket.settled, thisMonth: bucket.settled, allTime: bucket.settled,
+    lastMessageCost: 0.001021, messageCount: 2,
+    qualified: { today: bucket, thisWeek: bucket, thisMonth: bucket, allTime: bucket },
+  } }));
+  await signInAsMockUser(page);
+  await expect(page.locator('.spend-pill-value')).toHaveText('$0.003147');
+  await expect(page.locator('.spend-pill')).toBeInViewport({ ratio: 1 });
+  await page.locator('.spend-pill').click();
+  const today = page.locator('.spend-card').first();
+  await expect(today.locator('.spend-value')).toHaveText('$0.003147');
+  await expect(today).toContainText('Recorded as settled $0.003147');
+  await expect(page.locator('.last-msg-row .value')).toHaveText('$0.001021');
+  await expect(page.locator('.msg-count-row .value')).toHaveText('2');
+  expect(await page.locator('.spend-popover').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
 test('spend analytics separates recorded statuses on a narrow screen', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
