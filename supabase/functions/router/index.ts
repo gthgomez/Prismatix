@@ -117,6 +117,7 @@ import {
   MeteredCallAccountingError,
   MeteredDispatchNotSentError,
   priceSnapshotForRoute,
+  providerRequestId,
   runMeteredCall,
   settleMeteredCallFromUsage,
   type MeteredCallContext,
@@ -856,28 +857,32 @@ export async function callProviderStream(
     meteredInput,
     async () => {
       const result = await dispatch();
+      const upstreamRequestId = providerRequestId(route.provider, result.response.headers);
+      // No stream means there will be no usage callback. Record the pending
+      // dispatch before the handler reconciles the reservation from its ledger.
+      if (!result.response.ok || !result.response.body) {
+        return { result, upstreamRequestId, status: 'failed' };
+      }
       const servedModel = result.effectiveModelId || route.upstreamId;
       // PX05: tee the SSE body. The client branch streams through unchanged; a
       // background parser accumulates provider-reported usage and settles the
       // pre-dispatch row once the stream ends. No usage => the row stays pending
       // (the execution-level bounded estimate handles it); never fabricated.
-      if (result.response.ok && result.response.body) {
-        const [clientBody, usageBody] = result.response.body.tee();
-        result.response = new Response(clientBody, {
-          status: result.response.status,
-          statusText: result.response.statusText,
-          headers: result.response.headers,
-        });
-        const tracker = createUsageTracker(route.provider, route.protocol);
-        const p = consumeStreamUsage(usageBody, tracker).then(async (usage) => {
-          result.effectiveModelId = tracker.servedModel?.() ?? servedModel;
-          await settleMeteredCallFromUsage(meteredInput, usage, result.effectiveModelId);
-          return usage;
-        });
-        result.usagePromise = p;
-        if (meter.usagePromises) {
-          meter.usagePromises.push(p);
-        }
+      const [clientBody, usageBody] = result.response.body.tee();
+      result.response = new Response(clientBody, {
+        status: result.response.status,
+        statusText: result.response.statusText,
+        headers: result.response.headers,
+      });
+      const tracker = createUsageTracker(route.provider, route.protocol);
+      const p = consumeStreamUsage(usageBody, tracker).then(async (usage) => {
+        result.effectiveModelId = tracker.servedModel?.() ?? servedModel;
+        await settleMeteredCallFromUsage(meteredInput, usage, result.effectiveModelId, upstreamRequestId);
+        return usage;
+      });
+      result.usagePromise = p;
+      if (meter.usagePromises) {
+        meter.usagePromises.push(p);
       }
       return { result, servedModel, status: 'completed' };
     },

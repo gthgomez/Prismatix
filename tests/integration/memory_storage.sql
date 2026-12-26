@@ -3,7 +3,9 @@ do $$
 declare a uuid=gen_random_uuid(); b uuid=gen_random_uuid(); conv uuid=gen_random_uuid(); msg uuid=gen_random_uuid(); msg2 uuid=gen_random_uuid(); item uuid; job uuid; claimed jsonb; payload jsonb; cursor_before uuid;
 begin
  insert into auth.users(id) values(a),(b);
- insert into prismatix_internal.access_grants(subject_id,enabled,allowed_features,max_daily_usd,max_per_execution_usd) values(a,true,array['chat','memory'],1,.1),(b,true,array['chat','memory'],1,.1);
+ insert into prismatix_internal.access_grants(subject_id,enabled,allowed_features,max_daily_usd,max_per_execution_usd) values(a,true,array['chat','memory'],1,.1),(b,true,array['chat','memory'],1,.1)
+ on conflict (subject_id) do update set allowed_features=excluded.allowed_features,
+  max_daily_usd=excluded.max_daily_usd, max_per_execution_usd=excluded.max_per_execution_usd, enabled=true;
  insert into public.conversations(id,user_id) values(conv,a);
  insert into public.messages(id,conversation_id,role,content,created_at) values(msg,conv,'user','I prefer café and concise answers.','2026-10-10T00:00:00Z'),(msg2,conv,'assistant','Acknowledged.','2026-10-10T00:00:00Z');
  insert into public.memory_items(user_id,kind,text,basis,created_at,updated_at) values(a,'preference','Ancient durable café preference','manual','2020-01-01','2020-01-01') returning id into item;

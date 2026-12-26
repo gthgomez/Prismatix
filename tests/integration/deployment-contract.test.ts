@@ -849,6 +849,46 @@ describe('strict unknown manual model rejection (F17)', () => {
     expect(calls.some((call) => call.url.includes('/rest/v1/rpc/px05_admit_execution'))).toBe(false);
   });
 
+  it.each([
+    ['openai', 'x-request-id', 'req_openai123', 'req_openai123'],
+    ['anthropic', 'request-id', 'req_anthropic123', 'req_anthropic123'],
+    ['openai', 'x-request-id', 'Bearer fixture-secret', null],
+    ['openai', 'x-request-id', 'req_' + 'x'.repeat(200), null],
+    ['openai', 'request-id', 'req_untrusted', null],
+  ] as const)('keeps failed %s requests pending with only a validated %s', async (provider, header, value, expected) => {
+    const happy = supabaseRoutes();
+    const route = provider === 'openai' ? servingRouteFixture() : CONTRACT_ANTHROPIC_ROUTE;
+    const calls = installFetchRecorder((call) => {
+      if (call.url.endsWith('/rpc/get_user_provider_config')) {
+        return jsonResponse({ default_provider: provider, providers: [providerRow(route)] });
+      }
+      if (call.url.startsWith('https://api.' + provider + '.com/')) {
+        return new Response('private upstream error', { status: 404, headers: { [header]: value } });
+      }
+      return happy(call);
+    });
+    const handler = await loadServeHandler(ROUTER_ENTRY, { ...BASE_ROUTER_ENV });
+    const res = await handler(routerRequest(chatBody({ modelOverride: route.id }), 'px02-user-token'));
+    expect(res.status).toBe(409);
+    const body = await res.text();
+    expect(JSON.parse(body)).toMatchObject({ error: 'route_unavailable' });
+    expect(body).not.toContain(value);
+    expect(body).not.toContain('private upstream error');
+    expect(res.headers.has(header)).toBe(false);
+    expect(providerCalls(calls)).toHaveLength(1);
+    const writes = calls.filter(c => c.url.endsWith('/rpc/px03_record_model_call')).map(c => JSON.parse(c.body));
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toMatchObject({
+      p_execution_id: EXECUTION_ID, p_stage: writes[0].p_stage, p_participant: writes[0].p_participant,
+      p_attempt_number: writes[0].p_attempt_number, p_status: 'failed', p_cost_status: 'pending',
+      p_upstream_request_id: expected, p_served_model: null,
+    });
+    const jobs = calls.filter(c => c.url.endsWith('/rpc/px03_enqueue_reconciliation'));
+    expect(jobs).toHaveLength(1);
+    expect(JSON.parse(jobs[0]!.body)).toMatchObject({ p_execution_id: EXECUTION_ID, p_kind: 'model_call_unsettled' });
+    if (!expected) expect(JSON.stringify([...writes, ...jobs])).not.toContain(value);
+  });
+
   it('rejects a paid router path without a user key even when a fake server key exists', async () => {
     const happy = supabaseRoutes();
     const calls = installFetchRecorder((call) => {

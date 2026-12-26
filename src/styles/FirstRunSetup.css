@@ -123,7 +123,7 @@
   white-space: normal;
 }
 .first-run-submit:hover:not(:disabled) {
-  opacity: 0.9;
+  background: var(--color-accent);
 }
 .first-run-submit:disabled {
   opacity: 0.5;

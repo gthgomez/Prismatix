@@ -94,6 +94,18 @@ done
 [[ "$(sql -tA -c 'SHOW cron.launch_active_jobs')" == off ]] || fail "scheduler still active"
 printf 'main-upgrade: cron dispatch disabled for isolated replay\n'
 
+# The Supabase image ships pg_net but may not enable it in this database.
+# Require the real extension before replay so both sides of the upgrade see
+# the same empty queues. Never create it in a product migration.
+sql -q -c 'create extension if not exists pg_net with schema extensions'
+assert_net_idle() {
+  local responses queued
+  responses="$(sql -tA -c "select count(*) from net._http_response")"
+  queued="$(sql -tA -c "select count(*) from net.http_request_queue")"
+  [[ "$responses" == '0' && "$queued" == '0' ]] || fail "network isolation violated: net recorded ${responses} responses and ${queued} queued requests"
+}
+assert_net_idle
+
 # Supabase-managed surfaces. The image already provides auth.users and the
 # roles; the storage tables are normally created by the Storage service, so the
 # migration fixture creates the minimal shape they reference.
@@ -321,9 +333,7 @@ SQL
 
 # Fail closed on missing tables, query errors, queued work and failed responses.
 [[ "$(sql -tA -c 'SHOW cron.launch_active_jobs')" == off ]] || fail "scheduler re-enabled"
-responses="$(sql -tA -c "select count(*) from net._http_response")"
-queued="$(sql -tA -c "select count(*) from net.http_request_queue")"
-[[ "$responses" == '0' && "$queued" == '0' ]] || fail "network isolation violated: net recorded ${responses} responses and ${queued} queued requests"
+assert_net_idle
 
 printf 'main-upgrade: atomicity fixtures PASS (failed and interrupted migrations left no DDL and no history; forward repair applied)\n'
 printf 'main-upgrade: PASS (%d baseline migrations from main, %d candidate migrations, history and guards verified)\n' \

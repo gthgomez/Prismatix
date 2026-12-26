@@ -68,6 +68,10 @@ apply_file "$migration_dir/20260210000000_init_conversations_messages.sql"
 # Reconstruct the managed pg_cron surface an existing installation has, and seed
 # the unsafe job owned by the database owner.
 sql -q <<'SQL'
+-- Upgrade an older installation with overlapping ownership policies.
+create policy "Users can only access own conversations" on public.conversations for all using (auth.uid() = user_id);
+create policy "Users own conversations" on public.conversations for all using (auth.uid() = user_id);
+create policy "Service role full access to conversations" on public.conversations for all to service_role using (true) with check (true);
 create schema cron;
 create sequence cron.jobid_seq;
 create table cron.job (
@@ -116,5 +120,7 @@ for file in $(find "$migration_dir" -maxdepth 1 -name '*.sql' | sort); do
   fi
   applied=$((applied + 1))
 done
+
+sql -q < tests/integration/owner_policy_checks.sql
 
 printf 'existing-replay: PASS (%d migrations applied over an existing install)\n' "$applied"

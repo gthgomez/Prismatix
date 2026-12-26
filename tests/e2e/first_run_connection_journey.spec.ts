@@ -265,13 +265,27 @@ test('first run directs users to a saved but disabled provider instead of prompt
   const composerStatus = page.locator('.provider-setup-composer-status');
   await expect(composerStatus).toContainText('Enable a provider in Provider Settings to send');
   await expect(composerStatus.getByRole('button', { name: 'Provider Settings', exact: true })).toHaveCount(0);
-  const { violations } = await new AxeBuilder({ page }).include('.first-run-card').analyze();
-  expect(violations.filter(({ impact }) => impact === 'critical' || impact === 'serious')).toEqual([]);
+  const openSettings = setup.getByRole('button', { name: 'Open Provider Settings' });
+  // The pointer can land on the button during sign-in. Check both states in each theme.
+  const account = page.getByRole('button', { name: 'Account menu' });
+  for (const theme of ['light', 'dark']) {
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.mouse.move(0, 0);
+    const { violations } = await new AxeBuilder({ page }).include('.first-run-card').analyze();
+    expect(violations.filter(({ impact }) => impact === 'critical' || impact === 'serious')).toEqual([]);
+    await openSettings.hover();
+    await expect(openSettings).toHaveCSS('opacity', '1');
+    const hover = await new AxeBuilder({ page }).include('.first-run-submit').withRules(['color-contrast']).analyze();
+    expect(hover.violations).toEqual([]);
+    await account.click();
+    await page.getByRole('button', { name: 'Dark theme' }).click();
+    await account.click();
+  }
   const evidenceDir = process.env.UI_BENCHMARK_EVIDENCE_DIR ?? testInfo.outputPath();
   await mkdir(evidenceDir, { recursive: true });
   const viewport = page.viewportSize();
   await page.screenshot({ path: `${evidenceDir}/first-run-saved-disabled-${viewport?.width}x${viewport?.height}.png`, animations: 'disabled' });
-  await setup.getByRole('button', { name: 'Open Provider Settings' }).click();
+  await openSettings.click();
   const settings = page.getByRole('dialog', { name: 'Provider plug-ins' });
   await expect(settings).toBeVisible();
   await expect(settings.getByText('Off', { exact: true })).toBeVisible();
