@@ -781,6 +781,34 @@ describe('settleMeteredCallFromUsage (real ledger seam)', () => {
     expect(row.p_total_cost).toBeCloseTo(10 / 1_000_000 + (5 / 1_000_000) * 2, 9);
   });
 
+  it.each([true, false])('keeps stream correlation through settlement (usage available: %s)', async hasUsage => {
+    const store = fakeExecutionStore();
+    const input = { ...meteredInput(store.client, PRICE), deferSettlement: true };
+    await runMeteredCall(input, async () => ({ result: 'stream' }));
+    const usage = hasUsage ? { inputTokens: 10, outputTokens: 2, thinkingTokens: 0 } : null;
+    await settleMeteredCallFromUsage(input, usage, 'served-revision', 'req_stream123');
+    expect(store.modelCalls).toHaveLength(1);
+    expect(store.modelCalls[0]).toMatchObject({
+      p_resolved_model: 'claude-haiku', p_served_model: 'served-revision',
+      p_upstream_request_id: 'req_stream123', p_cost_status: hasUsage ? 'settled' : 'pending',
+    });
+    expect(store.jobs).toHaveLength(hasUsage ? 0 : 1);
+    if (!hasUsage) expect(store.jobs[0]).toMatchObject({
+      p_kind: 'model_call_unsettled', p_payload: { upstreamRequestId: 'req_stream123', usageProvided: false },
+    });
+  });
+
+  it('keeps an ambiguous transport failure pending without storing the exception text', async () => {
+    const store = fakeExecutionStore();
+    const input = { ...meteredInput(store.client, PRICE), deferSettlement: true };
+    await expect(runMeteredCall(input, async () => { throw new Error('private transport error'); }))
+      .rejects.toThrow('private transport error');
+    expect(store.modelCalls).toHaveLength(1);
+    expect(store.modelCalls[0]).toMatchObject({ p_cost_status: 'pending', p_status: 'failed' });
+    expect(store.jobs).toHaveLength(1);
+    expect(JSON.stringify(store.jobs)).not.toContain('private transport error');
+  });
+
   it('does NOT settle (no row) when the provider reported no usage', async () => {
     const store = fakeExecutionStore();
     await settleMeteredCallFromUsage(meteredInput(store.client, PRICE), null);

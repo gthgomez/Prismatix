@@ -89,6 +89,14 @@ export function priceSnapshotForRoute(route: ServingRoute): PriceSnapshot {
   };
 }
 
+// Only documented provider response headers are correlation evidence. Never
+// keep a client header, an error payload, or a gateway's arbitrary identifier.
+export function providerRequestId(provider: ServingRoute['provider'], headers: Headers): string | null {
+  const value = provider === 'openai' ? headers.get('x-request-id')
+    : provider === 'anthropic' ? headers.get('request-id') : null;
+  return value && /^req_[A-Za-z0-9_-]{1,124}$/.test(value) ? value : null;
+}
+
 export interface MeteredDispatchResult<T> {
   result: T;
   servedModel?: string | null;
@@ -331,18 +339,21 @@ export async function runMeteredCall<T>(
       throw error.dispatchError;
     }
     await safeRecord(input.store, { ...base, status: 'failed' });
+    await safeEnqueue(input.store, input.execution.id, 'model_call_unsettled', {
+      stage: input.stage, participant: input.participant, attemptNumber, reason: 'dispatch_error',
+    });
     throw error;
   }
 
   // Streaming callers settle from the teed usage stream after the body is
   // consumed; leave the pre-dispatch row pending until then.
-  if (input.deferSettlement) {
+  if (input.deferSettlement && outcome.status !== 'failed') {
     return outcome.result;
   }
 
   // 3) Normalize usage and settle only when both usage and a server price are
   //    known. Anything else stays pending with a durable reconciliation job.
-  const usage = normalizeUsage(outcome.usage);
+  const usage = input.deferSettlement ? null : normalizeUsage(outcome.usage);
   const costs = usage ? computeCosts(input.priceSnapshot, usage) : null;
 
   if (usage && costs) {
@@ -382,6 +393,7 @@ export async function runMeteredCall<T>(
       stage: input.stage,
       participant: input.participant,
       attemptNumber,
+      upstreamRequestId: outcome.upstreamRequestId ?? null,
       usageProvided: usage !== null,
       priceProvided: Boolean(input.priceSnapshot),
     });
@@ -401,22 +413,40 @@ export async function settleMeteredCallFromUsage(
   input: RunMeteredCallInput,
   usage: NormalizedUsage | null | undefined,
   resolvedModel?: string | null,
+  upstreamRequestId: string | null = null,
 ): Promise<void> {
   const normalized = normalizeUsage(usage);
-  if (!normalized) return;
-  const costs = computeCosts(input.priceSnapshot, normalized);
-  if (!costs) return;
-
+  const costs = normalized ? computeCosts(input.priceSnapshot, normalized) : null;
   const attemptNumber = input.attemptNumber ?? 1;
+  const identity = { stage: input.stage, participant: input.participant, attemptNumber, upstreamRequestId };
+  const base: RecordModelCallInput = {
+    execution_id: input.execution.id,
+    stage: input.stage,
+    participant: input.participant,
+    attempt_number: attemptNumber,
+    requested_model: input.requestedModel ?? null,
+    resolved_model: input.resolvedModel ?? resolvedModel ?? null,
+    served_model: resolvedModel ?? input.resolvedModel ?? null,
+    upstream_request_id: upstreamRequestId,
+    price_snapshot: input.priceSnapshot ?? null,
+  };
+  if (!normalized || !costs) {
+    // Only the owner of a pre-recorded stream can update a pending row.
+    if (input.deferSettlement) {
+      await safeRecord(input.store, {
+        ...base, status: 'usage_unsettled', cost_status: 'pending',
+        input_tokens: normalized?.inputTokens, output_tokens: normalized?.outputTokens,
+        thinking_tokens: normalized?.thinkingTokens,
+      });
+      await safeEnqueue(input.store, input.execution.id, 'model_call_unsettled', {
+        ...identity, usageProvided: normalized !== null, priceProvided: Boolean(input.priceSnapshot),
+      });
+    }
+    return;
+  }
   try {
     await recordModelCall(input.store, {
-      execution_id: input.execution.id,
-      stage: input.stage,
-      participant: input.participant,
-      attempt_number: attemptNumber,
-      requested_model: input.requestedModel ?? null,
-      resolved_model: resolvedModel ?? input.resolvedModel ?? null,
-      served_model: resolvedModel ?? input.resolvedModel ?? null,
+      ...base,
       status: 'completed',
       input_tokens: normalized.inputTokens,
       output_tokens: normalized.outputTokens,
@@ -425,11 +455,9 @@ export async function settleMeteredCallFromUsage(
       output_cost: costs.outputCost,
       thinking_cost: costs.thinkingCost,
       total_cost: costs.totalCost,
-      price_snapshot: input.priceSnapshot ?? null,
       cost_status: 'settled',
     });
   } catch {
-    // Leave the pre-dispatch row pending; the execution-level bounded estimate
-    // (or reconciliation) handles it. Never fabricate a settled receipt.
+    await safeEnqueue(input.store, input.execution.id, 'model_call_settlement_failed', identity);
   }
 }
