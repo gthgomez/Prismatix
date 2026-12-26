@@ -8,6 +8,7 @@ vi.stubGlobal('Deno', { env: { get: () => undefined }, serve: () => undefined })
 const { buildProviderStates } = await import('../../supabase/functions/provider-settings/index');
 
 const embeddings = ['text-embedding-3-small', 'text-embedding-3-large', 'text-embedding-ada-002'];
+const gatewayEmbedding = 'Qwen/Qwen3-Embedding-8B';
 const chat = servingRouteFixture();
 const options = {
   params: { userQuery: 'hello', currentSessionTokens: 0, platform: 'mobile' as const, history: [] },
@@ -26,12 +27,14 @@ describe('chat model eligibility', () => {
   });
 
   it('skips namespaced embedding models even on an OpenAI-compatible gateway', () => {
-    const id = 'Qwen/Qwen3-Embedding-8B';
-    const models = new Map([[id, {
-      id, modalities: { input: ['text'], output: ['text'] },
-      limit: { context: 8192, output: 4096 }, cost: { input: 0.01, output: 0 },
-    }]]);
-    expect(normalizeProviderModels('deepinfra', { data: [{ id }] }, models)).toEqual([]);
+    const model = {
+      id: gatewayEmbedding, architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+      context_length: 8192, max_completion_tokens: 4096,
+      pricing: { prompt: '0.00000001', completion: '0' },
+    };
+    const control = { ...model, id: 'vendor/chat' };
+    const routes = normalizeProviderModels('openrouter', { data: [model, control] });
+    expect(routes.map(route => route.upstreamId)).toEqual([control.id]);
   });
 
   it('does not advertise cached embedding-only connections as chat defaults', () => {
@@ -42,7 +45,7 @@ describe('chat model eligibility', () => {
     expect(state.providers.find(p => p.id === 'openai')).toMatchObject({ enabled: false, qualifiedModelCount: 0 });
   });
 
-  it.each([...embeddings, 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b', 'alias'])(
+  it.each([...embeddings, 'openai/text-embedding-3-small', gatewayEmbedding, 'alias'])(
     'rejects cached %s before key lookup and keeps the valid chat route',
     async model => {
       const vector = servingRouteFixture('openai', model);
