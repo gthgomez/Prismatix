@@ -346,6 +346,7 @@ async function getAccessToken(expectedUserId?: string): Promise<string> {
 interface RouterRequestScope {
   conversationId: string;
   userId?: string;
+  originalQuery?: string;
 }
 
 export async function askPrismatix(
@@ -410,8 +411,9 @@ export async function askPrismatix(
     // PX07: keep the user's ORIGINAL query for display/persistence. The model
     // still receives `finalQuery` (with text-file content); the persisted
     // message content is the original so a reload never shows a merged prompt.
-    if (finalQuery !== query) {
-      payload.originalQuery = query;
+    const originalQuery = scope?.originalQuery ?? query;
+    if (finalQuery !== originalQuery) {
+      payload.originalQuery = originalQuery;
     }
 
     if (imageAttachments.length > 0) {

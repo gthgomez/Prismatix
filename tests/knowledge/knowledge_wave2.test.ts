@@ -534,3 +534,47 @@ describe('Wave 2 Hardening: Rollback, SSRF Fail-Closed, Authoritative FTS, Dedup
     expect(res.groundingPrompt).toContain('Authoritative Prismatix manual');
   });
 });
+
+describe('Research source identity', () => {
+  const client = (contents: string[]) => ({
+    rpc: vi.fn(async () => ({
+      data: contents.map((content, i) => ({
+        chunk_id: 'same-prefix-' + i, document_id: 'doc-' + i, document_name: 'Plan',
+        chunk_index: i, content, score: 20,
+      })), error: null,
+    })),
+  }) as unknown as Parameters<typeof executeResearchWorkflow>[0];
+  const existingCitations = [
+    { id: 88, title: 'A', url: 'https://a.example/', snippet: 'A passage', domain: 'a.example' },
+    { id: 90, title: 'B', url: 'https://b.example/', snippet: 'B passage', domain: 'b.example' },
+  ];
+  it('makes one reference per admitted document or web source without changing caller IDs', async () => {
+    const result = await executeResearchWorkflow(client(['x', 'y']), 'test', { projectId: 'p', existingCitations });
+    expect(result.sources).toHaveLength(4);
+    expect(new Set(result.sources.map((s) => s.id)).size).toBe(4);
+    expect(result.citations.map((c) => [c.id, c.url])).toEqual([
+      [1, undefined], [2, undefined], [3, 'https://a.example/'], [4, 'https://b.example/'],
+    ]);
+    expect(existingCitations.map((c) => c.id)).toEqual([88, 90]);
+  });
+  it('skips an oversized document without silently attaching its reference', async () => {
+    const result = await executeResearchWorkflow(client(['x'.repeat(4000)]), 'test',
+      { projectId: 'p', existingCitations, tokenBudget: 128 });
+    expect(result.estimatedTokens).toBeLessThanOrEqual(128);
+    expect(result.groundingPrompt).toContain('[Source 1: WEB]');
+    expect(result.groundingPrompt).not.toContain('PROJECT_DOC');
+    expect(result.totalSources).toBe(result.citations.length);
+    expect(result.citations[0]?.id).toBe(1);
+  });
+  it('uses no grounding when no whole passage fits and rejects mixed invalid markers', async () => {
+    for (const tokenBudget of [0, 30, -1, Number.NaN]) {
+      const r = await executeResearchWorkflow(client(['x']), 'test', { projectId: 'p', existingCitations, tokenBudget });
+      expect(r.totalSources).toBe(0);
+      expect(r.groundingPrompt).toBe('');
+      expect(r.citations).toEqual([]);
+    }
+    expect(validateResearchCitations('One [1] and another [99]', 2).valid).toBe(false);
+    expect(validateResearchCitations('[0] [2]', 2).valid).toBe(false);
+    expect(validateResearchCitations('[1] [1]', 1).valid).toBe(true);
+  });
+});

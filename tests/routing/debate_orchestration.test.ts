@@ -13,7 +13,7 @@ import {
   getModelIntelligenceBand,
   resolvePeerChallengers,
 } from '../../supabase/functions/_shared/model_benchmarks.ts';
-import { buildChallengerPrompt, buildSynthesisPrompt } from '../../supabase/functions/router/debate_prompts.ts';
+import { buildChallengerPrompt, buildSynthesisPrompt, debateMessages } from '../../supabase/functions/router/debate_prompts.ts';
 import { createExecutionOutputBudget } from '../../supabase/functions/router/admission.ts';
 import { createNormalizedProxyStream } from '../../supabase/functions/router/sse_normalizer.ts';
 
@@ -374,5 +374,50 @@ describe('Debate Mode Orchestration & End-to-End Safety', () => {
       expect(highCodePlan.challengers[0]!.modelTier).not.toBe('claude-sonnet-5-5');
       expect(highCodePlan.challengers[1]!.modelTier).not.toBe('claude-sonnet-5-5');
     });
+  });
+});
+
+// A turn already includes the effective request when the debate pipeline starts.
+describe('Debate context and review provenance', () => {
+  const input = Array.from({ length: 10 }, (_, i) => ({
+    role: (i % 2 ? 'user' : 'assistant') as 'assistant' | 'user',
+    content: 'turn-' + i,
+  }));
+  it('replaces only the last turn and retains the existing history limits', () => {
+    const copy = structuredClone(input);
+    for (const mode of ['worker', 'synthesis'] as const) {
+      const result = debateMessages(input, 'wrapped turn-9', mode);
+      expect(result.slice(0, -1)).toEqual(input.slice(mode === 'worker' ? -6 : 0, -1));
+      expect(result[result.length - 1]).toEqual({ role: 'user', content: 'wrapped turn-9' });
+      expect(JSON.stringify(result).match(/turn-9/g)).toHaveLength(1);
+    }
+    expect(input).toEqual(copy);
+    expect(() => debateMessages([], 'no turn', 'worker')).toThrow();
+    expect(() => debateMessages(input.slice(0, -1), 'wrong role', 'worker')).toThrow();
+  });
+  it('keeps repeated history, code indentation, current notes and a material objection', () => {
+    const query = '    return x\n';
+    const notes = [
+      { role: 'critic', modelTier: 'first', text: 'The test should accept count < 8.' },
+      { role: 'implementer', modelTier: 'second', text: 'The test should accept count <= 8.' },
+    ];
+    for (const pair of [notes, [...notes].reverse()]) {
+      const prompt = buildSynthesisPrompt('code', query, pair, 2400, 'draft');
+      expect(prompt).toContain(query);
+      for (const n of pair) expect(prompt).toContain(n.text);
+      const result = debateMessages([{ role: 'user', content: query }, { role: 'user', content: query }], prompt, 'synthesis');
+      expect(result[0]?.content).toBe(query);
+    }
+  });
+  it('groups exact copies with both names but keeps clipped prefixes separate', () => {
+    for (const [text, count] of [['Go.', 1], ['Clipped…', 2]] as const) {
+      const prompt = buildSynthesisPrompt('general', 'test', [
+        { role: 'critic', modelTier: 'first', text },
+        { role: 'alternative', modelTier: 'second', text },
+      ], 2000, 'draft');
+      expect(prompt).toContain('critic, first');
+      expect(prompt).toContain('alternative, second');
+      expect(prompt.split(text).length - 1).toBe(count);
+    }
   });
 });

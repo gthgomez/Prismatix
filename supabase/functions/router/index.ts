@@ -30,6 +30,7 @@ import {
 import {
   buildChallengerPrompt,
   buildSynthesisPrompt,
+  debateMessages,
   type ChallengerOutput,
 } from './debate_prompts.ts';
 import { createNormalizedProxyStream } from './sse_normalizer.ts';
@@ -37,7 +38,7 @@ import { decisionFromModel } from './provider_availability.ts';
 import { objective } from '../_shared/model_intelligence.ts';
 import { policyMode } from './balanced_policy.ts';
 import { selectAuthorizedRoute } from './authorized_routing.ts';
-import { dispatchServingRoute } from './provider_stream.ts';
+import { dispatchServingRoute, readDebateStage } from './provider_stream.ts';
 import {
   createProviderResolver,
   type ProviderResolverConfig,
@@ -555,26 +556,6 @@ interface DebateRunResult {
   usagePromises: Promise<NormalizedUsage | null>[];
 }
 
-/**
- * Detects whether two challenger outputs are redundant using word-level Jaccard
- * similarity on content words (4+ chars). Threshold of 0.72 means >72% overlap.
- * Only used when we have 2 challengers — if redundant, the second is dropped to
- * avoid sending near-duplicate notes to the synthesizer.
- */
-function challengersAreRedundant(a: ChallengerOutput, b: ChallengerOutput): boolean {
-  const tokenize = (t: string): Set<string> =>
-    new Set((t.toLowerCase().match(/\b\w{4,}\b/g) ?? []));
-  const setA = tokenize(a.text);
-  const setB = tokenize(b.text);
-  if (setA.size === 0 || setB.size === 0) return false;
-  let intersection = 0;
-  for (const w of setA) {
-    if (setB.has(w)) intersection++;
-  }
-  const union = new Set([...setA, ...setB]).size;
-  return union > 0 && intersection / union > 0.72;
-}
-
 async function maybeRunDebateMode(params: {
   decision: RouteDecision;
   allMessages: Message[];
@@ -639,10 +620,7 @@ async function maybeRunDebateMode(params: {
   // The primary model (or assigned tier) drafts an initial solution to the query.
   const proposerTier = params.forcedModelTier || primaryTier;
   const proposerDecision = routedStage(basePrimaryDecision, primaryRoute, Math.min(params.workerMaxTokens, 2048));
-  const proposerMessages: Message[] = [
-    ...params.allMessages.slice(Math.max(0, params.allMessages.length - 6)),
-    { role: 'user', content: enrichedUserQuery },
-  ];
+  const proposerMessages = debateMessages(params.allMessages, enrichedUserQuery, 'worker');
 
   let proposerDraft = '';
   const proposerController = new AbortController();
@@ -666,7 +644,7 @@ async function maybeRunDebateMode(params: {
     if (proposerUpstream.usagePromise) {
       stageUsagePromises.push(proposerUpstream.usagePromise);
     }
-    proposerDraft = await consumeUpstreamToText(proposerUpstream, proposerController.signal, 3000);
+    proposerDraft = await readDebateStage(proposerUpstream, primaryRoute.protocol, proposerController.signal, 3000);
   } catch (proposerError) {
     if (proposerError instanceof MeteredCallAccountingError) throw proposerError;
     return null;
@@ -674,7 +652,7 @@ async function maybeRunDebateMode(params: {
     params.signal.removeEventListener('abort', onProposerAbort);
   }
 
-  if (!proposerDraft) return null;
+  if (!proposerDraft || params.signal.aborted) return null;
 
   participants.push({
     role: 'proposer',
@@ -701,10 +679,7 @@ async function maybeRunDebateMode(params: {
         enrichedUserQuery,
         proposerDraft,
       );
-      const workerMessages: Message[] = [
-        ...params.allMessages.slice(Math.max(0, params.allMessages.length - 6)),
-        { role: 'user', content: workerPrompt },
-      ];
+      const workerMessages = debateMessages(params.allMessages, workerPrompt, 'worker');
 
       const assignedTier = params.forcedModelTier || c.modelTier;
       const fallbackSequence = buildFallbackSequence(assignedTier, params.debateProfile, c.role, primaryTier);
@@ -719,7 +694,7 @@ async function maybeRunDebateMode(params: {
         params.meter?.('debate-challenger', `worker-${c.role}`, workerRoute.canonicalId) ?? undefined,
       );
       if (upstream.usagePromise) stageUsagePromises.push(upstream.usagePromise);
-      const text = await consumeUpstreamToText(upstream, workerController.signal, plan.maxChallengerChars);
+      const text = await readDebateStage(upstream, workerRoute.protocol, workerController.signal, plan.maxChallengerChars);
       return text ? { role: c.role, modelTier: workerRoute.canonicalId, text } : null;
     } catch (challengerError) {
       if (challengerError instanceof MeteredCallAccountingError) throw challengerError;
@@ -732,14 +707,9 @@ async function maybeRunDebateMode(params: {
 
   const challengerResults = (await Promise.all(challengerRuns)).filter(Boolean) as ChallengerOutput[];
 
-  if (challengerResults.length === 0) return null;
+  if (challengerResults.length === 0 || params.signal.aborted) return null;
 
-  const deduplicatedResults = challengerResults.length === 2 &&
-    challengersAreRedundant(challengerResults[0]!, challengerResults[1]!)
-    ? [challengerResults[0]!]
-    : challengerResults;
-
-  for (const c of deduplicatedResults) {
+  for (const c of challengerResults) {
     participants.push({
       role: c.role,
       model: c.modelTier as RouterModel,
@@ -749,21 +719,15 @@ async function maybeRunDebateMode(params: {
 
   // ── Stage 3: Synthesis / Revision ────────────────────────────────────────
   // Synthesizer evaluates the proposer draft and adversarial critiques to produce the final answer.
-  const synthesisUserQuery = isVideoUi
-    ? `${baseUserQuery}\n\nVIDEO_NOTES_JSON:\n${params.videoNotesJson}`
-    : baseUserQuery;
   const synthesisPrompt = buildSynthesisPrompt(
     params.debateProfile,
-    synthesisUserQuery,
-    deduplicatedResults,
+    enrichedUserQuery,
+    challengerResults,
     plan.maxChallengerChars,
     proposerDraft,
   );
 
-  const synthesisMessages: Message[] = [
-    ...params.allMessages,
-    { role: 'user', content: synthesisPrompt },
-  ];
+  const synthesisMessages = debateMessages(params.allMessages, synthesisPrompt, 'synthesis');
 
   const upstream = await callProviderStream(
     synthesisDecision,

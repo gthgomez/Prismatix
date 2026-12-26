@@ -409,3 +409,26 @@ describe('Responsive transcript interactions', () => {
     expect(document.activeElement).toBe(details.querySelector('summary'));
   });
 });
+
+it('keeps local evidence readable and gives only the web source an external link', () => {
+  const message: Message = {
+    role: 'assistant', content: 'See [1] and [2].', timestamp: 1700000000000,
+    citations: [
+      { id: 1, domain: 'Project', title: 'Quarterly release policy handbook (Section 2)', snippet: 'Local policy excerpt' },
+      { id: 2, domain: 'a.example', title: 'Page A', url: 'https://a.example/', snippet: 'Web excerpt' },
+    ],
+  };
+  root = render(<ChatMessageItem message={message} index={0} isStreaming={false}
+    isWaitingFirstToken={false} defaultModelColor='#4ECDC4'
+    isMetadataExpanded={false} onToggleMetadata={vi.fn()} />);
+  const sources = container.querySelector('.message-citations-list')!;
+  expect(sources.querySelectorAll('a')).toHaveLength(1);
+  expect(sources.querySelector('a')?.getAttribute('href')).toBe('https://a.example/');
+  expect(sources.querySelector('a')?.textContent).toContain('[2]');
+  expect(sources.querySelector('summary')?.textContent).toContain('[1]');
+  const summary = sources.querySelector('summary')!;
+  act(() => summary.click());
+  expect(sources.querySelector('details')?.open).toBe(true);
+  expect(sources.querySelector('details')?.textContent).toContain('Quarterly release policy handbook (Section 2)');
+  expect(sources.querySelector('details')?.textContent).toContain('Local policy excerpt');
+});

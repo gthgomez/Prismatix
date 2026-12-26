@@ -651,7 +651,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const [maxSpendCap, setMaxSpendCap] = useState(() => getLocalPreferences(user?.id).maxSpendCap);
 
   // Shared quality requirement: action notice banner (rename/delete)
-  const [actionNotice, setActionNotice] = useState<{ message: string; type: 'error' | 'success' } | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ message: string; type: 'error' | 'success'; grounding?: boolean } | null>(null);
+  const clearGroundingNotice = () => setActionNotice((notice) => notice?.grounding ? null : notice);
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [contextExcludedCount, setContextExcludedCount] = useState(0);
@@ -1337,6 +1338,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     if (sendLockRef.current && (!reloadOwnedTurn || conversationId !== selectedConversationIdRef.current)) return;
     const loadSeq = ++conversationLoadSeqRef.current;
     if (selectedConversationIdRef.current !== conversationId) {
+      clearGroundingNotice();
       switchComposerDraft(conversationId);
       messagesRef.current = [];
       setMessages([]);
@@ -1717,6 +1719,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const newChatFiles = draftScope.current.conversationId === null ? draftAttachments : draftFiles.current.get(null);
     if (!newChatFiles?.some((file) => file.kind === 'video')) newConversationIdRef.current = null;
     switchComposerDraft(null);
+    clearGroundingNotice();
     selectedConversationIdRef.current = null;
     setSelectedConversationId(null);
     writeSelectedConversation(user?.id ?? null, NEW_CHAT_SELECTION);
@@ -2018,7 +2021,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const requestUserId = user?.id;
     const originalConversationId = selectedConversationIdRef.current;
     const sendConversationId = getActiveConversationId();
-    const requestScope = { userId: requestUserId, conversationId: sendConversationId };
+    const requestScope = { userId: requestUserId, conversationId: sendConversationId, originalQuery: queryText };
     const requestRoute: { mode: 'chat' | 'compare' | 'debate'; manualModel: string | null } = {
       mode: workspaceMode,
       manualModel: workspaceMode === 'chat' ? manualModelOverride : null,
@@ -2027,6 +2030,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       && activeUserIdRef.current === requestUserId
       && (selectedConversationIdRef.current === originalConversationId || selectedConversationIdRef.current === sendConversationId);
     if (!requestStillCurrent()) return;
+    clearGroundingNotice();
     const estimatedModel = estimateCatalogModel(overrideModel || manualModelOverride, providerPlugins.routes, currentModel);
     const promptTokenEstimate = passedPromptTokenEstimate
       ?? estimatePaidTurn(queryText, historyMessages, attachmentsToProcess, estimatedModel).promptTokens;
@@ -2153,7 +2157,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       // Unified Grounding & Search Planning (F11, F22, F24)
       // Eliminates duplicate web search requests and duplicate project knowledge queries.
-      let citations: SearchCitation[] | undefined;
+      abortController.signal.throwIfAborted();
+      let webCitations: SearchCitation[] | undefined;
+      const groundingWarnings: string[] = [];
 
       // 1. Fetch web search once per turn if enabled
       if (webSearchEnabled) {
@@ -2161,24 +2167,27 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           const searchRes = await executeWebSearch(queryText);
           if (!requestStillCurrent()) return;
           if (searchRes.citations.length > 0) {
-            citations = searchRes.citations;
+            webCitations = searchRes.citations;
           } else if (searchRes.error) {
-            setActionNotice({ message: searchRes.error, type: 'error' });
+            groundingWarnings.push(searchRes.error);
           }
         } catch (err) {
+          groundingWarnings.push('Web search failed. No web results were included.');
           console.warn('[ChatInterface] Web search failed, proceeding without search:', err);
         }
         if (!requestStillCurrent()) return;
-
+        abortController.signal.throwIfAborted();
       }
 
       // 2. F24: Multi-source research workflow mode incorporates project knowledge and web results
+      let citations: Message['citations'];
       if (researchMode) {
         try {
           const researchCtx = await executeResearchWorkflow(supabase, queryText, {
             projectId: activeProjectId,
-            includeWebSearch: !(citations && citations.length > 0),
-            existingCitations: citations,
+            // This turn already owns the search decision, including failure or zero hits.
+            includeWebSearch: false,
+            existingCitations: webCitations,
           });
           if (!requestStillCurrent()) return;
           if (researchCtx.citations && researchCtx.citations.length > 0) {
@@ -2186,13 +2195,18 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           }
           if (researchCtx.groundingPrompt) {
             queryWithContext = `${researchCtx.groundingPrompt}\n\n${queryWithContext}`;
+          } else {
+            groundingWarnings.push('No research sources were included. This answer uses the chat context.');
           }
         } catch (err) {
+          if (!requestStillCurrent()) return;
+          groundingWarnings.push('Research failed. This answer uses the chat context.');
           console.warn('[ChatInterface] Research workflow failed:', err);
         }
         if (!requestStillCurrent()) return;
       } else {
         // Standard mode: project knowledge search and/or web search augmentation
+        citations = webCitations;
         if (activeProjectId) {
           try {
             const knowledgeHits = await searchProjectKnowledge(supabase, {
@@ -2217,6 +2231,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }
       }
 
+      abortController.signal.throwIfAborted();
+      if (groundingWarnings.length) {
+        setActionNotice({ type: 'error', grounding: true, message: groundingWarnings.join(' ') });
+      }
       // F12: Side-by-side comparison mode execution
       if (comparisonMode) {
         const compareRequestId = PX08_COMPARE_DURABILITY_ENABLED ? crypto.randomUUID() : undefined;
