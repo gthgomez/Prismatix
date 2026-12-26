@@ -17,7 +17,7 @@ import {
   type RawUserProviderRow,
 } from '../_shared/provider_registry.ts';
 import type { Provider } from './router_logic.ts';
-import { isCurrentInventory, isCurrentRouteTariff, servingRouteId, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
+import { isCurrentInventory, isCurrentRouteTariff, isTextEmbeddingRoute, servingRouteId, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
 import { supportsInferenceProtocol } from '../_shared/provider_endpoint.ts';
 
 export interface ProviderResolverConfig {
@@ -72,6 +72,7 @@ function hasSafeRouteMetadata(route: ServingRoute, provider: Provider): boolean 
       route.id !== servingRouteId(provider, route.upstreamId) ||
       !supportsInferenceProtocol(provider, route.protocol) ||
       typeof route.canonicalId !== 'string' || route.canonicalId.length < 1 || route.canonicalId.length > 250 ||
+      isTextEmbeddingRoute(route) ||
       !Number.isSafeInteger(route.contextWindow) || route.contextWindow <= 64 ||
       !Number.isSafeInteger(route.maxOutputTokens) || route.maxOutputTokens < 64) return false;
   const tariff = route.tariff;

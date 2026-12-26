@@ -1,6 +1,6 @@
 import { MODEL_TARIFF, MODEL_TARIFF_VERSION, isPriceExpired, isLegacyPriceStale } from './model_tariff.ts';
 import type { ProviderModelMetadata } from './models_dev_metadata.ts';
-import { servingRouteId, type ProviderInventory, type ServingRoute } from './serving_routes.ts';
+import { isTextEmbeddingRoute, servingRouteId, type ProviderInventory, type ServingRoute } from './serving_routes.ts';
 import type { ProviderId } from './provider_registry.ts';
 import { checkOpenCodeGoAllowance } from './opencode_allowance.ts';
 
@@ -215,6 +215,7 @@ export function normalizeProviderModels(provider: ProviderId, payload: unknown, 
     if (!tariff) continue;
     const openAI = provider === 'openai' && Object.prototype.hasOwnProperty.call(OFFICIAL_OPENAI_MODELS, upstreamId) ? OFFICIAL_OPENAI_MODELS[upstreamId] : undefined;
     const canonicalId = str(raw, 'canonical_slug') ?? str(raw, 'canonical_id') ?? str(metadata, 'canonical_model_id') ?? upstreamId;
+    if (isTextEmbeddingRoute({ upstreamId, canonicalId })) continue;
     const modality = record(raw.modalities) ?? record(metadata?.modalities);
     const inputList = arrayAt(raw, ['architecture', 'input_modalities']);
     const outputList = arrayAt(raw, ['architecture', 'output_modalities']);
