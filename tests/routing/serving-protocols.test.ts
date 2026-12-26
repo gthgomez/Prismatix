@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
-import { dispatchServingRoute } from '../../supabase/functions/router/provider_stream.ts';
+import { dispatchServingRoute, readDebateStage } from '../../supabase/functions/router/provider_stream.ts';
+import { servingRouteFixture } from '../helpers/serving-route-fixtures.ts';
 import { createNormalizedProxyStream } from '../../supabase/functions/router/sse_normalizer.ts';
 import { createUsageTracker } from '../../supabase/functions/router/usage.ts';
 
@@ -18,6 +19,58 @@ const request = {
 };
 
 describe('serving protocol dispatch', () => {
+  it.each([
+    ['openai', { type: 'response.output_text.delta', delta: 'Approve.' },
+      { type: 'response.completed' }, { type: 'response.incomplete' }],
+    ['anthropic', { type: 'content_block_delta', delta: { text: 'Approve.' } },
+      { type: 'message_stop' }, { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }],
+    ['google', { candidates: [{ content: { parts: [{ text: 'Approve.' }] } }] },
+      { candidates: [{ finishReason: 'STOP' }] }, { candidates: [{ finishReason: 'MAX_TOKENS' }] }],
+    ['openrouter', { choices: [{ delta: { content: 'Approve.' } }] },
+      { choices: [{ finish_reason: 'stop' }] }, { choices: [{ finish_reason: 'length' }] }],
+  ] as const)('only credits a finished %s debate review, even past the local cap', async (provider, delta, end, limit) => {
+    const route = servingRouteFixture(provider, 'fixture-model');
+    const frame = (payload: unknown) => 'data: ' + JSON.stringify(payload) + '\r\n\r\n';
+    const read = async (suffix: string, cap = 100) => {
+      const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(frame(delta) + suffix));
+      const upstream = await dispatchServingRoute({ ...request, route, images: [], fetchFn });
+      return readDebateStage(upstream, route.protocol, request.signal, cap);
+    };
+    expect(await read(frame(end))).toBe('Approve.');
+    expect(await read(frame(end), 8)).toBe('Approve.');
+    expect(await read(frame(end), 5)).toBe('Appr…');
+    expect(await read('')).toBe('');
+    expect(await read('', 5)).toBe('');
+    expect(await read(frame(limit) + frame(end))).toBe('');
+    expect(await read('data: {broken\n\n' + frame(end))).toBe('');
+    expect(await read(frame(end) + frame(delta))).toBe('');
+    expect(await read('data: [DONE]\n\n')).toBe(provider === 'openrouter' ? 'Approve.' : '');
+  });
+
+  it('clips a long review without leaving an orphaned surrogate in the transcript', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(
+      'data: {"type":"response.output_text.delta","delta":"Look 👀 here"}\n\n' +
+      'data: {"type":"response.completed"}\n\n',
+    ));
+    const upstream = await dispatchServingRoute({ ...request, fetchFn });
+    expect(await readDebateStage(upstream, 'responses', request.signal, 7)).toBe('Look …');
+  });
+
+  it('discards a partial review when cancelled while awaiting more data', async () => {
+    const abort = new AbortController();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"Yes"}\n\n'));
+      },
+    });
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(stream));
+    const upstream = await dispatchServingRoute({ ...request, fetchFn });
+    const answer = readDebateStage(upstream, 'responses', abort.signal, 100);
+    await Promise.resolve();
+    abort.abort();
+    expect(await answer).toBe('');
+  });
+
   it('sends GPT 6.2 to Responses with typed image input and extracts only answer deltas', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response());
     const result = await dispatchServingRoute({ ...request, fetchFn });

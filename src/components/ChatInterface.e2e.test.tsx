@@ -73,6 +73,8 @@ import { ChatInterface } from './ChatInterface';
 import { askPrismatix } from '../smartFetch';
 import { loadConversation } from '../services/conversationService';
 import { getFinanceStore } from '../services/financeTracker';
+import { getLocalPreferences, setLocalPreferences, writeWorkspaceSwitch } from '../services/userPreferencesService';
+import * as webService from '../services/webSearchService';
 
 const TEST_USER = {
   id: 'user-1111-2222-3333-444444444444',
@@ -385,6 +387,99 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     act(() => host.querySelector<HTMLButtonElement>('.conversation-new-button')!.click());
     expect(host.querySelector('textarea')).toBe(originalInput);
     expect(host.querySelector('.prompt-starters-section')).not.toBeNull();
+  });
+
+  it.each([false, true])('honors web permission in research mode with zero results (web=%s)', async (web) => {
+    writeWorkspaceSwitch(TEST_USER.id, 'research', true);
+    setLocalPreferences({ ...getLocalPreferences(TEST_USER.id), webSearchEnabled: web }, TEST_USER.id);
+    const search = vi.spyOn(webService, 'executeWebSearch').mockResolvedValue({
+      query: 'Find the deadline', citations: [], contextPrompt: '', costEstimate: 0, source: 'unavailable',
+    });
+    try {
+      vi.mocked(askPrismatix).mockResolvedValueOnce({
+        executionId: 'research-test', provider: 'openrouter', complexityScore: 50,
+        stream: createSettledReceiptStream('Insufficient evidence.', 0),
+      });
+      root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+      await act(async () => { await flushPromises(); });
+      act(() => setTextareaValue(host.querySelector('textarea')!, 'Find the deadline'));
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('.send-button')!.click();
+        await flushPromises();
+        await flushPromises();
+      });
+      expect(search).toHaveBeenCalledTimes(web ? 1 : 0);
+      expect(host.textContent).toContain('No research sources were included');
+      expect(vi.mocked(askPrismatix).mock.calls.slice(-1)[0]?.[0]).toBe('Find the deadline');
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it('keeps search recovery advice only for the affected research turn', async () => {
+    writeWorkspaceSwitch(TEST_USER.id, 'research', true);
+    setLocalPreferences({ ...getLocalPreferences(TEST_USER.id), webSearchEnabled: true }, TEST_USER.id);
+    const search = vi.spyOn(webService, 'executeWebSearch')
+      .mockResolvedValueOnce({ query: 'When?', citations: [], contextPrompt: '', costEstimate: 0,
+        source: 'unavailable', error: 'Connect a key in Provider Settings.' })
+      .mockResolvedValueOnce({ query: 'Check again', contextPrompt: '', costEstimate: 0, source: 'live',
+        citations: [{ id: 1, title: 'Schedule', snippet: 'Monday', domain: 'example.com', url: 'https://example.com/' }] });
+    const send = async (query: string, reply: string) => {
+      vi.mocked(askPrismatix).mockResolvedValueOnce({
+        executionId: query, provider: 'openrouter', complexityScore: 50,
+        stream: createSettledReceiptStream(reply, 0),
+      });
+      act(() => setTextareaValue(host.querySelector('textarea')!, query));
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('.send-button')!.click();
+        await flushPromises();
+        await flushPromises();
+      });
+    };
+    try {
+      root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+      await act(async () => { await flushPromises(); });
+      await send('When?', 'No evidence.');
+      expect.soft(host.textContent).toContain('Connect a key in Provider Settings.');
+      expect(host.textContent).toContain('No research sources were included');
+      await send('Check again', 'Monday [1]');
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(host.querySelector('.message-citations-list')?.textContent).toContain('Schedule');
+      expect(host.textContent).not.toContain('No research sources were included');
+      expect(host.textContent).not.toContain('Connect a key in Provider Settings.');
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it('does not report a stale error or send a query when stopped during web lookup', async () => {
+    writeWorkspaceSwitch(TEST_USER.id, 'research', true);
+    setLocalPreferences({ ...getLocalPreferences(TEST_USER.id), webSearchEnabled: true }, TEST_USER.id);
+    let finishSearch!: (result: webService.WebSearchResult) => void;
+    const search = vi.spyOn(webService, 'executeWebSearch').mockImplementation(
+      () => new Promise((resolve) => { finishSearch = resolve; }),
+    );
+    try {
+      root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+      await act(async () => { await flushPromises(); });
+      act(() => setTextareaValue(host.querySelector('textarea')!, 'Check the date'));
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('.send-button')!.click();
+        await flushPromises();
+      });
+      expect(search).toHaveBeenCalledTimes(1);
+      act(() => host.querySelector<HTMLButtonElement>('.stop-button')!.click());
+      await act(async () => {
+        finishSearch({ query: 'Check the date', citations: [], contextPrompt: '', costEstimate: 0,
+          source: 'unavailable', error: 'Late search error' });
+        await flushPromises();
+      });
+      expect(askPrismatix).not.toHaveBeenCalled();
+      expect(host.textContent).not.toContain('Late search error');
+      expect(host.textContent).not.toContain('No research sources were included');
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it('keeps the selection and settled amount when the router omits model identity', async () => {

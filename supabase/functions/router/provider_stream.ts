@@ -1,4 +1,5 @@
 import { trustedInferenceEndpoint } from '../_shared/provider_endpoint.ts';
+import { createSseParser } from '../_shared/sse_parser.ts';
 import { supportsFlashThinking, type ServingRoute } from '../_shared/serving_routes.ts';
 import {
   buildAnthropicStreamPayload,
@@ -67,6 +68,79 @@ function googleDeltas(payload: unknown): string[] {
       return data?.thought === true ? [] : text(data?.text);
     }) : [];
   });
+}
+
+// A debate draft or review is evidence only after the provider finished it.
+// A matching prefix (including a locally clipped one) is not a completion.
+export async function readDebateStage(
+  upstream: { response: Response; extractDeltas: (payload: unknown) => string[]; isComplete?: () => boolean },
+  protocol: ServingRoute['protocol'],
+  signal: AbortSignal,
+  maxChars: number,
+): Promise<string> {
+  const { response } = upstream;
+  if (!response.ok || !response.body || signal.aborted) return '';
+  const parser = createSseParser();
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  let answer = '';
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return '';
+      for (const event of done ? parser.flush() : parser.push(value)) {
+        if (event.event === 'error') return '';
+        const data = event.data.trim();
+        if (!data) continue;
+        if (data === '[DONE]') {
+          if (protocol === 'chat_completions') finished = true;
+          continue;
+        }
+        const frame = record(JSON.parse(data));
+        if (!frame || frame.error || frame.type === 'error') return '';
+        // Keep the stored text bounded, but observe late failures and the end
+        // marker even if the answer exceeds the prompt's character budget.
+        for (const part of upstream.extractDeltas(frame)) {
+          if (finished && part) return '';
+          // One extra character distinguishes an exact fit from a clipped prefix.
+          if (answer.length <= maxChars) answer += part.slice(0, maxChars + 1 - answer.length);
+        }
+        if (protocol === 'responses') {
+          finished ||= frame.type === 'response.completed';
+        } else if (protocol === 'anthropic_messages') {
+          const reason = record(frame.delta)?.stop_reason;
+          if (reason != null && reason !== 'end_turn' && reason !== 'stop_sequence') return '';
+          finished ||= frame.type === 'message_stop';
+        } else {
+          const chat = protocol === 'chat_completions';
+          const outputs = chat ? frame.choices : frame.candidates;
+          if (!Array.isArray(outputs) || !outputs.length) continue;
+          if (outputs.length !== 1) return '';
+          const item = record(outputs[0]);
+          const reason = chat ? item?.finish_reason : item?.finishReason;
+          if (reason == null) continue;
+          if (reason !== (chat ? 'stop' : 'STOP')) return '';
+          finished = true;
+        }
+      }
+      if (done) break;
+    }
+    if (!finished || upstream.isComplete?.() === false || !answer.trim()) return '';
+    if (answer.length <= maxChars) return answer.trim();
+    // Avoid splitting a UTF-16 surrogate pair in the persisted participant text.
+    let end = maxChars - 1;
+    const last = answer.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    return answer.slice(0, end) + '…';
+  } catch {
+    return '';
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    // The separate usage reader must remain free to settle this attempt.
+    cancel();
+  }
 }
 
 export function openRouterPriceControls(route: ServingRoute) {

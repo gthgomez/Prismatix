@@ -129,6 +129,21 @@ describe('PX07 smartFetch continuity', () => {
     expect(signOutMock).not.toHaveBeenCalled();
   });
 
+  it('separates the user text from grounding and attachments for persistence', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+    const originalQuery = 'When is the deadline?';
+    const context = 'Project excerpt: Friday.\n\n';
+    await askPrismatix(context + originalQuery, [], [
+      { name: 'notes.md', isImage: false, kind: 'text', content: 'file body' },
+    ], undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    { conversationId: getConversationId(), originalQuery });
+    const body = JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body));
+    expect(body.query).toContain(context);
+    expect(body.query).toContain('file body');
+    expect(body.originalQuery).toBe(originalQuery);
+  });
+
   it('sends the original query separately when text-file content is merged', async () => {
     const fetchMock = vi.fn().mockResolvedValue(okResponse());
     vi.stubGlobal('fetch', fetchMock);

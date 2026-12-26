@@ -204,7 +204,8 @@ export interface Message {
   citations?: Array<{
     id: number;
     title: string;
-    url: string;
+    // Project sections have a local label and no external destination.
+    url?: string;
     domain: string;
     snippet: string;
   }>;

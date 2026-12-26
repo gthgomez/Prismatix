@@ -536,22 +536,27 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                   <span>🔍 Sources ({message.citations.length})</span>
                 </div>
                 <div className='message-citations-list'>
-                  {message.citations.map((c) => (
-                    <a
-                      key={c.id}
-                      href={c.url}
-                      target='_blank'
-                      rel='noopener noreferrer'
-                      className='citation-pill'
-                      title={c.snippet}
-                    >
-                      <span className='citation-num'>[{c.id}]</span>
-                      <span className='citation-domain'>{c.domain}</span>
-                      <span className='citation-title'>
-                        {c.title.length > 28 ? `${c.title.slice(0, 25)}…` : c.title}
-                      </span>
-                    </a>
-                  ))}
+                  {message.citations.map((c) => {
+                    const label = (
+                      <>
+                        <span className='citation-num'>[{c.id}]</span>
+                        <span className='citation-domain'>{c.domain}</span>
+                        <span className='citation-title'>
+                          {c.title.length > 28 ? `${c.title.slice(0, 25)}…` : c.title}
+                        </span>
+                      </>
+                    );
+                    return c.url && /^https?:\/\//i.test(c.url) ? (
+                      <a key={c.id} href={c.url} target='_blank' rel='noopener noreferrer'
+                        className='citation-pill' title={c.snippet}>{label}</a>
+                    ) : (
+                      <details key={c.id}>
+                        <summary className='citation-pill'>{label}</summary>
+                        <strong>{c.title}</strong>
+                        <p>{c.snippet}</p>
+                      </details>
+                    );
+                  })}
                 </div>
               </div>
             )}

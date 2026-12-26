@@ -457,6 +457,76 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['complete', 'disagreement', 'failed', 'eof'])(
+    'attributes only completed reviews and sends the grounded request once (%s)',
+    async (scenario) => {
+      // This provider inventory supports both peer roles so the handler runs
+      // the full debate instead of the degraded path exercised below.
+      const routes = [
+        servingRouteFixture('anthropic', 'claude-haiku-5-5'),
+        servingRouteFixture('openai', 'gpt-6-luna'),
+        { ...servingRouteFixture('openrouter', 'deepseek/deepseek-v4-1-flash'), canonicalId: 'deepseek-v4-1-flash' },
+      ];
+      const agreement = 'The release is safe to ship.';
+      const objection = 'The release is not safe to ship.';
+      const peerReply = scenario === 'disagreement' ? objection : agreement;
+      const fallback = createSupabaseAndProviderRoutes();
+      const calls = installFetchRecorder((call) => {
+        if (call.url.includes('/rpc/get_user_provider_config')) {
+          return jsonResponse({ default_provider: 'anthropic', providers: routes.map((route) => providerRow(route)) });
+        }
+        if (call.url.includes('openrouter.ai')) return openaiSseResponse(agreement);
+        if (call.url.includes('api.openai.com')) {
+          const delta = { type: 'response.output_text.delta', delta: peerReply };
+          const terminal = {
+            type: scenario === 'failed' ? 'response.failed' : 'response.completed',
+            response: { usage: { input_tokens: 40, output_tokens: 10 } },
+          };
+          const tail = scenario === 'eof' ? '' : `data: ${JSON.stringify(terminal)}\n\n`;
+          return new Response(`data: ${JSON.stringify(delta)}\n\n${tail}`, {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        return fallback(call);
+      });
+      const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
+      const originalQuery = 'Check release 157.';
+      const context = 'Project fact 398.';
+      const res = await handler(routerRequest({
+        conversationId: CONVERSATION_ID,
+        query: `${context}\n\n${originalQuery}`,
+        originalQuery,
+        mode: 'debate',
+        debateProfile: 'general',
+        platform: 'web',
+        modelOverride: 'anthropic:claude-haiku-5-5',
+      }));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('X-Debate-Degraded')).not.toBe('true');
+      const events = await readAllSseEvents(res);
+      const providers = calls.filter((c) => /api\.anthropic\.com|api\.openai\.com|openrouter\.ai/.test(c.url));
+      expect(providers).toHaveLength(4);
+      for (const call of providers) {
+        expect(call.body.split(originalQuery)).toHaveLength(2);
+        expect(call.body.split(context)).toHaveLength(2);
+      }
+      const persisted = calls.filter((call) => call.url.includes('/rpc/px07_persist_message'))
+        .map((call) => JSON.parse(call.body));
+      expect(persisted.find((m) => m.p_role === 'user')?.p_content).toBe(originalQuery);
+      const meta = events.filter((e) => e.data && e.data !== '[DONE]').map((e) => JSON.parse(e.data))
+        .find((event) => event.type === 'meta');
+      const synthesis = providers[providers.length - 1]!.body;
+      expect(synthesis.split(agreement)).toHaveLength(2);
+      expect(synthesis).toContain('skeptic, deepseek-v4-1-flash');
+      const completedPeer = scenario === 'complete' || scenario === 'disagreement';
+      expect(synthesis.includes('alternative architect, gpt-6-luna')).toBe(completedPeer);
+      expect(synthesis.includes(objection)).toBe(scenario === 'disagreement');
+      expect(meta?.debate_participants).toHaveLength(completedPeer ? 3 : 2);
+      expect(persisted.find((m) => m.p_role === 'assistant')?.p_metadata.debate.participants)
+        .toEqual(meta.debate_participants);
+    },
+  );
+
   it('runs enabled debate: emits participant meta event, persists debate metadata, and orders terminal receipt before [DONE]', async () => {
     const calls = installFetchRecorder(createSupabaseAndProviderRoutes());
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);

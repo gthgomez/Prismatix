@@ -4,6 +4,7 @@
 // into bounded, structured research context with strict citation mapping and cost guardrails.
 
 import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Message } from '../types';
 import { searchProjectKnowledge, type KnowledgeSearchResult } from './projectKnowledgeSearch';
 import { executeWebSearch, type SearchCitation } from './webSearchService';
 
@@ -22,7 +23,7 @@ export interface ResearchContext {
   totalSources: number;
   groundingPrompt: string;
   estimatedTokens: number;
-  citations: SearchCitation[];
+  citations: NonNullable<Message['citations']>;
 }
 
 export interface ResearchWorkflowOptions {
@@ -42,9 +43,8 @@ export async function executeResearchWorkflow(
   query: string,
   options: ResearchWorkflowOptions = {},
 ): Promise<ResearchContext> {
-  const tokenBudget = options.tokenBudget || 3500;
-  const sources: ResearchSource[] = [];
-  const collectedCitations: SearchCitation[] = [];
+  const tokenBudget = options.tokenBudget ?? 3500;
+  const candidates: (ResearchSource & { web?: SearchCitation })[] = [];
 
   // 1. Gather Project Document chunks if a project workspace is active
   if (options.projectId) {
@@ -56,8 +56,8 @@ export async function executeResearchWorkflow(
       });
 
       for (const hit of projectHits) {
-        sources.push({
-          id: `proj-${hit.chunkId.slice(0, 8)}`,
+        candidates.push({
+          id: `proj-${hit.chunkId}`,
           type: 'project_doc',
           title: `${hit.documentName} (Section ${hit.chunkIndex + 1})`,
           snippet: hit.content,
@@ -70,33 +70,20 @@ export async function executeResearchWorkflow(
   }
 
   // 2. Gather Web Search results if explicitly enabled or pre-fetched
-  if (options.existingCitations && options.existingCitations.length > 0) {
-    for (const hit of options.existingCitations) {
-      collectedCitations.push(hit);
-      sources.push({
-        id: `web-${hit.id}`,
-        type: 'web',
-        title: hit.title,
-        url: hit.url,
-        snippet: hit.snippet || hit.title,
-      });
-    }
-  } else if (options.includeWebSearch) {
+  let webHits = options.existingCitations;
+  if (webHits === undefined && options.includeWebSearch) {
     try {
-      const searchRes = await executeWebSearch(query);
-      for (const hit of searchRes.citations) {
-        collectedCitations.push(hit);
-        sources.push({
-          id: `web-${hit.id}`,
-          type: 'web',
-          title: hit.title,
-          url: hit.url,
-          snippet: hit.snippet || hit.title,
-        });
-      }
+      webHits = (await executeWebSearch(query)).citations;
     } catch (err) {
       console.warn('[researchWorkflow] Web search retrieval error:', err);
     }
+  }
+  for (const hit of webHits ?? []) {
+    candidates.push({
+      id: `web-${hit.id}`,
+      type: 'web', title: hit.title, url: hit.url,
+      snippet: hit.snippet || hit.title, web: hit,
+    });
   }
 
   // 3. Construct bounded grounding prompt with explicit citation numbering
@@ -107,24 +94,25 @@ export async function executeResearchWorkflow(
   );
   promptLines.push('');
 
-  let accumulatedChars = 0;
-  const maxChars = tokenBudget * 4;
-
-  for (const [i, s] of sources.entries()) {
-    const sourceHeader = `[Source ${i + 1}: ${s.type.toUpperCase()}] "${s.title}"${s.url ? ` (${s.url})` : ''}`;
+  const sources: ResearchSource[] = [];
+  const citations: ResearchContext['citations'] = [];
+  const footer = '=== END RESEARCH CONTEXT ===\n';
+  const maxChars = Number.isFinite(tokenBudget) ? Math.max(0, Math.floor(tokenBudget)) * 4 : 0;
+  let accumulatedChars = [...promptLines, footer].join('\n').length;
+  for (const { web, ...s } of candidates) {
+    const id = sources.length + 1;
+    const sourceHeader = `[Source ${id}: ${s.type.toUpperCase()}] "${s.title}"${s.url ? ` (${s.url})` : ''}`;
     const entry = `${sourceHeader}\n${s.snippet}\n`;
-
-    if (accumulatedChars + entry.length > maxChars && i > 0) {
-      break;
-    }
-
+    // Count the join separator and admit only whole passages, including framing.
+    if (accumulatedChars + entry.length + 1 > maxChars) continue;
+    sources.push(s);
+    citations.push(web ? { ...web, id, snippet: s.snippet } : {
+      id, title: s.title, domain: 'Project', snippet: s.snippet,
+    });
     promptLines.push(entry);
-    accumulatedChars += entry.length;
+    accumulatedChars += entry.length + 1;
   }
-
-  promptLines.push('=== END RESEARCH CONTEXT ===\n');
-
-  const groundingPrompt = promptLines.join('\n');
+  const groundingPrompt = sources.length ? [...promptLines, footer].join('\n') : '';
 
   return {
     query,
@@ -132,7 +120,7 @@ export async function executeResearchWorkflow(
     totalSources: sources.length,
     groundingPrompt,
     estimatedTokens: Math.ceil(groundingPrompt.length / 4),
-    citations: collectedCitations,
+    citations,
   };
 }
 
@@ -145,13 +133,14 @@ export function validateResearchCitations(
 ): { valid: boolean; citedIndices: number[]; uncitedSources: number[] } {
   const matches = responseContent.matchAll(/\[(\d+)\]/g);
   const cited = new Set<number>();
+  let invalid = false;
 
   for (const match of matches) {
     if (match[1]) {
       const num = parseInt(match[1], 10);
       if (num >= 1 && num <= sourceCount) {
         cited.add(num);
-      }
+      } else invalid = true;
     }
   }
 
@@ -165,7 +154,7 @@ export function validateResearchCitations(
   }
 
   return {
-    valid: citedIndices.length > 0,
+    valid: !invalid && citedIndices.length > 0,
     citedIndices,
     uncitedSources,
   };

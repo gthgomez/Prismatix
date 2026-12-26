@@ -2,6 +2,19 @@
 // Pure prompt builders for Debate Mode.
 
 import type { DebateProfile } from './debate_profiles.ts';
+import type { Message } from './router_logic.ts';
+
+// The router appends the effective user request before it starts debate.
+// Each stage replaces that last turn with its own rendering of the request.
+export function debateMessages(
+  allMessages: Message[],
+  prompt: string,
+  stage: 'worker' | 'synthesis',
+): Message[] {
+  if (allMessages[allMessages.length - 1]?.role !== 'user') throw new Error('missing_debate_request');
+  const history = stage === 'worker' ? allMessages.slice(-6, -1) : allMessages.slice(0, -1);
+  return [...history, { role: 'user', content: prompt }];
+}
 
 export interface ChallengerOutput {
   role: string;
@@ -73,7 +86,7 @@ export function buildChallengerPrompt(
     ...profileRules,
     '',
     'USER REQUEST:',
-    userQuery.trim(),
+    userQuery,
     ...(proposerDraft ? ['', 'PROPOSED SOLUTION TO CRITIQUE:', clamp(proposerDraft.trim(), 3000)] : []),
   ].join('\n');
 }
@@ -108,10 +121,20 @@ export function buildSynthesisPrompt(
         'Structure the response logically with clear recommendations and justified trade-offs.',
       ];
 
-  const rendered = outputs
-    .map((o) => {
-      const body = clamp(o.text, maxPerOutputChars);
-      return `---\nCHALLENGER (${o.role}, ${o.modelTier})\n${body}\n`;
+  // Preserve dissent, numbers, and order. A clipped prefix cannot prove equality.
+  const groups: { authors: string[]; text: string }[] = [];
+  for (const note of outputs) {
+    const author = `${note.role}, ${note.modelTier}`;
+    const identical = note.text.length < maxPerOutputChars && !note.text.endsWith('…')
+      ? groups.find((g) => g.text === note.text)
+      : undefined;
+    if (identical) identical.authors.push(author);
+    else groups.push({ authors: [author], text: note.text });
+  }
+  const rendered = groups
+    .map((group) => {
+      const body = clamp(group.text, maxPerOutputChars);
+      return `---\nCHALLENGER (${group.authors.join(' | ')})\n${body}\n`;
     })
     .join('\n');
 
@@ -119,7 +142,7 @@ export function buildSynthesisPrompt(
     ...header,
     '',
     'USER REQUEST:',
-    userQuery.trim(),
+    userQuery,
     ...(proposerDraft ? ['', 'INITIAL PROPOSAL:', clamp(proposerDraft.trim(), 3000)] : []),
     '',
     'REVIEW NOTES:',
