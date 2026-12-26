@@ -53,14 +53,24 @@ function parseQualifiedSpend(value: unknown): QualifiedSpend | null {
   return result;
 }
 
+// Keep the ledger's six decimals for sub-cent spend, including the header.
+// Larger amounts retain the compact header and the usual detail precision.
+function formatSpend(value: number | null, compact = false): string {
+  if (value !== null && value >= 0.000001 && value < 0.01) return `$${value.toFixed(6)}`;
+  if (compact && value !== null && Number.isFinite(value) && (value === 0 || value >= 0.01)) {
+    return `$${value.toFixed(2)}`;
+  }
+  return formatUsd(value);
+}
+
 const SpendCard: React.FC<{ label: string; value: number | null; qualified?: SpendQualification }> = ({ label, value, qualified }) => (
   <div className='spend-card'>
     <div className='spend-label'>{label}</div>
-    <div className='spend-value'>{value === null ? '—' : formatUsd(value)}</div>
+    <div className='spend-value'>{formatSpend(value)}</div>
     {qualified && <div className='spend-card-breakdown'>
-      <span>Recorded as settled {formatUsd(qualified.settled)}</span>
-      <span>Pending {formatUsd(qualified.pending)}</span>
-      <span>Legacy estimate {formatUsd(qualified.estimatedLegacy)}</span>
+      <span>Recorded as settled {formatSpend(qualified.settled)}</span>
+      <span>Pending {formatSpend(qualified.pending)}</span>
+      <span>Legacy estimate {formatSpend(qualified.estimatedLegacy)}</span>
     </div>}
   </div>
 );
@@ -216,7 +226,7 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
         title='View spend analytics; server totals can include pending and estimated costs'
       >
         <span className='spend-pill-value'>
-          {lastSyncAt ? `$${stats.today.toFixed(2)}` : '—'}
+          {lastSyncAt ? formatSpend(stats.today, true) : '—'}
         </span>
         <span className='spend-pill-label'>Today</span>
         <span
@@ -238,7 +248,7 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
             </div>
             <button type='button' className='popover-close' aria-label='Close spend analytics' onClick={close}>×</button>
           </div>
-          <p className='spend-qualification-note'>Server totals include pending and estimated costs where present. {qualifiedStats ? 'Older recorded costs may include estimates; records may be incomplete or briefly out of sync.' : 'Confirmed spending is not separated in this view.'}</p>
+          <p className='spend-qualification-note'>Server totals include pending and estimated costs where present. {qualifiedStats ? 'Totals include settled memory processing. Message counts and CSV exports cover chats only.' : 'Confirmed spending is not separated in this view.'}</p>
 
           <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.85rem' }}>
             <button
@@ -295,7 +305,7 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
               <div className='spend-last'>
                 <div className="last-msg-row">
                   <span className="label">Last message</span>
-                  <span className="value">{lastSyncAt ? formatUsd(stats.lastMessageCost) : '—'}</span>
+                  <span className="value">{lastSyncAt ? formatSpend(stats.lastMessageCost) : '—'}</span>
                 </div>
                 <div className="msg-count-row">
                   <span className="label">Total messages</span>
