@@ -9,7 +9,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 import { ByokConfigError, decryptKey, encryptKey } from '../_shared/byok_crypto.ts';
 import { discoverProviderInventory } from '../_shared/provider_discovery.ts';
 import { loadModelsDevMetadata } from '../_shared/models_dev_metadata.ts';
-import { isCurrentInventory, isCurrentRouteTariff, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
+import { isCurrentInventory, isCurrentRouteTariff, isTextEmbeddingRoute, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
 import { inferenceProviderEnabled, qualificationProviderBase } from '../_shared/provider_endpoint.ts';
 import type { InferenceProviderId } from '../_shared/serving_routes.ts';
 import {
@@ -291,7 +291,8 @@ export function buildProviderStates(
     const row = rows.get(id);
     if (id === 'brave' || !usable(row) || !inferenceProviderEnabled(id, getEnv)) return [];
     const restricted = row.inventory.restrictedRouteIds ?? [];
-    return row.inventory.routes.filter((route) => !restricted.includes(route.id) && isCurrentRouteTariff(route.tariff, now));
+    return row.inventory.routes.filter((route) => !restricted.includes(route.id) &&
+      !isTextEmbeddingRoute(route) && isCurrentRouteTariff(route.tariff, now));
   });
   const selectedDefault = defaultProvider && routes.some((route) => route.provider === defaultProvider) ? defaultProvider : null;
 

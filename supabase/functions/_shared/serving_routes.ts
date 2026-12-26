@@ -44,6 +44,13 @@ export function servingRouteId(provider: InferenceProviderId, upstreamId: string
   return `${provider}:${upstreamId}`;
 }
 
+// Catalogs can label embedding dimensions as text output tokens. Check both
+// names so aliases and previously verified snapshots cannot enter chat.
+const TEXT_EMBEDDING = /(?:^|[/:])\s*(?:text|qwen3)-embedding-/i;
+export function isTextEmbeddingRoute(route: Pick<ServingRoute, 'upstreamId' | 'canonicalId'>): boolean {
+  return TEXT_EMBEDDING.test(route.upstreamId) || TEXT_EMBEDDING.test(route.canonicalId);
+}
+
 export type InventoryStatus = 'verified' | 'unverified' | 'unavailable' | 'invalid_revoked' | 'restricted';
 
 /** Snapshot fields stored beside the encrypted key and returned through the scoped configuration RPC. */
