@@ -54,6 +54,8 @@ const AuthenticatedApp = React.lazy(() =>
   })),
 );
 
+const DemoWorkspace = React.lazy(() => import("./components/DemoWorkspace"));
+
 function isPublicResumeRoute(): boolean {
   return window.location.pathname === '/demo' || window.location.pathname === '/about';
 }
@@ -93,6 +95,9 @@ function App() {
   useViewportHeight();
 
   if (isPublicResumeRoute()) {
+    if (window.location.pathname === "/demo") {
+      return <StartupErrorBoundary><Suspense fallback={<StartupLoadingFallback />}><DemoWorkspace /></Suspense></StartupErrorBoundary>;
+    }
     return <ResumeDemo />;
   }
 

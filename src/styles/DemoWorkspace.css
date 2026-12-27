@@ -1,0 +1,13 @@
+.scripted-workspace.px-shell > main.chat-container { grid-column: 1 / -1 !important; }
+.scripted-workspace .composer-model-bar select { max-width:100%; padding:6px; border:0; background:var(--color-surface); color:var(--color-text); font:inherit; font-size:.875rem; font-weight:600; }
+.scripted-workspace .input-wrapper small { padding-inline:8px; color:var(--color-text-dim); }
+.scripted-workspace a { color:var(--color-primary); }
+.scripted-workspace .message-text { overflow-wrap:anywhere; white-space:pre-wrap; }
+.scripted-workspace .chat-messages { overflow-y:auto; }
+.scripted-workspace .composer-tool-row button { font-size:22px; }
+.scripted-workspace .demo-panel { position:absolute; top:var(--px-bar); right:8px; z-index:100; padding:14px; background:var(--color-surface); border:1px solid var(--color-border); border-radius:16px; box-shadow:0 8px 24px #0002; width:min(310px,95%); max-height:75%; overflow:auto; display:grid; gap:8px; }
+.scripted-workspace .demo-panel :is(button,a) { background:transparent; color:var(--color-text); font:inherit; border:0; text-align:left; cursor:pointer; padding:8px; min-height:44px; }
+.scripted-workspace .demo-panel button:hover { background:var(--color-surface-hover); }
+.scripted-workspace :focus-visible { outline:3px solid var(--color-focus); outline-offset:2px; }
+.scripted-workspace .spend-pill { display:inline-flex; align-items:center; gap:8px; font-family:monospace; }
+.scripted-workspace .spend-pill-label { text-transform:uppercase; letter-spacing:.06em; font-size:.65rem; }

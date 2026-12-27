@@ -279,7 +279,7 @@ describe('CostEstimator pricing freshness', () => {
     expect(container.querySelector('.cost-estimator-rows')).toBeNull();
   });
 
-  it('distinguishes an unrecognized reported model from an omitted model', () => {
+  it('distinguishes a reported model outside the catalog from an omitted model', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -294,7 +294,7 @@ describe('CostEstimator pricing freshness', () => {
       finalCostUsd={null}
     />));
 
-    expect(container.textContent).toContain('unrecognized model new-model-from-router');
+    expect(container.textContent).toContain('reported model new-model-from-router');
     expect(container.textContent).not.toContain('router did not report');
     expect(container.querySelector('.cost-estimator-rows')).toBeNull();
   });
