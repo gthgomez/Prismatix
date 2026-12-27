@@ -616,9 +616,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
             {message.transcriptSaved === false && (
               <div className='transcript-unsaved-notice' role='alert'>
                 {message.comparisonResults?.modelA.transcriptSaved && message.comparisonResults.modelB.transcriptSaved
-                  ? 'Both replies were saved individually. The side-by-side comparison may not reopen after reload.'
+                  ? 'Both replies were saved individually. The side-by-side view could not be saved or confirmed.'
                   : message.comparisonResults
-                    ? 'Saving both replies could not be confirmed. Copy any replies you need before leaving. Sending again may create a new paid request.'
+                    ? 'One or both replies could not be saved or confirmed. Copy any replies you need before leaving. Sending again may create a new paid request.'
                     : 'This response could not be saved, or its save could not be confirmed. Copy or select it before leaving. Sending again may create a new paid request.'}
               </div>
             )}
