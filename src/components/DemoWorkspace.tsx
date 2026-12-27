@@ -48,7 +48,7 @@ function ScriptedCompare({ reply }: { reply: string }) {
   </div>;
 }
 
-export default function DemoWorkspace() {
+export default function DemoWorkspace({ site = '', mark = '/prismatix-arctic-mark.svg' }: { site?: string; mark?: string }) {
   const [mode, setMode] = useState<Mode>('Chat');
   const [draft, setDraft] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -107,7 +107,7 @@ export default function DemoWorkspace() {
       {panel === 'cost' && <p>Demo spend is $0.00. No tokens are billed.</p>}
       {panel === 'voice' && <p>Voice input is available in the live app. This demo never accesses your microphone.</p>}
       {panel === 'account' && <strong>Demo account</strong>}
-      <a href="/about">About Prismatix</a><a href="/">Open live app</a>
+      <a href={site + '/about'}>About Prismatix</a><a href={site + '/'}>Open live app</a>
     </aside>}
     <main className={'chat-container' + (turns.length ? '' : ' is-empty')}>
       <section className="chat-messages" aria-label="Conversation">
@@ -117,7 +117,7 @@ export default function DemoWorkspace() {
               onClick={() => choose(i === 0 ? samples[0] : i === 1 ? samples[2] : samples[3])}>
               <span className="arctic-mode-icon" aria-hidden="true">{icons[i]}</span>{m}</button>)}
           </div>
-          <img className="arctic-hero-mark" src="/prismatix-arctic-mark.svg" alt="" />
+          <img className="arctic-hero-mark" src={mark} alt="" />
           <h2 className="empty-state-hero-title">What can I help you with?</h2>
           <p>Choose a model or let Prismatix pick one for you.</p>
           <div className="empty-state-capabilities">{samples.map((s,i) => <button key={s.title} className="capability-card" onClick={() => choose(s)}>
@@ -142,7 +142,7 @@ export default function DemoWorkspace() {
               </svg></button>
           <button className="send-button" aria-label="Send message" onClick={send} disabled={!draft.trim()}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 2 11 13M22 2 15 22 11 13 2 9Z"/></svg></button>
         </div>
-        <small>Scripted demo · No live requests · <a href="/">Open live app</a></small>
+        <small>Scripted demo · No live requests · <a href={site + '/'}>Open live app</a></small>
       </div></div>
     </main>
   </div>;
