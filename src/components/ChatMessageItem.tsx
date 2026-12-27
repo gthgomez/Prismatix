@@ -16,6 +16,7 @@ import { chatMessageItemRenderLog } from './chatMessageItemRenderLog';
 
 export interface ChatMessageItemProps {
   message: Message;
+  reportedName?: string;
   index: number;
   isStreaming: boolean;
   isWaitingFirstToken: boolean;
@@ -34,6 +35,7 @@ export interface ChatMessageItemProps {
 
 export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
   message,
+  reportedName,
   index,
   isStreaming,
   isWaitingFirstToken,
@@ -50,14 +52,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
   onOpenArtifact,
 }) => {
   if (import.meta.env.MODE === 'test') chatMessageItemRenderLog.push(index);
-  const modelPillMeta = message.model
-    ? assistantModelPillDisplay(message)
-    : message.reportedModel
-    ? {
-        label: `Unrecognized model: ${message.reportedModel}`,
-        title: 'The router reported this model id, but it is not in the current catalog. No catalog price is applied.',
-      }
-    : null;
+  const modelPillMeta = assistantModelPillDisplay(message, reportedName);
   const isStreamingAssistant = isStreaming && message.role === 'assistant';
   const textContent = extractTextContent(message.content);
 
@@ -159,16 +154,16 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
           <span className='message-role'>
             {message.role === 'user' ? 'You' : 'Assistant'}
           </span>
-          {(message.model || message.reportedModel) && (
+          {modelPillMeta.label && (
             <div className='message-metadata-container'>
               <button
                 type='button'
                 className={`message-model-pill ${isMetadataExpanded ? 'expanded' : ''}`}
                 aria-expanded={isMetadataExpanded}
                 onClick={() => onToggleMetadata(index)}
-                title={modelPillMeta?.title}
+                title={modelPillMeta.title}
               >
-                <span className='pill-text'>{modelPillMeta?.label}</span>
+                <span className='pill-text'>{modelPillMeta.label}</span>
                 <span className='info-icon'>
                   <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='3'>
                     <circle cx='12' cy='12' r='10' />
@@ -620,7 +615,11 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
             {message.transcriptSaved === false && (
               <div className='transcript-unsaved-notice' role='alert'>
-                This response could not be saved, or its save could not be confirmed. Copy or select it before leaving; sending again may create a new paid request.
+                {message.comparisonResults?.modelA.transcriptSaved && message.comparisonResults.modelB.transcriptSaved
+                  ? 'Both replies were saved individually. The side-by-side view could not be saved or confirmed.'
+                  : message.comparisonResults
+                    ? 'One or both replies could not be saved or confirmed. Copy any replies you need before leaving. Sending again may create a new paid request.'
+                    : 'This response could not be saved, or its save could not be confirmed. Copy or select it before leaving. Sending again may create a new paid request.'}
               </div>
             )}
             {copyFallback !== null && (

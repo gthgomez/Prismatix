@@ -277,7 +277,7 @@ test('a stuck v1 tab recovers on user reload without refreshing a healthy v1 tab
     })).toBe(false);
 
     await page.goto(`${origin}/demo`);
-    await expect(page.getByText('Dynamic Multi-Model Routing')).toBeVisible();
+    await expect(page.getByText('Scripted demo')).toBeVisible();
     await context.setOffline(true);
     await page.goto(`${origin}/about`);
     await expect(page.getByText('Dynamic Multi-Model Routing')).toBeVisible();

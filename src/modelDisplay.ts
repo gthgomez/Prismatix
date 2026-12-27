@@ -1,11 +1,43 @@
+import type { ServingRoute } from '../supabase/functions/_shared/serving_routes';
 import { MODEL_CATALOG } from './modelCatalog';
 import type { Message, RouteExplanation, RouterModel } from './types';
 
+type ModelIdentity = Pick<Message, 'provider' | 'model' | 'modelId' | 'reportedModel'>;
+type DisplayRoute = Pick<ServingRoute, 'provider' | 'upstreamId' | 'canonicalId' | 'id' | 'name'>;
+
+// A connected account can offer models outside the bundled pricing catalog.
+// Resolve display identity only. Never infer prices or routing eligibility.
+export function reportedModelName(msg: ModelIdentity, routes: readonly DisplayRoute[]): string | undefined {
+  if (msg.model) return undefined;
+  const id = msg.reportedModel || msg.modelId;
+  if (!id) return undefined;
+  const route = routes.find(candidate =>
+    candidate.provider === msg.provider &&
+    (candidate.upstreamId === id || candidate.id === id ||
+      (candidate.canonicalId === id && candidate.upstreamId === msg.modelId))
+  );
+  const name = route?.name.trim();
+  if (name && name !== id && name !== route?.upstreamId) return name;
+  // Saved answers can outlive an account connection. Keep the full version.
+  if (msg.provider === 'openai' && /^gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*$/i.test(id)) {
+    return id.replace(/^gpt-/i, 'GPT-').replace(/-([a-z])/gi, (_, first: string) => ' ' + first.toUpperCase());
+  }
+  return route?.upstreamId;
+}
+
 /** Compact label for the assistant message model pill; full detail in title / popover. */
 export function assistantModelPillDisplay(
-  msg: Pick<Message, 'model' | 'modelId'>,
+  msg: ModelIdentity,
+  reportedName?: string,
 ): { label: string; title: string } {
-  if (!msg.model) return { label: '', title: '' };
+  if (!msg.model) {
+    const id = msg.reportedModel || msg.modelId;
+    if (!id) return { label: '', title: '' };
+    return {
+      label: reportedName || `Unrecognized model: ${id}`,
+      title: `Server model ID: ${id}. No local catalog price is applied.`,
+    };
+  }
   const cat = MODEL_CATALOG[msg.model as RouterModel];
   const label = cat?.shortName ?? (msg.modelId || msg.model);
   const titleParts: string[] = [];

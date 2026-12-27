@@ -20,6 +20,7 @@ export interface MemoryStatus {
 export async function memoryRequest<T>(
   action: string,
   args: Record<string, unknown> = {},
+  signal?: AbortSignal,
 ): Promise<T> {
   const { data, error } = await supabase.auth.getSession();
   if (error || !data.session) throw new Error("Sign in to manage memory.");
@@ -32,7 +33,7 @@ export async function memoryRequest<T>(
       ...(CONFIG.SUPABASE_ANON_KEY ? { apikey: CONFIG.SUPABASE_ANON_KEY } : {}),
     },
     body: JSON.stringify({ action, ...args }),
-    signal: AbortSignal.timeout(15_000),
+    signal: signal ?? AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
     throw new Error("Memory could not be updated. Please try again.");

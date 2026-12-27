@@ -157,7 +157,7 @@ export const CostEstimator: React.FC<CostEstimatorProps> = ({
               ? model
                 ? `Pricing for ${model} is unverified or out of date.`
                 : reportedModel
-                  ? `Pricing for the unrecognized model ${reportedModel} is unavailable in this client.`
+                  ? `Pricing for the reported model ${reportedModel} is unavailable in this client.`
                   : 'The router did not report the model.'
               : 'A client token breakdown is unavailable for this turn.'}{' '}
             A detailed estimate is unavailable.

@@ -139,6 +139,7 @@ import type {
   RouterModel,
   RoutingProfile,
 } from '../types';
+import { assistantModelPillDisplay, reportedModelName } from '../modelDisplay';
 import { MODEL_ORDER, getCatalogEntry, isKnownModel } from '../modelCatalog';
 import { useProviderPlugins, type ProviderPlugins } from '../hooks/useProviderPlugins';
 import { useModelPickerPreferences } from '../hooks/useModelPickerPreferences';
@@ -146,6 +147,8 @@ import { ProviderSettings } from './ProviderSettings';
 import { MemorySettings } from './MemorySettings';
 import { FirstRunSetupCard } from './FirstRunSetupCard';
 import { reconcileFirstRunOutcome, type FirstRunOutcome } from './firstRunOutcome';
+import { runCompareLeg, waitForCompareMemory } from '../services/compareAdmission';
+import { memoryRequest, type MemoryStatus } from '../services/memory';
 import { parseCompareGroup } from '../services/compareGroups';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { ProjectModal } from './ProjectModal';
@@ -2243,15 +2246,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         const recoveryA = createResponseCheckpoint(requestUserId, { id: `compare-${recoveryGroupId}-a`, conversationId: sendConversationId, model: comparisonModelA });
         const recoveryB = createResponseCheckpoint(requestUserId, { id: `compare-${recoveryGroupId}-b`, conversationId: sendConversationId, model: comparisonModelB });
         const checkpointCompareOnPageHide = () => { recoveryA.flush(); recoveryB.flush(); };
-        const captureCompareResult = async (
-          request: ReturnType<typeof askPrismatixSync>,
-          checkpoint: ReturnType<typeof createResponseCheckpoint>,
-        ) => {
-          const value = await request;
-          if (value?.receipt?.transcript?.saved === true) checkpoint.clear();
-          else checkpoint.flush();
-          return value;
-        };
         setIsStreaming(true);
         setIsWaitingFirstToken(false);
         const placeholderMsg: Message = {
@@ -2270,35 +2264,62 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         type SettledCompareResult = PromiseSettledResult<Awaited<ReturnType<typeof askPrismatixSync>>>;
         let compareResults: [SettledCompareResult, SettledCompareResult];
         try {
+          const showProgress = (side: 'modelA' | 'modelB', content: string) => {
+            if (!requestStillCurrent() || abortController.signal.aborted) return;
+            setMessages(prev => prev.map((message, i) => {
+              const pair = message.comparisonResults;
+              if (i !== prev.length - 1 || message.timestamp !== placeholderMsg.timestamp || !pair) return message;
+              return { ...message, comparisonResults: { ...pair, [side]: { ...pair[side], content } } };
+            }));
+          };
           const runComparisonRoute = async (
+            side: 'modelA' | 'modelB',
             routeId: string,
             checkpoint: ReturnType<typeof createResponseCheckpoint>,
+            waitForMemory = false,
           ): Promise<SettledCompareResult> => {
-            if (abortController.signal.aborted) {
-              return { status: 'rejected', reason: abortController.signal.reason };
-            }
+            const { signal } = abortController;
             try {
-              const value = await captureCompareResult(askPrismatixSync(
-                queryWithContext,
-                historyForRequest,
-                attachmentsToProcess,
-                routeId,
-                geminiFlashThinkingLevel,
-                compareRequestOptions,
-                routingProfile,
-                maxSpendCap === null ? undefined : maxSpendCap / 2,
-                abortController.signal,
-                requestScope,
-                (content) => checkpoint.update(content),
-              ), checkpoint);
+              if (waitForMemory && requestStillCurrent()) {
+                await waitForCompareMemory(
+                  bounded => memoryRequest<MemoryStatus>('status', {}, bounded),
+                  signal,
+                  () => showProgress(side, 'Waiting for background memory processing to finish…'),
+                );
+              }
+              const value = await runCompareLeg(async () => {
+                if (!requestStillCurrent()) throw new DOMException('Conversation changed', 'AbortError');
+                showProgress(side, 'Evaluating prompt...');
+                return askPrismatixSync(
+                  queryWithContext,
+                  historyForRequest,
+                  attachmentsToProcess,
+                  routeId,
+                  geminiFlashThinkingLevel,
+                  compareRequestOptions,
+                  routingProfile,
+                  maxSpendCap === null ? undefined : maxSpendCap / 2,
+                  signal,
+                  requestScope,
+                  (content) => checkpoint.update(content),
+                );
+              }, signal, seconds => showProgress(side,
+                `Account busy. Retrying this model once in ${seconds} seconds. Press Stop to cancel.`));
+              if (value?.receipt?.transcript?.saved === true) checkpoint.clear();
+              else checkpoint.flush();
               return { status: 'fulfilled', value };
             } catch (reason) {
               return { status: 'rejected', reason };
             }
           };
-          // Each execution settles and releases its account lease before the next starts.
-          const first = await runComparisonRoute(comparisonModelA, recoveryA);
-          const second = await runComparisonRoute(comparisonModelB, recoveryB);
+          // A saved turn can start a memory worker on the same account lease.
+          // Keep A visible and do not redispatch it while B waits for admission.
+          const first = await runComparisonRoute('modelA', comparisonModelA, recoveryA);
+          const answer = first.status === 'fulfilled' ? first.value : null;
+          showProgress('modelA', answer?.content ||
+            (first.status === 'rejected' ? describeStreamError(first.reason) : 'No response was received.'));
+          const second = await runComparisonRoute('modelB', comparisonModelB, recoveryB,
+            answer?.receipt?.transcript?.saved === true);
           compareResults = [first, second];
         } finally {
           checkpointCompareOnPageHide();
@@ -2329,7 +2350,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             ?? (result.status === 'rejected' ? (result.reason as { executionId?: string } | undefined)?.executionId : undefined);
           if (cost !== undefined) {
             recordCost({
-              model: value?.model ?? (value?.reportedModel ? `Unrecognized model (${value.reportedModel})` : 'Unreported model'),
+              model: value?.model ?? value?.reportedModel ?? value?.modelId ?? 'Unreported model',
               cost,
               costStatus,
               conversationId: sendConversationId,
@@ -2340,7 +2361,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               model: requestedModel.includes(':')
                 ? requestedModel
                 : value
-                  ? value.model ?? (value.reportedModel ? `Unrecognized model (${value.reportedModel})` : 'Unreported model')
+                  ? value.model ?? value.reportedModel ?? value.modelId ?? 'Unreported model'
                   : requestedModel,
             content: value?.content || (stopped ? 'Generation stopped before a response arrived.'
               : result.status === 'rejected' ? describeStreamError(result.reason) : 'No response was received.'),
@@ -2372,7 +2393,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             const childIds = group ? new Set([group.modelA.executionId, group.modelB.executionId]) : null;
             if (group?.conversationId === sendConversationId && childIds?.has(executionIdA) && childIds.has(executionIdB)) {
               persistedId = group.id;
-              comparisonSaved = Boolean(group.modelA.assistantMessageId || group.modelB.assistantMessageId);
+              comparisonSaved = Boolean(group.modelA.transcriptSaved && group.modelB.transcriptSaved);
               comparisonResultsData = {
                 modelA: { ...group.modelA, content: group.modelA.transcriptSaved ? group.modelA.content : group.modelA.executionId === executionIdA ? contentA : contentB },
                 modelB: { ...group.modelB, content: group.modelB.transcriptSaved ? group.modelB.content : group.modelB.executionId === executionIdA ? contentA : contentB },
@@ -2461,7 +2482,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         executionId,
         clientRequestId,
       } = result;
-      const responseModelLabel = model ?? (reportedModel ? `Unrecognized model (${reportedModel})` : 'Unreported model');
+      const responseModelLabel = model ?? reportedModel ?? modelId ?? 'Unreported model';
 
       executionIdRef.current = executionId;
       if (result.memoryHits !== undefined) setLastRecall({ conversationId: sendConversationId, hits: result.memoryHits });
@@ -2488,7 +2509,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         setCurrentModel(model);
       }
       setCostModel(model ?? null);
-      setReportedCostModel(model ? undefined : reportedModel);
+      setReportedCostModel(model ? undefined : reportedModel ?? modelId);
       setRouterPricingVersion(costPricingVersion ?? undefined);
       setRouterEstimateUsd(costEstimateUsd);
 
@@ -3973,6 +3994,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                   <ChatMessageItem
                     key={msg.id ?? `${selectedConversationId ?? "draft"}:${msg.timestamp}:${idx}`}
                     message={msg}
+                    reportedName={reportedModelName(msg, providerPlugins.routes)}
                     index={idx}
                     isStreaming={isStreaming && isLast}
                     isWaitingFirstToken={isWaitingFirstToken && isLast}
@@ -4313,7 +4335,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             ? 'Two selected models'
             : manualModelOverride ? selectedServingRoute?.name ?? getCatalogEntry(manualModelOverride).shortName : 'Auto-select'}</p>
           {workspaceMode === 'chat' && lastAnswer && (
-            <small>Last response · {lastAnswer.provider ? lastAnswer.provider + ' / ' : ''}{lastAnswer.model ?? 'Model not reported'}</small>
+            <small>Last response · {lastAnswer.provider ? lastAnswer.provider + ' / ' : ''}{assistantModelPillDisplay(lastAnswer, reportedModelName(lastAnswer, providerPlugins.routes)).label || 'Model not reported'}</small>
           )}
           {workspaceMode === 'compare' && <small>A · {servingRouteFor(comparisonModelA, providerPlugins.routes)?.name ?? getCatalogEntry(comparisonModelA).shortName}<br />B · {servingRouteFor(comparisonModelB, providerPlugins.routes)?.name ?? getCatalogEntry(comparisonModelB).shortName}</small>}
         </section>

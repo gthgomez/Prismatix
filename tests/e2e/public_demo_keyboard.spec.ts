@@ -8,7 +8,7 @@ async function waitForPageFonts(page: Page) {
 
 async function assertKeyboardTabReveal(page: Page, width: number) {
   await page.setViewportSize({ width, height: 851 });
-  await page.goto('/demo');
+  await page.goto('/about');
   const tablist = page.getByRole('tablist', { name: 'Demo scenarios' });
   const tabs = tablist.getByRole('tab');
   await expect(tabs).toHaveCount(3);
@@ -137,7 +137,7 @@ test('reduced-motion public demo keeps keyboard-selected tabs visible', async ({
 
 test('a late font metric change re-reveals the focused demo tab', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 851 });
-  await page.goto('/demo');
+  await page.goto('/about');
   const tabs = page.getByRole('tablist', { name: 'Demo scenarios' }).getByRole('tab');
   await waitForPageFonts(page);
   await page.addStyleTag({
@@ -177,7 +177,7 @@ test('a late font metric change re-reveals the focused demo tab', async ({ page 
 
 test('393px public demo reveals the last tab after two ArrowRight presses', async ({ page }) => {
   await page.setViewportSize({ width: 393, height: 851 });
-  await page.goto('/demo');
+  await page.goto('/about');
   const tabs = page.getByRole('tablist', { name: 'Demo scenarios' }).getByRole('tab');
   await expect(tabs).toHaveCount(3);
   await waitForPageFonts(page);

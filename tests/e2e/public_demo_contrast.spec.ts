@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 test('public demo describes provider routes and saved keys without unsupported security claims', async ({ page }) => {
-  await page.goto('/demo');
+  await page.goto('/about');
   const routing = page.locator('.feature-subcard').filter({ hasText: 'Dynamic Multi-Model Routing' });
   await expect(routing).toContainText('OpenRouter or enabled direct providers');
   const credentials = page.locator('.feature-subcard').filter({ hasText: 'Encrypted Provider Keys' });
@@ -13,7 +13,7 @@ test('public demo describes provider routes and saved keys without unsupported s
 });
 
 test('public demo text stays readable on its dark panels in both themes', async ({ page }, testInfo) => {
-  await page.goto('/demo');
+  await page.goto('/about');
   const skip = page.getByRole('button', { name: 'Show full response', exact: true });
   if (await skip.isEnabled()) await skip.click();
 
@@ -95,7 +95,7 @@ test('public demo text stays readable on its dark panels in both themes', async 
 
 test('public demo code is readable and keyboard-scrollable on a phone', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/demo');
+  await page.goto('/about');
   const skip = page.getByRole('button', { name: 'Show full response', exact: true });
   if (await skip.isEnabled()) await skip.click();
   const code = page.locator('.demo-formatted-output .code-block-pre');

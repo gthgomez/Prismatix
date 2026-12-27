@@ -1491,3 +1491,30 @@ test('saved chat keeps Routing details reachable at wide desktop sizes', async (
     await expect(page.locator('.arctic-routing-panel')).toBeHidden();
   }
 });
+
+test('Compare retries only the rejected second route after a busy lease', async ({ page }) => {
+  await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
+  const routes: string[] = [];
+  await page.route('**/functions/v1/router*', async route => {
+    routes.push(route.request().postDataJSON().modelOverride);
+    if (routes.length === 2) {
+      await route.fulfill({ status: 429, json: { code: 'active_limit', retry_after: 1 } });
+      return;
+    }
+    await route.fulfill(successfulStream('Success ' + routes.length, 'compare-admit-' + routes.length));
+  });
+  await signInAsMockUser(page);
+  await page.getByRole('button', { name: 'Compare', exact: true }).click();
+  await selectMockCompareRoutes(page);
+  const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
+  await composer.fill('Compare without resending A');
+  await composer.press('Enter');
+  await expect(page.getByText('Success 1', { exact: true })).toBeVisible();
+  await expect(page.getByText("Success 3", { exact: true })).toBeAttached({ timeout: 10000 });
+  const showB = page.getByRole("button", { name: "Show model B" });
+  if (await showB.isVisible()) await showB.click();
+  await expect(page.getByText('Success 3', { exact: true })).toBeVisible({ timeout: 10000 });
+  expect(routes).toHaveLength(3);
+  expect(routes[1]).not.toEqual(routes[0]);
+  expect(routes[2]).toEqual(routes[1]);
+});

@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 
 /**
- * Public /demo focus acceptance.
+ * Public /about focus acceptance.
  *
  * Drives the real rendered route with the keyboard, blocks every non-loopback
  * request, and checks forced-colors focus paint, default-color non-regression,
@@ -267,7 +267,7 @@ function expectLoopbackOnly(guard: NetworkGuard): void {
 async function openPublicDemo(page: Page, forcedColors: 'active' | 'none'): Promise<NetworkGuard> {
   await page.emulateMedia({ forcedColors });
   const guard = await installNetworkGuard(page);
-  await page.goto('/demo', { waitUntil: 'domcontentloaded' });
+  await page.goto('/about', { waitUntil: 'domcontentloaded' });
 
   await expect(page.locator('main.resume-demo-shell')).toBeVisible();
   await expect(
