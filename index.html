@@ -63,7 +63,10 @@
         z-index: 10000;
         inset: 0;
         display: grid;
-        place-content: center;
+        place-content: safe center;
+        overflow: auto;
+        overflow-wrap: anywhere;
+        scroll-padding: 10px;
         gap: 12px;
         padding: 24px;
         box-sizing: border-box;
@@ -77,6 +80,8 @@
       .startup-recovery p { max-width: 30rem; margin: 0; color: var(--color-text-dim, #3f5274); }
       .startup-recovery button {
         justify-self: center;
+        max-width: 100%;
+        white-space: normal;
         min-height: 44px;
         padding: 0 18px;
         border: 1px solid var(--color-primary, #06758a);

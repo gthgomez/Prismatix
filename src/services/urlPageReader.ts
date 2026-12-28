@@ -189,14 +189,14 @@ export function extractCleanTextFromHtml(html: string): { title: string; descrip
 
 /**
  * Ingests and parses a web page securely.
- * Prefers the server-side edge function with SSRF filtering and streaming caps;
- * falls back to direct client fetch when a custom fetchFn is provided (e.g. tests)
- * or if the edge function is unreachable.
+ * Requires the server-side edge function for production requests. Only a
+ * caller-supplied test transport uses the standalone extraction path.
  */
 export async function fetchAndParseUrl(
   url: string,
   fetchFn: typeof fetch = fetch,
   client: any = supabase,
+  signal?: AbortSignal,
 ): Promise<{ success: boolean; data?: ParsedUrlContent; error?: string }> {
   const check = validateUrlForSsrf(url);
   if (!check.valid) {
@@ -215,16 +215,22 @@ export async function fetchAndParseUrl(
     try {
       const { data, error } = await client.functions.invoke('page-reader', {
         body: { url },
+        signal,
       });
       if (error) {
-        return { success: false, error: error.message || 'Page reader service encountered an error' };
+        return { success: false, error: typeof error.message === 'string' ? error.message : 'Page reader service encountered an error' };
       }
-      if (!data?.success || !data?.data) {
-        return { success: false, error: data?.error || 'Page reader returned empty or invalid data' };
+      const page = data?.data;
+      if (data?.success !== true || !page ||
+          typeof page.url !== 'string' || !validateUrlForSsrf(page.url).valid ||
+          typeof page.title !== 'string' || typeof page.textContent !== 'string' || !page.textContent.trim() ||
+          (page.description != null && typeof page.description !== 'string')) {
+        return { success: false, error: typeof data?.error === 'string' ? data.error : 'Page reader returned empty or invalid data' };
       }
+      const charCount = page.textContent.length;
       return {
         success: true,
-        data: data.data,
+        data: { ...page, charCount, estimatedTokens: Math.ceil(charCount / 4) },
       };
     } catch (err: any) {
       return {

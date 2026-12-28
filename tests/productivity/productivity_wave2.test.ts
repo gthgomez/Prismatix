@@ -16,6 +16,8 @@ import {
   setLocalPreferences,
   clearLocalPreferences,
   saveServerPreferences,
+  fetchServerPreferences,
+  getScopedStorageKey,
   syncPreferences,
   DEFAULT_PREFERENCES,
 } from '../../src/services/userPreferencesService';
@@ -287,7 +289,7 @@ describe('F18: Chat Archiving and Tagging', () => {
             return {
               eq: (_col: string, val: string) => {
                 targetId = val;
-                return Promise.resolve({ error: null });
+                return { select: () => ({ maybeSingle: () => Promise.resolve({ data: { id: val }, error: null }) }) };
               },
             };
           },
@@ -295,11 +297,11 @@ describe('F18: Chat Archiving and Tagging', () => {
       },
     };
 
-    await archiveConversation(mockClient, 'conv-test-1', true);
+    expect(await archiveConversation(mockClient, 'conv-test-1', true)).toBe(true);
     expect(targetId).toBe('conv-test-1');
     expect(updatePayload).toEqual({ archived: true });
 
-    await archiveConversation(mockClient, 'conv-test-1', false);
+    expect(await archiveConversation(mockClient, 'conv-test-1', false)).toBe(true);
     expect(updatePayload).toEqual({ archived: false });
   });
 
@@ -311,18 +313,33 @@ describe('F18: Chat Archiving and Tagging', () => {
         update: (payload: any) => {
           updatePayload = payload;
           return {
-            eq: () => Promise.resolve({ error: null }),
+            eq: (_column: string, id: string) => ({
+              select: () => ({ maybeSingle: () => Promise.resolve({ data: { id }, error: null }) }),
+            }),
           };
         },
       }),
     };
 
-    await setConversationTags(mockClient, 'conv-test-2', [' research ', 'AI ', 'research']);
+    expect(await setConversationTags(mockClient, 'conv-test-2', [' research ', 'AI ', 'research'])).toBe(true);
     expect(updatePayload).toEqual({ tags: ['research', 'AI'] });
   });
 });
 
 describe('F19: Reusable Prompt Library with Variable Substitution', () => {
+  it('uses only supplied fields, including prototype-like names', () => {
+    expect(substituteVariables('{{constructor}}[{{toString}}]{{__proto__}}', {})).toBe('[]');
+    expect(substituteVariables('{{__proto__}}', Object.fromEntries([['__proto__', 'value']]))).toBe('value');
+  });
+
+  it('refuses to copy a new template into a different signed-in account', async () => {
+    const from = vi.fn();
+    const client = { from, auth: { getUser: async () => ({ data: { user: { id: 'B' } } }) } };
+    const result = await createPromptTemplate(client as never, { title: 'A', template: 'Original' }, 'A');
+    expect(result.success).toBe(false);
+    expect(from).not.toHaveBeenCalled();
+  });
+
   it('extracts unique variable placeholders from template text', () => {
     const text = 'Translate {{text}} into {{language}}. Ensure {{text}} is preserved.';
     const vars = extractTemplateVariables(text);
@@ -443,6 +460,24 @@ describe('F20: User Preference Synchronization', () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
+
+  it.each(['not-a-number', -1, '0.05', false, [], { cap: 0.5 }])(
+    'fails closed and remains usable for malformed stored caps %j', async (value) => {
+      const record = { maxSpendCap: value };
+      window.localStorage.setItem(getScopedStorageKey('user-A'), JSON.stringify(record));
+      expect(getLocalPreferences('user-A').maxSpendCap).toBe(0);
+      expect(getLocalPreferences('user-B').maxSpendCap).toBeNull();
+      const client = {
+        auth: { getUser: async () => ({ data: { user: { id: 'user-B' } } }) },
+        from: () => ({ select: () => ({ eq: () => ({
+          maybeSingle: async () => ({ data: { preferences: record, updated_at: '2026-02-01T00:00:00Z' } }),
+        }) }) }),
+      };
+      const remote = await fetchServerPreferences(client as unknown as Parameters<typeof fetchServerPreferences>[0], 'user-B');
+      expect(remote?.maxSpendCap).toBe(0);
+      expect(getLocalPreferences('user-B').maxSpendCap).toBe(0);
+    },
+  );
 
   it('scopes localStorage preferences by user ID to prevent cross-account leakage', () => {
     const prefsA = { ...DEFAULT_PREFERENCES, routingProfile: 'economy' as const };

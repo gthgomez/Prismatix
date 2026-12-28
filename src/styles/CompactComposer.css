@@ -1,9 +1,19 @@
+.compact-composer .workflow-cost-notice {
+  font-size: .8125rem;
+  line-height: 1.35;
+  color: var(--color-text-dim);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
 /* The draft and the action row share a height budget, even while the
    virtual keyboard shrinks the visible viewport. */
 .arctic-new-chat .chat-container:not(.provider-setup-blocked) .compact-composer {
   --composer-vh: var(--px-height, 100dvh);
   padding: 0 max(10px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
-  max-height: 55%;
+  /* Keep one draft line and a wrapped model button together at large text.
+     The surrounding chat column can still scroll to the whole composer. */
+  max-height: min(100%, max(55%, calc(3.75rem + 40px)));
   overflow-y: auto;
 }
 .arctic-new-chat .compact-composer .input-wrapper {
@@ -27,12 +37,13 @@
   padding: 6px 8px;
   font-size: 1rem;
   line-height: 1.5rem;
-  min-height: 36px;
-  max-height: max(36px, calc(var(--composer-vh) * 0.3 - 58px));
+  --draft-line: calc(1.5rem + 12px);
+  min-height: var(--draft-line);
+  max-height: max(var(--draft-line), calc(var(--composer-vh) * 0.3 - 58px));
   overflow-y: auto;
   scrollbar-width: thin;
 }
-.arctic-new-chat .compact-composer .chat-input:placeholder-shown { max-height: 36px; }
+.arctic-new-chat .compact-composer .chat-input:placeholder-shown { max-height: var(--draft-line); }
 .arctic-new-chat .compact-composer .composer-tool-row {
   grid-area: 3 / 1;
   overflow: visible;
@@ -55,8 +66,12 @@
   font-size: 0.875rem;
 }
 .arctic-new-chat .compact-composer .composer-pill-badge.auto { display: none; }
-.arctic-new-chat .compact-composer .voice-dictation-btn { grid-area: 3 / 4; }
-.arctic-new-chat .compact-composer :is(.send-button, .stop-button) { grid-area: 3 / 5; }
+/* Keep Send in place so a second tap cannot cancel the pending request.
+   Stop takes over the inactive microphone slot and works immediately. */
+.arctic-new-chat .compact-composer :is(.voice-dictation-btn, .stop-button) { grid-area: 3 / 4; }
+.arctic-new-chat .compact-composer .send-button { grid-area: 3 / 5; }
+.arctic-new-chat .compact-composer .input-row:has(.stop-button) .send-button { display: flex; }
+.arctic-new-chat .compact-composer .input-row:has(.stop-button) .voice-dictation-btn { display: none; }
 .arctic-new-chat .compact-composer :is(.send-button, .stop-button, .composer-tool-btn) {
   width: 44px;
   height: 44px;
@@ -172,7 +187,7 @@
 }
 @container chat (max-width: 639px) {
   .compact-composer .input-row:has(.composer-active-tools) .composer-primary-row .chat-input {
-    max-height: max(36px, calc(var(--composer-vh) * 0.3 - 102px));
+    max-height: max(var(--draft-line), calc(var(--composer-vh) * 0.3 - 102px));
   }
 }
 @container chat (max-width: 500px) {
@@ -206,4 +221,25 @@
   border-radius: 12px;
   padding: 4px 8px;
   cursor: pointer;
+}
+
+/* An active chat needs room for three lines of enlarged text, even when
+   status banners and an open receipt move the composer down the page. */
+.px-shell.arctic-new-chat > .chat-container:not(.is-empty) > .chat-messages {
+  min-height: min(4.8rem, 45%);
+}
+
+/* With a very short visible area the status, Jump, and input rows can
+   consume the entire transcript. Keep a reading area and let the column
+   scroll to the composer instead of clipping either set of actions. */
+@media (max-height: 300px) {
+  .px-shell.arctic-new-chat > .chat-container:not(.is-empty):has(.compact-composer) {
+    overflow-y: auto;
+  }
+  .px-shell.arctic-new-chat > .chat-container:not(.is-empty) .chat-messages {
+    min-height: max(72px, 40dvh);
+  }
+  .px-shell.arctic-new-chat > .chat-container:not(.is-empty) .compact-composer {
+    flex-shrink: 0;
+  }
 }

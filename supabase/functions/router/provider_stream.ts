@@ -1,3 +1,4 @@
+import { record, chatDeltas, responsesDeltas, messagesDeltas, googleDeltas } from './provider_deltas.ts';
 import { trustedInferenceEndpoint } from '../_shared/provider_endpoint.ts';
 import { createSseParser } from '../_shared/sse_parser.ts';
 import { supportsFlashThinking, type ServingRoute } from '../_shared/serving_routes.ts';
@@ -24,68 +25,158 @@ interface StreamRequest {
   geminiThinkingLevel?: GeminiFlashThinkingLevel;
 }
 
-function record(payload: unknown): Record<string, unknown> | undefined {
-  return payload && typeof payload === 'object' && !Array.isArray(payload)
-    ? payload as Record<string, unknown>
-    : undefined;
+type ExtractDeltas = (payload: unknown) => string[];
+
+function incomplete(): never {
+  // A provider error may contain request details. Do not echo it into the stream.
+  throw new Error('provider_stream_incomplete');
 }
 
-function text(value: unknown): string[] {
-  return typeof value === 'string' && value ? [value] : [];
+function refused(value: unknown): boolean {
+  const item = record(value);
+  return item?.type === 'refusal' ||
+    (Array.isArray(item?.content) && item.content.some((part) => record(part)?.type === 'refusal'));
 }
 
-function chatDeltas(payload: unknown): string[] {
-  const data = record(payload);
-  if (data?.error) throw new Error('provider_stream_failed');
-  if (!Array.isArray(data?.choices)) return [];
-  return data.choices.flatMap((choice) => {
-    const content = record(record(choice)?.delta)?.content;
-    return Array.isArray(content) ? content.flatMap((part) => text(record(part)?.text)) : text(content);
-  });
+function validateParts(parts: unknown, google = false): void {
+  if (!Array.isArray(parts)) incomplete();
+  for (const value of parts) {
+    const part = record(value);
+    if (!part || (part.text !== undefined && typeof part.text !== 'string')) incomplete();
+    if (google) {
+      if ((part.thought !== undefined && typeof part.thought !== 'boolean') ||
+          part.functionCall != null || part.functionResponse != null) incomplete();
+    } else if ((part.type != null && part.type !== 'text' && part.type !== 'output_text') ||
+        part.thought || part.refusal) incomplete();
+  }
 }
 
-function responsesDeltas(payload: unknown): string[] {
-  const data = record(payload);
-  if (data?.type === 'response.incomplete') throw new Error('provider_stream_incomplete');
-  if (data?.type === 'error' || data?.type === 'response.failed') throw new Error('provider_stream_failed');
-  return data?.type === 'response.output_text.delta' ? text(data.delta) : [];
+function validateSafety(envelope: Record<string, unknown> | undefined): void {
+  const ratings = envelope?.safetyRatings;
+  if (ratings === undefined) return;
+  if (!Array.isArray(ratings)) incomplete();
+  for (const rating of ratings) {
+    const item = record(rating);
+    if (!item || (item.blocked !== undefined && item.blocked !== false)) incomplete();
+  }
 }
 
-function messagesDeltas(payload: unknown): string[] {
-  const data = record(payload);
-  if (data?.type === 'error') throw new Error('provider_stream_failed');
-  return data?.type === 'content_block_delta' ? text(record(data.delta)?.text) : [];
+// A text-only turn cannot fulfill a requested tool. Memory tools have their
+// own reader and authorization checks. Never present an unanswered call as text.
+function validateChatPart(value: unknown): void {
+  if (value == null) return;
+  const part = record(value);
+  if (!part || part.refusal || refused(part) || part.function_call != null) incomplete();
+  if (part.tool_calls != null && (!Array.isArray(part.tool_calls) || part.tool_calls.length)) incomplete();
+  if (part.content != null && typeof part.content !== 'string') validateParts(part.content);
 }
 
-function googleDeltas(payload: unknown): string[] {
-  const data = record(payload);
-  if (data?.error) throw new Error('provider_stream_failed');
-  if (!Array.isArray(data?.candidates)) return [];
-  return data.candidates.flatMap((candidate) => {
-    const parts = record(record(candidate)?.content)?.parts;
-    return Array.isArray(parts) ? parts.flatMap((part) => {
-      const data = record(part);
-      return data?.thought === true ? [] : text(data?.text);
-    }) : [];
-  });
+// A transport close alone cannot distinguish a finished answer from a lost
+// connection. Apply the same protocol rules to visible and debate answers.
+function terminalFrame(protocol: ServingRoute['protocol'], frame: Record<string, unknown>): boolean {
+  if (frame.error || frame.type === 'error') throw new Error('provider_stream_failed');
+  switch (protocol) {
+    case 'responses': {
+      if (frame.type === 'response.refusal.delta' || frame.type === 'response.refusal.done' ||
+          refused(frame.part) || refused(frame.item)) incomplete();
+      if (frame.type === 'response.output_text.delta' &&
+          typeof (record(frame.delta)?.text ?? frame.delta) !== 'string') incomplete();
+      if (frame.type !== 'response.completed') return false;
+      const response = record(frame.response);
+      if ((frame.response !== undefined && !response) || response?.error || response?.incomplete_details ||
+          (response?.status !== undefined && response.status !== 'completed')) incomplete();
+      if (response?.output !== undefined) {
+        if (!Array.isArray(response.output)) incomplete();
+        for (const value of response.output) {
+          const item = record(value);
+          if (!item || refused(item) || (item.status !== undefined && item.status !== 'completed')) incomplete();
+        }
+      }
+      return true;
+    }
+    case 'anthropic_messages': {
+      const delta = record(frame.delta);
+      if (frame.type === 'content_block_delta' && (!delta ||
+          ((!delta.type || delta.type === 'text_delta') && typeof delta.text !== 'string'))) incomplete();
+      const reason = delta?.stop_reason;
+      if (reason != null && reason !== 'end_turn' && reason !== 'stop_sequence') incomplete();
+      return frame.type === 'message_stop';
+    }
+    case 'chat_completions':
+    case 'google_generate_content': {
+      const chat = protocol === 'chat_completions';
+      const outputs = chat ? frame.choices : frame.candidates;
+      if (!chat) {
+        const feedback = record(frame.promptFeedback);
+        if (frame.promptFeedback != null && !feedback) incomplete();
+        if (feedback?.blockReason && feedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') incomplete();
+        validateSafety(feedback);
+      }
+      // Usage-only frames can follow the model's stop marker.
+      if (outputs === undefined) return false;
+      if (!Array.isArray(outputs) || outputs.length > 1) incomplete();
+      if (!outputs.length) return false;
+      const item = record(outputs[0]);
+      if (!item || item.error) incomplete();
+      if (chat) {
+        validateChatPart(item.delta);
+        validateChatPart(item.message);
+        // Some gateways supply only the original provider's limit reason.
+        if (typeof item.native_finish_reason === 'string' &&
+            /^(length|max_tokens|content_filter|refusal|safety)$/i.test(item.native_finish_reason)) incomplete();
+      } else {
+        validateSafety(item);
+        if (item.content !== undefined) {
+          const content = record(item.content);
+          if (!content) incomplete();
+          if (content.parts !== undefined) validateParts(content.parts, true);
+        }
+      }
+      const reason = chat ? item.finish_reason : item.finishReason;
+      if (reason == null) return false;
+      if (reason !== (chat ? 'stop' : 'STOP')) incomplete();
+      return true;
+    }
+  }
+}
+
+function answerReader(protocol: ServingRoute['protocol'], extract: ExtractDeltas) {
+  let finished = false;
+  let hasText = false;
+  return {
+    extractDeltas(payload: unknown): string[] {
+      const frame = record(payload);
+      if (!frame) incomplete();
+      const terminal = terminalFrame(protocol, frame);
+      const parts = extract(frame);
+      if (finished && parts.length) incomplete();
+      hasText ||= parts.some((part) => part.trim().length > 0);
+      finished ||= terminal;
+      return parts;
+    },
+    // Legacy chat-compatible providers may send only [DONE]. Other protocols
+    // need their own terminal event even when a gateway appends [DONE].
+    isComplete: (doneSeen = false) => hasText && (finished || (protocol === 'chat_completions' && doneSeen)),
+  };
 }
 
 // A debate draft or review is evidence only after the provider finished it.
 // A matching prefix (including a locally clipped one) is not a completion.
 export async function readDebateStage(
-  upstream: { response: Response; extractDeltas: (payload: unknown) => string[]; isComplete?: () => boolean },
+  upstream: { response: Response; extractDeltas: ExtractDeltas; isComplete?: (doneSeen?: boolean) => boolean },
   protocol: ServingRoute['protocol'],
   signal: AbortSignal,
   maxChars: number,
 ): Promise<string> {
   const { response } = upstream;
   if (!response.ok || !response.body || signal.aborted) return '';
+  const output = upstream.isComplete ? upstream : answerReader(protocol, upstream.extractDeltas);
   const parser = createSseParser();
   const reader = response.body.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener('abort', cancel, { once: true });
   let answer = '';
-  let finished = false;
+  let doneSeen = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -94,40 +185,21 @@ export async function readDebateStage(
         if (event.event === 'error') return '';
         const data = event.data.trim();
         if (!data) continue;
+        if (doneSeen) return '';
         if (data === '[DONE]') {
-          if (protocol === 'chat_completions') finished = true;
+          doneSeen = true;
           continue;
         }
-        const frame = record(JSON.parse(data));
-        if (!frame || frame.error || frame.type === 'error') return '';
         // Keep the stored text bounded, but observe late failures and the end
         // marker even if the answer exceeds the prompt's character budget.
-        for (const part of upstream.extractDeltas(frame)) {
-          if (finished && part) return '';
+        for (const part of output.extractDeltas(JSON.parse(data))) {
           // One extra character distinguishes an exact fit from a clipped prefix.
           if (answer.length <= maxChars) answer += part.slice(0, maxChars + 1 - answer.length);
-        }
-        if (protocol === 'responses') {
-          finished ||= frame.type === 'response.completed';
-        } else if (protocol === 'anthropic_messages') {
-          const reason = record(frame.delta)?.stop_reason;
-          if (reason != null && reason !== 'end_turn' && reason !== 'stop_sequence') return '';
-          finished ||= frame.type === 'message_stop';
-        } else {
-          const chat = protocol === 'chat_completions';
-          const outputs = chat ? frame.choices : frame.candidates;
-          if (!Array.isArray(outputs) || !outputs.length) continue;
-          if (outputs.length !== 1) return '';
-          const item = record(outputs[0]);
-          const reason = chat ? item?.finish_reason : item?.finishReason;
-          if (reason == null) continue;
-          if (reason !== (chat ? 'stop' : 'STOP')) return '';
-          finished = true;
         }
       }
       if (done) break;
     }
-    if (!finished || upstream.isComplete?.() === false || !answer.trim()) return '';
+    if (!output.isComplete?.(doneSeen) || !answer.trim()) return '';
     if (answer.length <= maxChars) return answer.trim();
     // Avoid splitting a UTF-16 surrogate pair in the persisted participant text.
     let end = maxChars - 1;
@@ -156,6 +228,22 @@ export function openRouterPriceControls(route: ServingRoute) {
   };
 }
 
+// Give Command Code a stable, provider-specific opaque UUID for one conversation.
+// The server has already authorized ownership of the conversation. Never send
+// its database ID, or scope a chat to a user-wide or process-wide session.
+async function commandCodeSession(conversationId?: string): Promise<string> {
+  if (!conversationId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(conversationId)) {
+    throw new Error('commandcode_session_required');
+  }
+  const material = new TextEncoder().encode(`prismatix:commandcode:conversation:v1:${conversationId.toLowerCase()}`);
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', material), 0, 16);
+  // RFC 9562 UUIDv8, with a custom digest-based payload.
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
 /** Translates one exact route into one credential-bearing request. */
 export async function dispatchServingRoute(request: StreamRequest) {
   const { route, apiKey, messages, images, outputCap, signal } = request;
@@ -166,6 +254,14 @@ export async function dispatchServingRoute(request: StreamRequest) {
   else headers.set('Authorization', `Bearer ${apiKey}`);
   if (route.protocol === 'anthropic_messages') headers.set('anthropic-version', '2023-06-01');
   if (route.provider === 'openrouter') headers.set('X-Title', 'Prismatix');
+  if (route.provider === 'commandcode' && route.protocol === 'chat_completions') {
+    if (endpoint !== 'https://api.commandcode.ai/provider/v1/chat/completions') {
+      throw new Error('commandcode_session_destination');
+    }
+    signal.throwIfAborted();
+    headers.set('CommandCode-Session-Id', await commandCodeSession(request.sessionId));
+    signal.throwIfAborted();
+  }
   if (route.provider === 'opencode' || route.provider === 'opencode_go') {
     headers.set('User-Agent', 'Prismatix/1.0');
     if (request.sessionId) headers.set('x-opencode-session', request.sessionId);
@@ -208,16 +304,5 @@ export async function dispatchServingRoute(request: StreamRequest) {
   const response = await (request.fetchFn ?? fetch)(endpoint, {
     method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error',
   });
-  if (route.protocol === 'responses') {
-    let completed = false;
-    return {
-      response, effectiveModelId: route.upstreamId, isComplete: () => completed,
-      extractDeltas: (payload: unknown) => {
-        const type = record(payload)?.type;
-        completed ||= type === 'response.completed';
-        return extractDeltas(payload);
-      },
-    };
-  }
-  return { response, extractDeltas, effectiveModelId: route.upstreamId };
+  return { response, effectiveModelId: route.upstreamId, ...answerReader(route.protocol, extractDeltas) };
 }

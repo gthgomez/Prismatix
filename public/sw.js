@@ -146,6 +146,11 @@ self.addEventListener('fetch', (event) => {
 
   // Keep all auth, API, database, provider, and non-GET traffic network-only.
   if (
+    // Existing localhost registrations may still be active after a dev
+    // server restart. Only Vite knows how to serve transformed source files.
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/@vite/') ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/rest/') ||
     url.pathname.startsWith('/auth/') ||

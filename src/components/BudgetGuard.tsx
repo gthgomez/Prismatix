@@ -79,6 +79,7 @@ export const BudgetGuard: React.FC<BudgetGuardProps> = ({
       role='dialog'
       aria-modal='true'
       aria-labelledby='budget-guard-title'
+      aria-describedby='budget-guard-estimate budget-guard-daily'
       onClick={onCancel}
     >
       <div
@@ -89,8 +90,8 @@ export const BudgetGuard: React.FC<BudgetGuardProps> = ({
         <h3 id='budget-guard-title'>
           <span aria-hidden='true'>⚠️ </span>High-Cost Message Warning
         </h3>
-        <p>This request is estimated at <strong>${estimateUsd.toFixed(4)}</strong>.</p>
-        <p>Daily spend after send: ${(dailyTotalUsd + estimateUsd).toFixed(4)} / ${dailyLimitUsd.toFixed(2)}</p>
+        <p id='budget-guard-estimate'>This request is estimated at <strong>${estimateUsd.toFixed(4)}</strong>.</p>
+        <p id='budget-guard-daily'>Estimated daily spend after sending is ${(dailyTotalUsd + estimateUsd).toFixed(4)} / ${dailyLimitUsd.toFixed(2)}.</p>
         <div className='budget-guard-actions'>
           <button
             ref={cancelBtnRef}

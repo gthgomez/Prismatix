@@ -24,11 +24,13 @@ vi.mock('./lib/supabase', () => ({
 
 import {
   askPrismatix,
+  askPrismatixSync,
   DuplicateRequestError,
   getConversationId,
   resetConversation,
 } from './smartFetch';
 import { planInitialConversation, readSelectedConversation } from './services/conversationState';
+import { isCatalogSkewed, noteServerTariffVersion } from './catalogSkew';
 
 function createJwt(iss: string): string {
   const enc = (value: unknown) =>
@@ -52,6 +54,14 @@ function okResponse(): Response {
   });
 }
 
+const expiredSession = () => new Response(JSON.stringify({error:'Unauthorized: Invalid or expired token'}), {status:401});
+const sessionFor = (id:string, version=1) => ({
+  data: {session:{access_token:createJwt('https://project.supabase.co/auth/v1')+String(version),user:{id}}},
+  error:null,
+});
+const scopedSend = () => askPrismatix('Hello', [], [], undefined, undefined, undefined,
+  undefined, undefined, undefined, undefined, undefined, {userId:'first-account',conversationId:getConversationId()});
+
 describe('PX07 smartFetch continuity', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -62,6 +72,43 @@ describe('PX07 smartFetch continuity', () => {
       error: null,
     });
     signOutMock.mockResolvedValue(undefined);
+  });
+
+  it('retains an explicit zero cap and the uploaded references on a synchronous comparison request', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(okResponse());
+    const ref = { ordinal: 0, kind: 'image' as const, storageRef: 'storage://images/user-a/test.png',
+      videoAssetId: null, available: true };
+    await askPrismatixSync('describe', [], [{ name: 'test.png', kind: 'image', isImage: true, imageData: 'aGVsbG8=' }],
+      undefined, 'high', undefined, 'balanced', 0, undefined, {
+        conversationId: getConversationId(), attachmentRefs: [ref], singleCallOnly: true,
+      });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toMatchObject({
+      spendCapUsd: 0, attachmentRefs: [ref], imageStorageUrl: ref.storageRef, singleCallOnly: true,
+    });
+  });
+
+  it.each([NaN, -0.001, Infinity, -Infinity, '0' as unknown as number])(
+    'rejects invalid spend limit %s before issuing a request', async (limit) => {
+      const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(okResponse());
+      await expect(askPrismatixSync('hi', [], [], null, 'high', undefined, 'balanced', limit))
+        .rejects.toThrow(/spend cap/i);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('detects a changed server tariff on a rejected request without issuing another request', async () => {
+    noteServerTariffVersion(null);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"error":"provider_rejected"}', {
+      status: 401, headers: { 'X-Prismatix-Tariff': 'fixture-new-release' },
+    }));
+    try {
+      await expect(askPrismatix('hello')).rejects.toMatchObject({ status: 401 });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(isCatalogSkewed()).toBe(true);
+    } finally {
+      noteServerTariffVersion(null);
+    }
   });
 
   it('does not leak the shared conversation id across an account change', () => {
@@ -75,13 +122,14 @@ describe('PX07 smartFetch continuity', () => {
   });
 
   it('sends a stable x-client-request-id and reuses it on the 401 retry', async () => {
+    getSessionMock.mockResolvedValueOnce(sessionFor('first-account')).mockResolvedValueOnce(sessionFor('first-account',2));
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(new Response('nope', { status: 401 }))
+      .mockResolvedValueOnce(expiredSession())
       .mockResolvedValueOnce(okResponse());
     vi.stubGlobal('fetch', fetchMock);
 
-    const result = await askPrismatix('Hello');
+    const result = await scopedSend();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
     const firstHeaders = (fetchMock.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
@@ -89,6 +137,7 @@ describe('PX07 smartFetch continuity', () => {
     const firstId = firstHeaders['x-client-request-id'];
     expect(firstId).toBeTruthy();
     expect(secondHeaders['x-client-request-id']).toBe(firstId);
+    expect(firstHeaders.Authorization).not.toBe(secondHeaders.Authorization);
     expect(result?.clientRequestId).toBe(firstId);
   });
 
@@ -100,7 +149,7 @@ describe('PX07 smartFetch continuity', () => {
       error: null,
     });
     getSessionMock.mockResolvedValueOnce(session('first-account')).mockResolvedValueOnce(session('second-account'));
-    const fetchMock = vi.fn().mockResolvedValueOnce(new Response('unauthorized', { status: 401 })).mockResolvedValueOnce(okResponse());
+    const fetchMock = vi.fn().mockResolvedValueOnce(expiredSession()).mockResolvedValueOnce(okResponse());
     vi.stubGlobal('fetch', fetchMock);
 
     const scope = { userId: 'first-account', conversationId };
@@ -116,11 +165,11 @@ describe('PX07 smartFetch continuity', () => {
       data: { session: { access_token: createJwt('https://project.supabase.co/auth/v1'), user: { id } } },
       error: null,
     });
-    getSessionMock.mockResolvedValueOnce(session('first-account')).mockResolvedValueOnce(session('first-account'))
+    getSessionMock.mockResolvedValueOnce(session('first-account')).mockResolvedValueOnce(sessionFor('first-account',2))
       .mockResolvedValueOnce(session('second-account'));
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
-      .mockResolvedValueOnce(new Response('unauthorized again', { status: 401 }));
+      .mockResolvedValueOnce(expiredSession())
+      .mockResolvedValueOnce(expiredSession());
     vi.stubGlobal('fetch', fetchMock);
     const scope = { userId: 'first-account', conversationId: getConversationId() };
     await expect(askPrismatix('An earlier account request', [], [], undefined, undefined, undefined,
@@ -129,6 +178,35 @@ describe('PX07 smartFetch continuity', () => {
     expect(signOutMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['opaque 401','nope',{}],
+    ['provider rejection',JSON.stringify({code:'provider_key_invalid',provider:'openai'}),{}],
+    ['execution started',JSON.stringify({error:'Unauthorized: Invalid or expired token',executionId:'started'}),{}],
+    ['response already metered',JSON.stringify({error:'Unauthorized: Invalid or expired token'}),{'X-Execution-Id':'started'}],
+  ] as const)('never repeats or signs out for %s',async(_label,body,headers)=>{
+    getSessionMock.mockResolvedValueOnce(sessionFor('first-account')).mockResolvedValueOnce(sessionFor('first-account',2));
+    const fetchMock=vi.fn().mockResolvedValueOnce(new Response(body,{status:401,headers})).mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch',fetchMock);
+    await expect(scopedSend()).rejects.toMatchObject({status:401});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signOutMock).not.toHaveBeenCalled();
+  });
+  it('never resubmits with an unchanged session or an unpinned account',async()=>{
+    for (const pinned of [true,false]) {
+      getSessionMock.mockReset().mockResolvedValue(sessionFor('first-account'));
+      const fetchMock=vi.fn().mockResolvedValueOnce(expiredSession()).mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch',fetchMock);
+      await expect(pinned?scopedSend():askPrismatix('Hello')).rejects.toThrow(/session expired/i);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+    expect(signOutMock).toHaveBeenCalledTimes(1);
+  });
+  it('never silently opts a default or regenerated turn into extra calls',async()=>{
+    const fetchMock=vi.fn().mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch',fetchMock);
+    await askPrismatix('Hello');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toMatchObject({mode:'off',debateProfile:'off'});
+  });
   it('separates the user text from grounding and attachments for persistence', async () => {
     const fetchMock = vi.fn().mockResolvedValue(okResponse());
     vi.stubGlobal('fetch', fetchMock);

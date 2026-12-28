@@ -8,7 +8,6 @@ export interface BeforeInstallPromptEvent extends Event {
 
 let deferredPrompt: BeforeInstallPromptEvent | null = null;
 const installListeners: Array<(canInstall: boolean) => void> = [];
-const onlineListeners: Array<(isOnline: boolean) => void> = [];
 
 // Module-level window event listeners for browser environment
 if (typeof window !== 'undefined') {
@@ -22,14 +21,6 @@ if (typeof window !== 'undefined') {
     deferredPrompt = null;
     installListeners.forEach((cb) => cb(false));
   });
-
-  window.addEventListener('online', () => {
-    onlineListeners.forEach((cb) => cb(true));
-  });
-
-  window.addEventListener('offline', () => {
-    onlineListeners.forEach((cb) => cb(false));
-  });
 }
 
 export function registerServiceWorker(): void {
@@ -41,13 +32,6 @@ export function registerServiceWorker(): void {
   window.addEventListener('load', () => {
     navigator.serviceWorker
       .register('/sw.js')
-      .then((reg) => {
-        if (reg.installing) {
-          reg.installing.addEventListener('statechange', () => {
-            // State change tracked
-          });
-        }
-      })
       .catch((err) => {
         console.warn('Service worker registration failed:', err);
       });

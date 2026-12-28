@@ -40,6 +40,7 @@ import {
   type AdmitExecutionParams,
 } from '../../supabase/functions/router/admission.ts';
 import {
+  priceSnapshotForRoute,
   runMeteredCall,
   settleMeteredCallFromUsage,
   type RunMeteredCallInput,
@@ -765,6 +766,22 @@ describe('settleMeteredCallFromUsage (real ledger seam)', () => {
     };
   }
 
+  it.each([
+    { inputTokens: 2.5 },
+    { outputTokens: Number.MAX_SAFE_INTEGER + 1 },
+    { cachedReadTokens: -1 },
+    { cachedWriteTokens: 0.5 },
+    { cachedWriteTokens: 4, cachedReadTokens: 10 },
+  ])('leaves invalid normalized counts pending with reconciliation %j', async invalid => {
+    const store = fakeExecutionStore();
+    const input = { ...meteredInput(store.client, PRICE), deferSettlement: true };
+    await runMeteredCall(input, async () => ({ result: 'stream' }));
+    await settleMeteredCallFromUsage(input, { inputTokens: 10, outputTokens: 4, thinkingTokens: 0, ...invalid });
+    expect(store.modelCalls).toHaveLength(1);
+    expect(store.modelCalls[0]).toMatchObject({ p_status: 'usage_unsettled', p_cost_status: 'pending' });
+    expect(store.jobs).toHaveLength(1);
+  });
+
   it('records a settled row with the computed cost when usage AND price are present', async () => {
     const store = fakeExecutionStore();
     await settleMeteredCallFromUsage(
@@ -779,6 +796,29 @@ describe('settleMeteredCallFromUsage (real ledger seam)', () => {
     expect(row.p_input_tokens).toBe(10);
     expect(row.p_output_tokens).toBe(5);
     expect(row.p_total_cost).toBeCloseTo(10 / 1_000_000 + (5 / 1_000_000) * 2, 9);
+  });
+
+  it.each([
+    ['vendor/haiku', true], ['haiku', true], ['vendor/haiku-expensive', false],
+    ['other/haiku', false], ['vendor/different', false],
+  ] as const)('only settles a route-bound tariff for the selected model (%s)', async (served, settle) => {
+    const route = { ...servingRouteFixture('openrouter', 'vendor/haiku'), canonicalId: 'haiku' };
+    const priceSnapshot = priceSnapshotForRoute(route);
+    const usage = { inputTokens: 10, outputTokens: 2, thinkingTokens: 0 };
+    for (const deferSettlement of [true, false]) {
+      const store = fakeExecutionStore();
+      const input = { ...meteredInput(store.client, PRICE), participant: 'openrouter', deferSettlement,
+        resolvedModel: route.upstreamId, priceSnapshot };
+      await runMeteredCall(input, async () => ({ result: 'ok', servedModel: served, usage }));
+      if (deferSettlement) await settleMeteredCallFromUsage(input, usage, served);
+      expect(store.modelCalls).toHaveLength(1);
+      expect(store.modelCalls[0]).toMatchObject({
+        p_cost_status: settle ? 'settled' : 'pending', p_served_model: served,
+        p_resolved_model: route.upstreamId,
+      });
+      expect(store.jobs).toHaveLength(settle ? 0 : 1);
+      if (!settle) expect(store.jobs[0]).toMatchObject({ p_kind: 'model_call_unsettled' });
+    }
   });
 
   it.each([true, false])('keeps stream correlation through settlement (usage available: %s)', async hasUsage => {

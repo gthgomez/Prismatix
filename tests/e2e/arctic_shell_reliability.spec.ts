@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
-import { MOCK_CHAT_ROUTES, selectMockCompareRoutes, setupAuthenticatedMock, signInAsMockUser } from './fixtures/mockAuth';
+import { MOCK_CHAT_ROUTES, selectMockCompareRoutes, setupAuthenticatedMock, signInAsMockUser, type MockAppOptions } from './fixtures/mockAuth';
 import { getCatalogEntry } from '../../src/modelCatalog';
 import { servingRouteFixture } from '../helpers/serving-route-fixtures.ts';
 
@@ -189,6 +189,19 @@ test('Compare preserves interrupted model outcome and warns when either transcri
   expect(requests).toBe(2);
 });
 
+async function expectUnsavedWarning(page: Page) {
+  // The persistent warning must remain readable. One mounted live region
+  // announces it with the outcome so two competing alerts cannot mask the charge.
+  const warning = page.getByRole('note').filter({ hasText: 'could not be saved' });
+  await expect(warning).toHaveCount(1);
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('Copy or select it before leaving');
+  await expect(warning).toContainText('sending again may create a new paid request');
+  const live = page.locator('#composer-stream-status[aria-live="polite"][aria-atomic="true"]');
+  await expect(live).toContainText('Save unconfirmed. Copy the response before leaving.');
+  await expect(page.getByRole('alert').filter({ hasText: 'could not be saved' })).toHaveCount(0);
+}
+
 test('Compare keeps its rollout-disabled result visible without writing assistant rows', async ({ page }) => {
   await setupAuthenticatedMock(page, { hasProviderKey: true, conversations: [], messages: [] });
   let requests = 0;
@@ -209,7 +222,8 @@ test('Compare keeps its rollout-disabled result visible without writing assistan
   await composer.fill('Compare without rewriting an assistant row');
   await composer.press('Enter');
   await expect(page.getByText('Completed model 1')).toBeVisible();
-  await expect(page.getByRole('alert')).toContainText('could not be saved');
+  await expectUnsavedWarning(page);
+  await expect(page.locator('#composer-stream-status')).toContainText('2 of 2 responses complete. Combined total $0.0002');
   expect(requests).toBe(2);
   expect(writes).toEqual([]);
 });
@@ -230,7 +244,8 @@ test('ordinary Chat visibly marks a router-reported unsaved answer without retry
   await composer.fill('Return an answer but report storage failure');
   await composer.press('Enter');
   await expect(page.getByText('Keep this generated answer visible')).toBeVisible();
-  await expect(page.getByRole('alert')).toContainText('could not be saved');
+  await expectUnsavedWarning(page);
+  await expect(page.locator('#composer-stream-status')).toContainText('Response complete. Usage recorded at $0.0001');
   await expect(page.getByRole('button', { name: 'Copy response' })).toBeVisible();
   for (const theme of ['light', 'dark']) {
     const ratio = await page.locator('.transcript-unsaved-notice').evaluate((notice) => {
@@ -344,6 +359,11 @@ test('spend analytics separates recorded statuses on a narrow screen', async ({ 
   await expect(page.locator('.spend-popover')).toHaveCount(0);
   await page.getByRole('button', { name: 'Account menu' }).click();
   await page.getByRole('button', { name: 'Dark theme' }).click();
+  // Dismissing the open account menu must not activate the underlying control.
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.locator('.spend-pill').click();
+  await expect(page.locator('.user-dropdown')).toBeHidden();
+  await expect(page.locator('.spend-popover')).toHaveCount(0);
   await page.locator('.spend-pill').click();
   for (const { selector, ratio } of await contrastRatios()) expect(ratio, `dark ${selector}`).toBeGreaterThanOrEqual(4.5);
 });
@@ -364,7 +384,9 @@ test('an interrupted response remains recoverable after reload without another r
   await page.getByRole('textbox', { name: 'Message Prismatix' }).fill('Keep the interrupted answer');
   await page.getByRole('textbox', { name: 'Message Prismatix' }).press('Enter');
   await expect(page.getByText(/Useful partial response/)).toBeVisible();
-  await expect(page.getByText(/Connection closed prematurely/)).toBeVisible();
+  await expect(page.locator('.stream-outcome').getByText(/Connection closed prematurely/)).toBeVisible();
+  await expect(page.locator('#composer-stream-status')).toContainText('Connection closed prematurely');
+  await expectUnsavedWarning(page);
   await page.reload();
   await page.getByText(/Review recovered response/).click();
   const recovered = page.getByRole('textbox', { name: 'Recovered response text' });
@@ -509,6 +531,11 @@ test('regenerate claims a single paid turn while its budget check is pending', a
   await composer.press('Enter');
   await expect(page.getByText('Answer 1', { exact: true })).toBeVisible();
   const regenerate = page.getByRole('button', { name: 'Regenerate response', exact: true });
+  const confirmations: string[] = [];
+  page.on('dialog', async dialog => {
+    confirmations.push(dialog.message());
+    await dialog.accept();
+  });
   holdSpend = true;
   await regenerate.evaluate((button) => {
     (button as HTMLButtonElement).click();
@@ -521,6 +548,7 @@ test('regenerate claims a single paid turn while its budget check is pending', a
     releaseSpend();
   }
   await expect(page.getByText('Answer 2', { exact: true })).toBeVisible();
+  expect(confirmations[0]).toMatch(/charg|cost|bill/i);
   expect(routerRequests).toBe(2);
 });
 
@@ -1020,8 +1048,8 @@ for (const unrelatedStatus of ['invalid_revoked', 'unavailable'] as const) {
         contentType: 'application/json',
         body: JSON.stringify({
           providers: [
-            { id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled' },
-            { id: 'google', label: 'Google', enabled: true, hasKey: true, status: 'enabled' },
+            { id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString() },
+            { id: 'google', label: 'Google', enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString() },
             { id: 'anthropic', label: 'Anthropic', enabled: true, hasKey: true, status: unrelatedStatus },
           ],
           defaultProvider: 'google',
@@ -1069,7 +1097,7 @@ test('stale legacy model stays out of the executable model picker', async ({ pag
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        providers: [{ id: 'google', label: 'Google', enabled: true, hasKey: true, status: 'enabled' }],
+        providers: [{ id: 'google', label: 'Google', enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString() }],
         defaultProvider: 'google',
         routes: [servingRouteFixture('google', 'gemini-3.8-flash')],
       }),
@@ -1113,7 +1141,7 @@ test('provider settings lookup failure blocks send, keeps draft, and retry resto
     if (checks === 1) {
       await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'temporary unavailable' }) });
     } else {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ routes: MOCK_CHAT_ROUTES, providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled' }], defaultProvider: 'openrouter' }) });
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ routes: MOCK_CHAT_ROUTES, providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString() }], defaultProvider: 'openrouter' }) });
     }
   });
   let sends = 0;
@@ -1334,7 +1362,7 @@ test('saved history exposes provider-check retry and keeps drafts blocked until 
     if (check === 1) {
       await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'temporary unavailable' }) });
     } else {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ routes: MOCK_CHAT_ROUTES, providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled' }], defaultProvider: 'openrouter' }) });
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ routes: MOCK_CHAT_ROUTES, providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString() }], defaultProvider: 'openrouter' }) });
     }
   });
   let sends = 0;
@@ -1352,7 +1380,7 @@ test('saved history exposes provider-check retry and keeps drafts blocked until 
   expect(sends).toBe(0);
   await expect(composer).toHaveValue('Saved chat draft');
   await page.getByRole('button', { name: 'Retry check' }).click();
-  await expect(page.locator('.provider-readiness-banner[role="status"]')).toContainText('Key verification pending');
+  await expect(page.locator('.provider-readiness-banner[role="status"]')).toContainText('Key saved · not checked this session');
   await expect(page.getByRole('button', { name: 'Verify provider keys', exact: true })).toHaveCount(0);
   await composer.press('Enter');
   await expect(page.getByText('Saved chat recovered')).toBeVisible();
@@ -1361,7 +1389,9 @@ test('saved history exposes provider-check retry and keeps drafts blocked until 
 
 test('first-run unverified provider blocks; a returning configured key is router-authorized after reload', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await setupAuthenticatedMock(page, { hasProviderKey: false, conversations: [], messages: [] });
+  const conversations: NonNullable<MockAppOptions['conversations']> = [];
+  const messages: NonNullable<MockAppOptions['messages']> = [];
+  await setupAuthenticatedMock(page, { hasProviderKey: false, conversations, messages });
   let validationCalls = 0;
   let savedKey = false;
   let inventoryVerified = false;
@@ -1386,6 +1416,7 @@ test('first-run unverified provider blocks; a returning configured key is router
         keyLast4: '0715',
         status: inventoryVerified ? 'enabled' : 'unavailable',
         inventoryStatus: inventoryVerified ? 'verified' : 'unavailable',
+        lastSuccessfulRefresh: inventoryVerified ? new Date().toISOString() : null,
         qualifiedModelCount: inventoryVerified ? MOCK_CHAT_ROUTES.length : 0,
       }] : [],
       defaultProvider: null,
@@ -1400,7 +1431,20 @@ test('first-run unverified provider blocks; a returning configured key is router
   let routerCalls = 0;
   await page.route('**/functions/v1/router*', async (route) => {
     routerCalls++;
-    await route.fulfill(successfulStream('Verified key mock reply', 'verified-key-retry'));
+    const id = route.request().postDataJSON().conversationId;
+    expect(id).toEqual(expect.any(String));
+    if (routerCalls === 1) {
+      // Mirror the router's successful save. A missing conversation is a
+      // separate blocked state, even when provider verification succeeded.
+      conversations.push({ id, title: 'Saved provider check', project_id: null, last_activity_at: '2026-11-18T00:00:01Z' });
+      messages.push(
+        { id: 'verify-prompt', role: 'user', conversation_id: id, content: 'Keep this draft while verifying', created_at: '2026-11-18T00:00:00Z' },
+        { id: 'verify-answer', role: 'assistant', conversation_id: id, content: 'Verified key mock reply', created_at: '2026-11-18T00:00:01Z' },
+      );
+      return route.fulfill(successfulStream('Verified key mock reply', 'verified-key-retry'));
+    }
+    expect(id).toBe(conversations[0]?.id);
+    return route.fulfill(successfulStream('Returning key mock reply', 'verified-key-again'));
   });
   const composer = page.getByRole('textbox', { name: 'Message Prismatix' });
   await composer.fill('Keep this draft while verifying');
@@ -1424,9 +1468,10 @@ test('first-run unverified provider blocks; a returning configured key is router
   await mkdir(evidenceDir, { recursive: true });
   await page.screenshot({ path: `${evidenceDir}/returning-key-1024x600.png`, animations: 'disabled' });
   const validationCountAfterReload = validationCalls;
+  await expect(page.getByText('Verified key mock reply')).toBeVisible();
   await composer.fill('Router authorizes returning configured key');
   await composer.press('Enter');
-  await expect(page.getByText('Verified key mock reply')).toBeVisible();
+  await expect(page.getByText('Returning key mock reply')).toBeVisible();
   expect(routerCalls).toBe(2);
   expect(validationCalls).toBe(validationCountAfterReload);
   await expect(routeStatus).toContainText('Key saved · not checked this session');

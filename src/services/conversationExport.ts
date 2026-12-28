@@ -3,7 +3,9 @@
 // Exports provenance, model receipts, and attachment references with filename sanitization.
 // Strictly excludes credentials and secrets.
 
-import type { RouterModel } from '../types';
+import type { Message } from '../types';
+import { extractTextContent } from '../utils';
+import { formatUsd } from '../utils/costFormat';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   listConversations,
@@ -27,10 +29,14 @@ export interface ExportableMessage {
   role: 'user' | 'assistant';
   content: string;
   createdAt?: string;
-  model?: RouterModel;
+  model?: string;
   provider?: string;
   cost?: number;
   costStatus?: string;
+  estimatedUsd?: number;
+  totalTokens?: number;
+  comparisonSlot?: 'A' | 'B';
+  responseStatus?: string;
   promptTokens?: number;
   completionTokens?: number;
   attachments?: Array<{
@@ -59,79 +65,107 @@ export function sanitizeFilename(title: string, extension: 'json' | 'md'): strin
   return `${safe || 'conversation'}_${date}.${extension}`;
 }
 
-/**
- * Formats a single conversation as a portable JSON string.
- */
-export function formatConversationJson(conversation: ExportableConversation): string {
-  const sanitized = {
-    exportVersion: '1.0',
-    exportedAt: new Date().toISOString(),
-    conversation: {
-      id: conversation.id,
-      title: conversation.title,
-      createdAt: conversation.createdAt,
-      lastActivityAt: conversation.lastActivityAt,
-      project: conversation.projectName
-        ? { id: conversation.projectId, name: conversation.projectName }
-        : null,
-      messages: conversation.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        createdAt: m.createdAt,
-        model: m.model,
-        provider: m.provider,
-        cost: m.cost,
-        costStatus: m.costStatus,
-        tokens: m.promptTokens || m.completionTokens
-          ? {
-              promptTokens: m.promptTokens,
-              completionTokens: m.completionTokens,
-            }
-          : undefined,
-        attachments: m.attachments,
-      })),
-    },
-  };
-
-  return JSON.stringify(sanitized, null, 2);
+function money(value: number | undefined) {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-/**
- * Formats multiple conversations into a bulk archive JSON string.
- */
+// Preserve legacy amounts without asserting a status. Estimates must never
+// occupy the field imported by older clients as an actual historical cost.
+function exportReceipt(message: Pick<ExportableMessage, 'cost' | 'estimatedUsd' | 'costStatus'>) {
+  const { costStatus } = message;
+  const amount = money(message.cost);
+  if (costStatus === 'estimated' || costStatus === 'pending') {
+    return { estimatedUsd: money(message.estimatedUsd) ?? amount, costStatus };
+  }
+  if (costStatus && costStatus !== 'settled') return { costStatus };
+  return { cost: amount, costStatus: amount === undefined && costStatus === 'settled' ? 'unknown' : costStatus };
+}
+
+/** A comparison banner is a UI grouping. Export its actual responses in
+ * order, each with its own model and receipt. No execution or request IDs. */
+export function exportDisplayedMessages(messages: readonly Message[]): ExportableMessage[] {
+  return messages.flatMap<ExportableMessage>(message => {
+    const pair = message.comparisonResults;
+    if (pair && message.role === 'assistant') {
+      return [pair.modelA, pair.modelB].map((child, index) => ({
+        id: child.assistantMessageId,
+        createdAt: message.createdAt,
+        role: 'assistant' as const,
+        model: child.model,
+        comparisonSlot: index === 0 ? 'A' as const : 'B' as const,
+        responseStatus: child.status,
+        content: child.hasResponse === false ? '' : child.content,
+        ...exportReceipt(child),
+      }));
+    }
+    const price = message.cost;
+    const status = price?.status ?? (price?.finalUsd !== undefined ? 'settled'
+      : price?.estimatedUsd !== undefined ? 'estimated' : undefined);
+    return [{
+      id: message.id,
+      createdAt: message.createdAt,
+      role: message.role,
+      content: extractTextContent(message.content),
+      model: message.reportedModel ?? message.model,
+      provider: message.provider,
+      ...exportReceipt({ cost: status === 'settled' ? price?.finalUsd : undefined,
+        estimatedUsd: price?.estimatedUsd, costStatus: status }),
+      promptTokens: price?.breakdownSource === 'confirmed' ? price.promptTokens : undefined,
+      completionTokens: price?.breakdownSource === 'confirmed' ? price.completionTokens : undefined,
+      attachments: message.attachments?.map(a => ({
+        name: a.name,
+        kind: a.kind,
+        size: a.size ?? a.sizeBytes,
+        pageCount: a.pageCount,
+        sheetCount: a.sheetCount,
+      })),
+    }];
+  });
+}
+
+function portableConversation(conversation: ExportableConversation) {
+  return {
+    id: conversation.id,
+    title: conversation.title,
+    createdAt: conversation.createdAt,
+    lastActivityAt: conversation.lastActivityAt,
+    project: conversation.projectName || conversation.projectId
+      ? { id: conversation.projectId, name: conversation.projectName }
+      : null,
+    messages: conversation.messages.map(m => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      createdAt: m.createdAt,
+      model: m.model,
+      provider: m.provider,
+      comparisonSlot: m.comparisonSlot,
+      responseStatus: m.responseStatus,
+      ...exportReceipt(m),
+      tokens: m.promptTokens !== undefined || m.completionTokens !== undefined || m.totalTokens !== undefined
+        ? { promptTokens: m.promptTokens, completionTokens: m.completionTokens, totalTokens: m.totalTokens }
+        : undefined,
+      attachments: m.attachments?.map(({ name, kind, size, pageCount, sheetCount }) =>
+        ({ name, kind, size, pageCount, sheetCount })),
+    })),
+  };
+}
+
+export function formatConversationJson(conversation: ExportableConversation): string {
+  return JSON.stringify({
+    exportVersion: '1.0',
+    exportedAt: new Date().toISOString(),
+    conversation: portableConversation(conversation),
+  }, null, 2);
+}
+
 export function formatBulkExportJson(conversations: ExportableConversation[]): string {
-  const sanitized = {
+  return JSON.stringify({
     exportVersion: '1.0',
     exportedAt: new Date().toISOString(),
     totalConversations: conversations.length,
-    conversations: conversations.map((conv) => ({
-      id: conv.id,
-      title: conv.title,
-      createdAt: conv.createdAt,
-      lastActivityAt: conv.lastActivityAt,
-      project: conv.projectName ? { id: conv.projectId, name: conv.projectName } : null,
-      messages: conv.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        createdAt: m.createdAt,
-        model: m.model,
-        provider: m.provider,
-        cost: m.cost,
-        costStatus: m.costStatus,
-        tokens: m.promptTokens || m.completionTokens
-          ? {
-              promptTokens: m.promptTokens,
-              completionTokens: m.completionTokens,
-            }
-          : undefined,
-        attachments: m.attachments,
-      })),
-    })),
-  };
-
-  return JSON.stringify(sanitized, null, 2);
+    conversations: conversations.map(portableConversation),
+  }, null, 2);
 }
 
 /**
@@ -155,6 +189,9 @@ export function formatConversationMarkdown(conversation: ExportableConversation)
     const roleHeading = isUser ? '### User' : `### Assistant (${msg.model || 'Auto-routed'})`;
 
     lines.push(roleHeading);
+    if (msg.comparisonSlot) {
+      lines.push(`*Comparison ${msg.comparisonSlot}${msg.responseStatus ? ' · ' + msg.responseStatus : ''}*`);
+    }
     if (msg.createdAt) {
       lines.push(`*Sent: ${msg.createdAt}*`);
     }
@@ -173,12 +210,15 @@ export function formatConversationMarkdown(conversation: ExportableConversation)
     }
 
     lines.push('');
-    lines.push(msg.content);
+    lines.push(msg.content || (msg.comparisonSlot ? '*No answer was recorded.*' : ''));
     lines.push('');
 
-    if (!isUser && (msg.cost !== undefined || msg.costStatus)) {
-      const costAmount = msg.cost !== undefined ? `$${msg.cost.toFixed(4)}` : 'N/A';
-      const status = msg.costStatus ? ` [${msg.costStatus}]` : '';
+    if (!isUser && (msg.cost !== undefined || msg.estimatedUsd !== undefined || msg.costStatus)) {
+      const receipt = exportReceipt(msg);
+      const estimate = 'estimatedUsd' in receipt ? receipt.estimatedUsd : undefined;
+      const costAmount = estimate !== undefined ? `Estimate ${formatUsd(estimate)}`
+        : 'cost' in receipt && receipt.cost !== undefined ? formatUsd(receipt.cost) : 'Amount unavailable';
+      const status = receipt.costStatus ? ` [${receipt.costStatus}]` : '';
       lines.push(`> *Receipt: ${costAmount}${status}*`);
       lines.push('');
     }
@@ -232,6 +272,7 @@ export async function fetchAllExportableConversations(
   } = {},
 ): Promise<ExportResult> {
   const allSummaries: ConversationSummary[] = [];
+  const seen = new Set<string>();
   let beforeCursor: { lastActivityAt: string; id: string } | undefined = undefined;
   const PAGE_LIMIT = 50;
 
@@ -247,7 +288,11 @@ export async function fetchAllExportableConversations(
     });
 
     if (batch.length === 0) break;
-    allSummaries.push(...batch);
+    for (const row of batch) {
+      if (seen.has(row.id)) throw new Error('Conversation listing changed during export. Please retry.');
+      seen.add(row.id);
+      allSummaries.push(row);
+    }
 
     if (options.onProgress) {
       options.onProgress({
@@ -285,18 +330,24 @@ export async function fetchAllExportableConversations(
 
     try {
       const allMessages: LoadedMessage[] = [];
+      const seenMessages = new Set<string>();
       let msgBeforeCursor: { createdAt: string; id: string } | undefined = undefined;
       const MSG_PAGE_LIMIT = 100;
 
       while (true) {
-        if (options.signal?.aborted) break;
+        if (options.signal?.aborted) return { conversations: exportableList, partialErrors, isComplete: false };
 
         const msgBatch = await loadConversation(client, summary.id, {
           limit: MSG_PAGE_LIMIT,
           before: msgBeforeCursor,
         });
 
+        if (options.signal?.aborted) return { conversations: exportableList, partialErrors, isComplete: false };
         if (msgBatch.length === 0) break;
+        for (const row of msgBatch) {
+          if (seenMessages.has(row.id)) throw new Error('Message listing changed during export. Please retry.');
+          seenMessages.add(row.id);
+        }
         allMessages.unshift(...msgBatch);
 
         if (msgBatch.length < MSG_PAGE_LIMIT) break;
@@ -315,11 +366,11 @@ export async function fetchAllExportableConversations(
           role: m.role,
           content: m.content,
           createdAt: m.createdAt,
-          model: m.provenance?.model,
+          model: m.provenance?.reportedModel ?? m.provenance?.model,
           provider: m.provenance?.provider,
           cost: m.provenance?.cost?.totalUsd,
           costStatus: m.provenance?.cost?.costStatus,
-          promptTokens: m.tokenCount ?? undefined,
+          totalTokens: m.tokenCount ?? undefined,
           attachments: m.attachments?.map((a) => ({
             name: a.name || 'attachment',
             kind: a.kind,
@@ -344,6 +395,6 @@ export async function fetchAllExportableConversations(
   return {
     conversations: exportableList,
     partialErrors,
-    isComplete: true,
+    isComplete: !partialErrors.length && !options.signal?.aborted,
   };
 }

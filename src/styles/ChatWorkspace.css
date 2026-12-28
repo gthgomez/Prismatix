@@ -18,7 +18,21 @@
   isolation: auto;
   height: auto;
   min-height: 0;
-  overflow: clip;
+  /* Recovery, pricing and availability notices can jointly exceed the
+     viewport. The outer column must still scroll to every focused action. */
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.px-shell.arctic-new-chat > .chat-container:has(.draft-recovery-bar) > .chat-messages {
+  min-height: 72px;
+}
+.px-shell.arctic-new-chat > .chat-container > .draft-recovery-bar {
+  flex: none;
+  max-height: max(112px, 30%);
+  overflow-y: auto;
+}
+.px-shell.arctic-new-chat > .chat-container:has(.draft-recovery-bar) > .compact-composer {
+  flex-shrink: 0;
 }
 .px-shell.arctic-new-chat > .chat-header {
   grid-area: 1 / 2;
@@ -35,9 +49,14 @@
   flex-wrap: nowrap;
   overflow: visible;
 }
-.px-shell .chat-header .header-left { flex: 1 1 0; }
-.px-shell .chat-header .header-actions { flex: 0 0 auto; }
+.px-shell.arctic-new-chat .chat-header .header-left {
+  flex: 1 1 0;
+  min-width: calc(2 * var(--px-hit) + 4px);
+}
+.px-shell.arctic-new-chat .chat-header .header-actions { flex: 0 1 auto; width: auto; }
+.px-shell.arctic-new-chat .chat-header .header-utility-bar:last-child { flex: none; }
 .px-shell .px-title {
+  margin: 0;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
@@ -55,7 +74,7 @@
   min-height: var(--px-hit);
   background: transparent;
   border: 0;
-  border-radius: 12px;
+  border-radius: 10px;
   color: var(--color-text);
   cursor: pointer;
   padding: 0;
@@ -64,21 +83,67 @@
 .px-shell .arctic-routing-close:hover { background: var(--color-surface-hover); }
 .px-shell .chat-header .arctic-routing-toggle-icon { display: block; }
 .px-shell .chat-header :is(.arctic-routing-toggle-label,.shortcuts-toggle-button,.context-disclosure) { display: none; }
-.px-shell .chat-header .spend-pill { min-height: 40px; padding: 0 10px; }
+.px-shell .chat-header .spend-widget { min-width: 0; }
+.px-shell .chat-header .spend-pill {
+  min-height: 44px;
+  padding: 0 10px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .px-shell .user-dropdown { max-height: calc(var(--px-height,100dvh) - 74px); overflow: auto; }
+.composer-stream-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
 .px-shell .chat-container.is-empty:not(.provider-setup-blocked) .chat-messages {
   align-content: safe center;
   padding: 12px clamp(12px, 4vw, 32px);
 }
-.px-shell .chat-container .empty-state { max-width: 800px; margin-inline: auto; }
+.px-shell .chat-container.is-empty .chat-messages { grid-template-columns: minmax(0,1fr); }
+/* Reserve space for the ready state while the account check is pending. */
+.px-shell .chat-container.is-empty.provider-setup-blocked .chat-messages:has(.checking-provider) {
+  align-content: safe center;
+}
+.px-shell .chat-container.is-empty.provider-setup-blocked .empty-state:has(> .checking-provider) {
+  min-height: min(21rem, 50dvh);
+  display: grid;
+  align-items: center;
+}
+.px-shell .chat-container .empty-state {
+  min-width: 0;
+  max-width: 800px;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
 .px-shell .empty-state .arctic-mode-switch {
   margin: 0 auto 16px;
   width: min(100%, 400px);
   min-height: 0;
   padding: 3px;
+  flex-wrap: wrap;
   box-shadow: none;
 }
-.px-shell .arctic-mode-switch .arctic-mode-button { min-height: 44px; padding: 0 6px; font-size: .875rem; }
+.px-shell .arctic-mode-switch .arctic-mode-button {
+  flex: 1 1 max-content;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0 6px;
+  font-size: .875rem;
+}
+.px-shell .arctic-mode-switch .arctic-mode-button.active {
+  box-shadow: inset 0 0 0 2px var(--color-primary);
+}
+@container chat (width < 19rem) {
+  .px-shell .empty-state .arctic-mode-switch { border-radius: 20px; }
+  .px-shell .arctic-mode-switch .arctic-mode-button { flex-basis: 100%; }
+  .px-shell .empty-state .capability-card { flex: 1 1 100%; }
+  .px-shell .chat-header .spend-widget .spend-pill { line-height: 1.1; border-radius: 16px; }
+}
 .px-shell .empty-state .arctic-hero-mark { margin: 16px auto 8px; width: 56px; height: 48px; }
 .px-shell .empty-state .empty-state-hero-title { font-size: clamp(1.45rem, 4vw, 2rem); line-height: 1.2; }
 .px-shell .empty-state .empty-state-capabilities {
@@ -135,7 +200,7 @@
 .px-shell .arctic-routing-heading { position: sticky; top: 0; background: var(--color-surface); z-index: 1; }
 .px-shell .arctic-routing-close { margin-left: auto; font-size: 1.5rem; }
 .px-shell .px-mode { display: flex; justify-content: space-between; align-items: center; padding: 8px; font-size: .875rem; }
-.px-shell .px-mode select { color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); padding: 8px; border-radius: 8px; }
+.px-shell .px-mode select { color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-field-border); padding: 8px; border-radius: 8px; }
 .px-shell :focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 @media (min-width: 900px) and (min-height: 700px) {
   .px-shell .chat-container.is-empty:not(.provider-setup-blocked):not(:has(.send-validation-error,.draft-attachments)) {
@@ -144,12 +209,26 @@
 }
 @media (max-width: 600px) {
   .px-shell.arctic-new-chat.app-with-sidebar { --px-bar: 52px; }
-  .px-shell .chat-header .px-title, .px-shell .chat-header .catalog-skew-hint { display: none; }
+  .px-shell .chat-header .px-title {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    margin: -1px;
+    clip-path: inset(50%);
+  }
   .px-shell .empty-state .capability-card { width: calc(50% - 4px); padding: 4px; align-items: center; }
   .px-shell .empty-state .capability-card-icon { width: 24px; height: 24px; }
   .px-shell .chat-header .spend-pill { padding-inline: 4px; }
 }
 @media (max-width: 370px) {
+  /* Keep the two-line spend control and its focus ring at a stable height
+     while the pending amount changes to a shorter total. */
+  .px-shell.arctic-new-chat > .chat-header { min-height: 56px; }
+  /* The Jump button arrives after the scroll metrics settle. Reserve its
+     36px in the message area so the recovery actions stay in place. */
+  .px-shell.arctic-new-chat > .chat-container:has(.draft-recovery-bar):not(:has(.scroll-to-bottom-wrapper)) > .chat-messages {
+    min-height: 108px;
+  }
   .px-shell .arctic-mode-switch .arctic-mode-icon,.px-shell .empty-state .capability-card-icon { display:none; }
   .px-shell .chat-header .header-content { gap: 0; }
 }
@@ -167,7 +246,6 @@
   .px-shell .arctic-routing-panel.is-open { animation: px-inspect var(--px-motion) ease-out; }
   @keyframes px-inspect { from { transform: translateX(15%); opacity: .5; } }
 }
-.px-shell.arctic-new-chat .chat-header .header-actions { flex: 0 0 auto; width: auto; }
 .px-shell .chat-header .user-avatar { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; }
 .px-shell .empty-state .capability-card-header { flex-direction: row; align-items: center; gap: 6px; margin: 0; }
 .px-shell .empty-state .capability-card .capability-card-icon { width: 26px; height: 26px; }

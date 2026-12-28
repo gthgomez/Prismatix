@@ -11,6 +11,7 @@ let container: HTMLDivElement;
 let root: Root | null = null;
 
 beforeEach(() => {
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
   container = document.createElement('div');
   document.body.appendChild(container);
 });
@@ -121,6 +122,7 @@ describe('MessageActionToolbar', () => {
       <MessageActionToolbar
         role='assistant'
         content='Response text'
+        regenerateModels={[{ id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' }]}
         onRegenerate={onRegenerate}
       />,
     );
@@ -151,6 +153,7 @@ describe('MessageActionToolbar', () => {
       <MessageActionToolbar
         role='assistant'
         content='Assistant reply'
+        regenerateModels={[{ id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' }]}
         onRegenerate={onRegenerate}
       />,
     );
@@ -169,6 +172,27 @@ describe('MessageActionToolbar', () => {
     });
 
     expect(onRegenerate).toHaveBeenCalledWith('claude-haiku-5-5');
+  });
+
+  it('warns before losing later turns, and cancelling dispatches neither route', () => {
+    const onRegenerate = vi.fn();
+    vi.mocked(window.confirm).mockReturnValue(false);
+    root = render(<MessageActionToolbar role='assistant' content='Keep this' onRegenerate={onRegenerate} />);
+    expect(container.querySelector('.message-regenerate-menu-btn')).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>('.message-regenerate-btn')!.click());
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/charges.*replace.*later messages/i));
+    const route = { id: 'fixture:provider/route', label: 'Enabled model · API' };
+    act(() => root!.render(<MessageActionToolbar role='assistant' content='Keep this'
+      onRegenerate={onRegenerate} regenerateModels={[route]} />));
+    act(() => container.querySelector<HTMLButtonElement>('.message-regenerate-menu-btn')!.click());
+    const choices = container.querySelectorAll<HTMLButtonElement>('.regenerate-dropdown-item');
+    expect(choices).toHaveLength(1);
+    act(() => choices[0]!.click());
+    expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining(route.label));
+    expect(onRegenerate).not.toHaveBeenCalled();
+    vi.mocked(window.confirm).mockReturnValue(true);
+    act(() => choices[0]!.click());
+    expect(onRegenerate).toHaveBeenCalledExactlyOnceWith(route.id);
   });
 
   it('handles feedback up and down clicks', () => {

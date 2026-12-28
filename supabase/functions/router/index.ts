@@ -5,6 +5,7 @@ import { resolveDefaultProvider, type RawUserProviderConfig } from '../_shared/p
 import { inferenceProviderEnabled, qualificationProviderBase, trustedInferenceEndpoint } from '../_shared/provider_endpoint.ts';
 import { supportsFlashThinking, type ServingRoute } from '../_shared/serving_routes.ts';
 import { checkOpenCodeGoAllowance } from '../_shared/opencode_allowance.ts';
+import { retryAfterSeconds } from '../_shared/retry_after.ts';
 import {
   countImageTokens,
   countTokens,
@@ -65,8 +66,6 @@ import {
   countHighCriticalIssues,
   SKEPTIC_GEMINI_SCHEMA,
   SYNTH_DECISION_GEMINI_SCHEMA,
-  type SkepticOutput,
-  type SynthDecision,
   validateHighCriticalSurvival,
   validateSkepticOutput,
   validateSynthDecision,
@@ -128,7 +127,7 @@ import {
 import {
   consumeStreamUsage,
   createUsageTracker,
-  extractGoogleStructuredUsage,
+  googleStructuredEvidence,
   type NormalizedUsage,
 } from './usage.ts';
 import {
@@ -172,7 +171,7 @@ interface UpstreamCallResult {
   response: Response;
   extractDeltas: (payload: unknown) => string[];
   effectiveModelId: string;
-  isComplete?: () => boolean;
+  isComplete?: (doneSeen?: boolean) => boolean;
   effectiveGeminiFlashThinkingLevel?: GeminiFlashThinkingLevel;
   // PX05: for streaming calls, resolves with the provider-reported usage once
   // the (teed) response body has been consumed. Undefined for non-streaming.
@@ -479,55 +478,14 @@ function tryParseJson(input: string): unknown | undefined {
   }
 }
 
-async function consumeUpstreamToText(
-  upstream: UpstreamCallResult,
-  signal: AbortSignal,
-  maxChars: number,
-): Promise<string> {
-  if (!upstream.response.ok) return '';
-  const body = upstream.response.body;
-  if (!body) return '';
+class ReviewIncompleteError extends Error {
+  constructor() { super('review_incomplete'); }
+}
 
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let acc = '';
-
-  try {
-    while (true) {
-      if (signal.aborted) break;
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
-        const payload = tryParseJson(dataStr);
-        if (!payload) continue;
-        const deltas = upstream.extractDeltas(payload);
-        for (const d of deltas) {
-          if (!d) continue;
-          acc += d;
-          if (acc.length >= maxChars) return acc.slice(0, maxChars - 1) + '…';
-        }
-      }
-    }
-  } catch {
-    // ignore; treat as partial
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // ignore
-    }
-  }
-
-  return acc.trim();
+function unavailableReview(code: 'debate_unavailable' | 'smd_unavailable'): Response {
+  return new Response(JSON.stringify({ code, error: code }), {
+    status: 409, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+  });
 }
 
 function routedStage(base: RouteDecision, route: ServingRoute, budgetCap = base.budgetCap): RouteDecision {
@@ -549,6 +507,7 @@ export interface DebateParticipant {
 }
 
 interface DebateRunResult {
+  draftOnly?: boolean;
   upstream: UpstreamCallResult;
   synthesisMessages: Message[];
   debateModelTier: RouterModel;
@@ -569,7 +528,8 @@ async function maybeRunDebateMode(params: {
   forcedModelTier?: RouterModel;
   synthesisMaxTokens?: number;
   videoNotesJson?: string;
-  debateWasExplicit: boolean;
+  plan: ReturnType<typeof getDebatePlan>;
+  workerRoutes: ServingRoute[];
   resolver: ProviderResolver;
   meter?: MeteredCallFactory;
 }): Promise<DebateRunResult | null> {
@@ -593,21 +553,8 @@ async function maybeRunDebateMode(params: {
   };
 
   const primaryTier = synthesisDecision.modelTier;
-  const debateUserQuery = params.allMessages.at(-1)?.content || '';
-  const challengerCount = resolveDebateChallengerCount(
-    params.debateProfile,
-    params.decision.complexityScore,
-    debateUserQuery,
-    params.debateWasExplicit,
-  );
-  const plan = getDebatePlan(params.debateProfile, primaryTier, challengerCount);
-
-  // Readiness gating: primary must be ready; each challenger needs at least one cascade option ready.
-  for (const c of plan.challengers) {
-    const assignedTier = params.forcedModelTier || c.modelTier;
-    const sequence = buildFallbackSequence(assignedTier, params.debateProfile, c.role, primaryTier);
-    if (!sequence.some((tier) => tier === primaryTier || isProviderReadyForModelTier(tier, params.resolver))) return null;
-  }
+  const { plan, workerRoutes } = params;
+  if (plan.challengers.length === 0 || workerRoutes.length !== plan.challengers.length || params.signal.aborted) return null;
 
   const stageUsagePromises: Promise<NormalizedUsage | null>[] = [];
   const participants: DebateParticipant[] = [];
@@ -624,6 +571,7 @@ async function maybeRunDebateMode(params: {
   const proposerMessages = debateMessages(params.allMessages, enrichedUserQuery, 'worker');
 
   let proposerDraft = '';
+  let proposerModel = primaryRoute.upstreamId;
   const proposerController = new AbortController();
   const onProposerAbort = () => proposerController.abort();
   params.signal.addEventListener('abort', onProposerAbort, { once: true });
@@ -646,8 +594,9 @@ async function maybeRunDebateMode(params: {
       stageUsagePromises.push(proposerUpstream.usagePromise);
     }
     proposerDraft = await readDebateStage(proposerUpstream, primaryRoute.protocol, proposerController.signal, 3000);
+    proposerModel = proposerUpstream.effectiveModelId || proposerModel;
   } catch (proposerError) {
-    if (proposerError instanceof MeteredCallAccountingError) throw proposerError;
+    if (proposerError instanceof MeteredCallAccountingError || proposerError instanceof BudgetExhaustedError) throw proposerError;
     return null;
   } finally {
     params.signal.removeEventListener('abort', onProposerAbort);
@@ -663,7 +612,7 @@ async function maybeRunDebateMode(params: {
 
   // ── Stage 2: Adversarial Reviewers ───────────────────────────────────────
   // Challengers review the query AND the actual proposer draft.
-  const challengerRuns = plan.challengers.map(async (c): Promise<ChallengerOutput | null> => {
+  const challengerRuns = plan.challengers.map(async (c, index): Promise<ChallengerOutput | null> => {
     const workerController = new AbortController();
     const timeoutMs = params.debateProfile === 'code'
       ? 12000
@@ -682,12 +631,9 @@ async function maybeRunDebateMode(params: {
       );
       const workerMessages = debateMessages(params.allMessages, workerPrompt, 'worker');
 
-      const assignedTier = params.forcedModelTier || c.modelTier;
-      const fallbackSequence = buildFallbackSequence(assignedTier, params.debateProfile, c.role, primaryTier);
-      const workerRoute = fallbackSequence.map((tier) =>
-        tier === primaryTier ? primaryRoute : params.resolver.routeForTier(tier)
-      ).find((route) => route !== undefined);
-      if (workerController.signal.aborted || !workerRoute) return null;
+      // Dispatch only the route chosen and priced before admission.
+      const workerRoute = workerRoutes[index];
+      if (params.signal.aborted || workerController.signal.aborted || !workerRoute) return null;
       const workerDecision = routedStage(basePrimaryDecision, workerRoute, params.workerMaxTokens);
       const upstream = await callProviderStream(
         workerDecision, workerMessages, [], workerController.signal,
@@ -698,7 +644,7 @@ async function maybeRunDebateMode(params: {
       const text = await readDebateStage(upstream, workerRoute.protocol, workerController.signal, plan.maxChallengerChars);
       return text ? { role: c.role, modelTier: workerRoute.canonicalId, text } : null;
     } catch (challengerError) {
-      if (challengerError instanceof MeteredCallAccountingError) throw challengerError;
+      if (challengerError instanceof MeteredCallAccountingError || challengerError instanceof BudgetExhaustedError) throw challengerError;
       return null;
     } finally {
       clearTimeout(tid);
@@ -706,9 +652,31 @@ async function maybeRunDebateMode(params: {
     }
   });
 
-  const challengerResults = (await Promise.all(challengerRuns)).filter(Boolean) as ChallengerOutput[];
-
-  if (challengerResults.length === 0 || params.signal.aborted) return null;
+  // Settle all already-started peers before handling an accounting failure.
+  const outcomes = await Promise.allSettled(challengerRuns);
+  const challengerResults: ChallengerOutput[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+    if (outcome.value) challengerResults.push(outcome.value);
+  }
+  if (params.signal.aborted) return null;
+  if (challengerResults.length === 0) {
+    // Preserve the already completed first draft. Mark it unreviewed in the
+    // stream headers and durable transcript. No synthesis or new paid call.
+    const event = JSON.stringify({ draft: proposerDraft });
+    return {
+      draftOnly: true,
+      upstream: {
+        response: new Response(`data: ${event}\n\ndata: [DONE]\n\n`, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+        extractDeltas: (value) => asRecord(value)?.draft === proposerDraft ? [proposerDraft] : [],
+        effectiveModelId: proposerModel,
+      },
+      synthesisMessages: proposerMessages, synthesisDecision: proposerDecision,
+      debateModelTier: proposerTier, participants, usagePromises: stageUsagePromises,
+    };
+  }
 
   for (const c of challengerResults) {
     participants.push({
@@ -903,7 +871,10 @@ function tryExtractGoogleStructuredText(responseText: string): string | undefine
     const envelope = JSON.parse(responseText) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     };
-    const text = envelope?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const candidate = asRecord(envelope?.candidates?.[0]);
+    if (candidate?.finishReason !== 'STOP') return undefined;
+    const parts = envelope?.candidates?.[0]?.content?.parts;
+    const text = parts?.find((part) => !asRecord(part)?.thought)?.text;
     return typeof text === 'string' && text.trim() ? text : undefined;
   } catch {
     return undefined;
@@ -989,12 +960,12 @@ async function callGoogleStructured(
       const result = await dispatch();
       // PX05: non-streaming responses carry usageMetadata; extract it so priced
       // SMD stages settle from what the provider actually reported.
-      const usage = result.ok ? extractGoogleStructuredUsage(result.responseText) : null;
+      const evidence = result.ok ? googleStructuredEvidence(result.responseText) : null;
       return {
         result,
-        servedModel: decision.model,
+        servedModel: evidence?.servedModel ?? decision.model,
         status: result.ok ? 'completed' : 'failed',
-        usage,
+        usage: evidence?.usage,
       };
     },
   );
@@ -1064,7 +1035,7 @@ interface SmdStageLog {
   unresolvedRiskCount: number;
   survivalViolations: string[];
   formatterLatencyMs: number;
-  finalStatus: 'complete' | 'fallback_draft_empty' | 'fallback_skeptic_failed' | 'fallback_synth_failed' | 'fallback_formatter_failed' | 'error';
+  finalStatus: 'complete' | 'draft_empty' | 'skeptic_failed' | 'synth_failed' | 'error';
 }
 
 interface SmdRunResult {
@@ -1080,8 +1051,8 @@ interface SmdRunResult {
 /**
  * Runs the SMD Light pipeline: Draft → Skeptic → SynthDecision → Formatter.
  *
- * Returns null on any stage failure (caller falls back to baseline).
- * All failures are logged with the run ID for eval analysis.
+ * Returns null on a failed stage. No metered retries or replacement requests.
+ * Only structured stage outcomes belong in logs.
  *
  * Key design choices:
  *  - Stages 1-3 are non-streaming (consume to text).
@@ -1149,13 +1120,13 @@ async function maybeRunSmdMode(params: {
       params.resolver,
       params.meter?.('smd-draft', 'primary', draftDecision.modelTier, null) ?? undefined,
     );
-    const draftText = await consumeUpstreamToText(draftUpstream, params.signal, SMD_DRAFT_MAX_CHARS);
+    const draftText = await readDebateStage(draftUpstream, smdRoute.protocol, params.signal, SMD_DRAFT_MAX_CHARS);
     log.draftLatencyMs = Date.now() - draftStart;
     log.draftChars = draftText.length;
 
     if (!draftText.trim()) {
-      log.finalStatus = 'fallback_draft_empty';
-      console.warn(`[SMD][${runId}] draft stage returned empty text — fallback to baseline`);
+      log.finalStatus = 'draft_empty';
+      console.warn(`[SMD][${runId}] draft stage returned empty text`);
       console.log('[SMD] run:', JSON.stringify(log));
       return null;
     }
@@ -1167,49 +1138,21 @@ async function maybeRunSmdMode(params: {
       { role: 'user', content: buildSmdSkepticPrompt(params.userQuery, draftText) },
     ];
 
-    let skepticOutput: SkepticOutput | null = null;
-    let skepticRetries = 0;
-    for (let attempt = 0; attempt <= 1; attempt++) {
-      if (params.signal.aborted) break;
-      let rawResult: { responseText: string; ok: boolean; status: number };
-      try {
-        rawResult = await callGoogleStructured(
-          skepticDecision,
-          skepticMessages,
-          SKEPTIC_GEMINI_SCHEMA,
-          params.signal,
-          params.resolver,
-          params.meter?.('smd-skeptic', 'primary', skepticDecision.modelTier, null) ?? undefined,
-        );
-      } catch (fetchErr) {
-        if (fetchErr instanceof MeteredCallAccountingError) throw fetchErr;
-        console.warn(`[SMD][${runId}] skeptic fetch error (attempt ${attempt}):`, fetchErr);
-        break;
-      }
-      if (!rawResult.ok) {
-        console.warn(`[SMD][${runId}] skeptic HTTP ${rawResult.status} (attempt ${attempt})`);
-        break;
-      }
-      const innerText = tryExtractGoogleStructuredText(rawResult.responseText);
-      const parsed = innerText ? tryParseJson(innerText) : undefined;
-      const validation = validateSkepticOutput(parsed);
-      if (validation.valid) {
-        skepticOutput = validation.data;
-        skepticRetries = attempt;
-        break;
-      }
-      console.warn(
-        `[SMD][${runId}] skeptic schema validation failed (attempt ${attempt}): ${validation.error}`,
-      );
-      skepticRetries = attempt + 1;
-    }
+    if (params.signal.aborted) return null;
+    const skepticResult = await callGoogleStructured(
+      skepticDecision, skepticMessages, SKEPTIC_GEMINI_SCHEMA,
+      params.signal, params.resolver,
+      params.meter?.('smd-skeptic', 'primary', skepticDecision.modelTier, null) ?? undefined,
+    );
+    const skepticText = skepticResult.ok ? tryExtractGoogleStructuredText(skepticResult.responseText) : undefined;
+    const skepticValidation = validateSkepticOutput(skepticText ? tryParseJson(skepticText) : undefined);
+    const skepticOutput = skepticValidation.valid ? skepticValidation.data : null;
     log.skepticLatencyMs = Date.now() - skepticStart;
     log.skepticSchemaValid = skepticOutput !== null;
-    log.skepticParseRetries = skepticRetries;
 
     if (!skepticOutput) {
-      log.finalStatus = 'fallback_skeptic_failed';
-      console.warn(`[SMD][${runId}] skeptic stage failed — fallback to baseline`);
+      log.finalStatus = 'skeptic_failed';
+      console.warn(`[SMD][${runId}] skeptic stage failed`);
       console.log('[SMD] run:', JSON.stringify(log));
       return null;
     }
@@ -1226,49 +1169,21 @@ async function maybeRunSmdMode(params: {
       },
     ];
 
-    let synthDecision: SynthDecision | null = null;
-    let synthRetries = 0;
-    for (let attempt = 0; attempt <= 1; attempt++) {
-      if (params.signal.aborted) break;
-      let rawResult: { responseText: string; ok: boolean; status: number };
-      try {
-        rawResult = await callGoogleStructured(
-          synthDecisionModel,
-          synthMessages,
-          SYNTH_DECISION_GEMINI_SCHEMA,
-          params.signal,
-          params.resolver,
-          params.meter?.('smd-synth', 'primary', synthDecisionModel.modelTier, null) ?? undefined,
-        );
-      } catch (fetchErr) {
-        if (fetchErr instanceof MeteredCallAccountingError) throw fetchErr;
-        console.warn(`[SMD][${runId}] synth fetch error (attempt ${attempt}):`, fetchErr);
-        break;
-      }
-      if (!rawResult.ok) {
-        console.warn(`[SMD][${runId}] synth HTTP ${rawResult.status} (attempt ${attempt})`);
-        break;
-      }
-      const innerText = tryExtractGoogleStructuredText(rawResult.responseText);
-      const parsed = innerText ? tryParseJson(innerText) : undefined;
-      const validation = validateSynthDecision(parsed);
-      if (validation.valid) {
-        synthDecision = validation.data;
-        synthRetries = attempt;
-        break;
-      }
-      console.warn(
-        `[SMD][${runId}] synth schema validation failed (attempt ${attempt}): ${validation.error}`,
-      );
-      synthRetries = attempt + 1;
-    }
+    if (params.signal.aborted) return null;
+    const synthResult = await callGoogleStructured(
+      synthDecisionModel, synthMessages, SYNTH_DECISION_GEMINI_SCHEMA,
+      params.signal, params.resolver,
+      params.meter?.('smd-synth', 'primary', synthDecisionModel.modelTier, null) ?? undefined,
+    );
+    const synthText = synthResult.ok ? tryExtractGoogleStructuredText(synthResult.responseText) : undefined;
+    const synthValidation = validateSynthDecision(synthText ? tryParseJson(synthText) : undefined);
+    const synthDecision = synthValidation.valid ? synthValidation.data : null;
     log.synthLatencyMs = Date.now() - synthStart;
     log.synthSchemaValid = synthDecision !== null;
-    log.synthParseRetries = synthRetries;
 
     if (!synthDecision) {
-      log.finalStatus = 'fallback_synth_failed';
-      console.warn(`[SMD][${runId}] synth decision stage failed — fallback to baseline`);
+      log.finalStatus = 'synth_failed';
+      console.warn(`[SMD][${runId}] synth decision stage failed`);
       console.log('[SMD] run:', JSON.stringify(log));
       return null;
     }
@@ -1306,6 +1221,7 @@ async function maybeRunSmdMode(params: {
       },
     ];
 
+    if (params.signal.aborted) return null;
     const formatterUpstream = await callProviderStream(
       formatterDecision,
       formatterMessages,
@@ -1324,9 +1240,9 @@ async function maybeRunSmdMode(params: {
   } catch (err) {
     // Accounting failures must fail the request closed, never degrade to a
     // baseline provider call that we also cannot account for.
-    if (err instanceof MeteredCallAccountingError) throw err;
+    if (err instanceof MeteredCallAccountingError || err instanceof BudgetExhaustedError) throw err;
     log.finalStatus = 'error';
-    console.error(`[SMD][${runId}] unexpected error:`, err);
+    console.error(`[SMD][${runId}] structured review stopped`);
     console.log('[SMD] run:', JSON.stringify(log));
     return null;
   }
@@ -1448,6 +1364,7 @@ Deno.serve(async (req: Request) => {
   req.signal.addEventListener('abort', onReqAbort, { once: true });
   const timeoutId = setTimeout(() => controller.abort(), FUNCTION_TIMEOUT_MS);
   let streamReturned = false;
+  let releaseOnExit: (() => void) | undefined;
   // PX05: set once admission succeeds; every post-admission exit (including the
   // outer catch/timeout) invokes it so a hold can never linger as 'held'.
   let settleAdmissionOnExit: (() => Promise<void>) | null = null;
@@ -1933,6 +1850,18 @@ Deno.serve(async (req: Request) => {
       spendCapUsd ?? Number.POSITIVE_INFINITY,
       ENABLE_SERVER_SPEND_LIMIT ? PER_REQUEST_COST_LIMIT_USD : Number.POSITIVE_INFINITY,
     );
+    const explicitMode = String(mode ?? '').trim().toLowerCase();
+    const smdRequested = explicitMode === 'smd_light';
+    const singleCallOnly = normalizedBody.value.singleCallOnly || !!normalizedBody.value.comparisonGroupId;
+    const smdRoute = smdRequested ? accountResolver.routeForTier(SMD_MODEL_TIER, 'google') : undefined;
+    if (smdRequested && (!ENABLE_SMD_LIGHT || !smdRoute || hasImages || hasVideoAssets ||
+      normalizedOverride || singleCallOnly || debateReq.requested)) return unavailableReview('smd_unavailable');
+    if (singleCallOnly && debateReq.requested) return unavailableReview('debate_unavailable');
+    // Text from a document, a web page or a saved project must never be
+    // interpreted as an instruction to issue additional paid requests.
+    const recallRequested = memoryEnabled && !singleCallOnly && !smdRequested &&
+      !debateReq.requested && explicitMode !== 'auto' && wantsMemoryTools(originalQuery ?? query);
+    const smdFast = smdRequested && smdFastPath(query, countTokens(query)).skip;
     const selectionStart = performance.now();
     let firstTextMs: number | null = null;
     let streamDoneMs: number | null = null;
@@ -1940,9 +1869,9 @@ Deno.serve(async (req: Request) => {
       params: routerParams, contextText, imageCount: imageAttachments.length,
       additionalPromptTokens: estimatedVideoPromptTokens, maximumCostUsd: requestMaximumUsd,
       objective: objective(Deno.env.get('PRISMATIX_ROUTING_OBJECTIVE')),
-      preserveSelection: debateReq.requested || wantsMemoryTools(query) || String(mode || '').trim().toLowerCase() === 'smd_light',
+      preserveSelection: debateReq.requested || recallRequested || smdRequested,
       balancedMode: policyMode(Deno.env.get('PRISMATIX_BALANCED_MODE')),
-      manual: normalizedOverride, profile: routingProfile, preferredProvider: resolveDefaultProvider(userProviderConfig),
+      manual: smdRoute?.id ?? normalizedOverride, profile: routingProfile, preferredProvider: resolveDefaultProvider(userProviderConfig),
     });
     if (!routing.ok) {
       return new Response(JSON.stringify({ error: routing.code, code: routing.code, message: routing.message }), {
@@ -1959,11 +1888,12 @@ Deno.serve(async (req: Request) => {
     const decision = routing.decision;
     let preFlightCost = routing.cost;
 
-    let debateDisabledByBudget = false;
+    const workerRoutes: ServingRoute[] = [];
+    let reviewPlan: ReturnType<typeof getDebatePlan> | undefined;
     const debateEligibility = computeDebateEligibility({
       profile: debateReq.profile,
       enableDebateMode: ENABLE_DEBATE_MODE,
-      enableDebateAuto: ENABLE_DEBATE_AUTO && !normalizedOverride,
+      enableDebateAuto: ENABLE_DEBATE_AUTO && explicitMode === 'auto' && !singleCallOnly && !normalizedOverride,
       debateRequested: debateReq.requested,
       debateOptOut: debateReq.optOut,
       hasImages,
@@ -1971,6 +1901,31 @@ Deno.serve(async (req: Request) => {
       complexityScore: decision.complexityScore,
       threshold: DEBATE_COMPLEXITY_THRESHOLD,
     });
+
+    if (debateReq.requested && !debateEligibility.doDebate) return unavailableReview('debate_unavailable');
+    if (smdRoute && !smdFast) {
+      // Include every disclosed stage and request fee in the projection.
+      // The shared execution budget still bounds actual prompts and outputs.
+      const projectStage = (text: string, priorTokens = 0) =>
+        calculatePreFlightCost(smdRoute.canonicalId, text, 0, priorTokens, smdRoute.tariff);
+      const draft = projectStage(historyContext + buildSmdDraftPrompt(query));
+      const draftText = 'x'.repeat(Math.min(SMD_DRAFT_MAX_CHARS, draft.projectedOutputTokens * 4));
+      const skeptic = projectStage(buildSmdSkepticPrompt(query, draftText));
+      const synth = projectStage(
+        buildSmdSynthDecisionPrompt(query, draftText, { issues: [] }),
+        skeptic.projectedOutputTokens,
+      );
+      const formatter = projectStage(query + draftText, synth.projectedOutputTokens);
+      const stages = [draft, skeptic, synth, formatter];
+      preFlightCost = {
+        tokenEstimate: stages.reduce((total, c) => total + c.tokenEstimate, 0),
+        promptTokens: stages.reduce((total, c) => total + c.promptTokens, 0),
+        projectedOutputTokens: stages.reduce((total, c) => total + c.projectedOutputTokens, 0),
+        estimatedUsd: roundUsd(stages.reduce((total, c) => total + c.estimatedUsd, 0)),
+        pricingVersion: smdRoute.tariff.version,
+        hasUnknownRate: stages.some((c) => c.hasUnknownRate),
+      };
+    }
 
     if (debateEligibility.doDebate) {
       const forcedVideoUiTier = debateReq.profile === 'video_ui'
@@ -1982,7 +1937,9 @@ Deno.serve(async (req: Request) => {
         effectiveQuery,
         debateReq.requested,
       );
-      const plan = getDebatePlan(debateReq.profile, decision.modelTier, challengerCount);
+      if (debateReq.profile === 'video_ui' && !forcedVideoUiTier) return unavailableReview('debate_unavailable');
+      reviewPlan = getDebatePlan(debateReq.profile, forcedVideoUiTier ?? decision.modelTier, challengerCount);
+      if (!reviewPlan.challengers.length) return unavailableReview('debate_unavailable');
 
       const primaryRoute = forcedVideoUiTier
         ? providerResolver.routeForTier(forcedVideoUiTier) ?? decision.servingRoute!
@@ -1995,11 +1952,12 @@ Deno.serve(async (req: Request) => {
       let challengersPromptTokens = 0;
       const draftTokens = proposerCost.projectedOutputTokens;
       const candidateQuery = `${contextText}\nproposer draft: ${'x'.repeat(draftTokens * 4)}`;
-      for (const c of plan.challengers) {
+      for (const c of reviewPlan.challengers) {
         const candidates = buildFallbackSequence(forcedVideoUiTier || c.modelTier, debateReq.profile, c.role, primaryRoute.canonicalId);
         const route = candidates.map((tier) => tier === primaryRoute.canonicalId ? primaryRoute : providerResolver.routeForTier(tier))
           .find((candidate) => candidate !== undefined);
-        if (!route) continue;
+        if (!route) return unavailableReview('debate_unavailable');
+        workerRoutes.push(route);
         const cost = calculatePreFlightCost(route.canonicalId, candidateQuery, 0, 0, route.tariff);
         challengersEstimatedUsd += cost.estimatedUsd;
         challengersTokens += cost.tokenEstimate;
@@ -2018,11 +1976,45 @@ Deno.serve(async (req: Request) => {
       preFlightCost = {
         tokenEstimate: proposerCost.tokenEstimate + challengersTokens + synthesisCost.tokenEstimate,
         promptTokens: proposerCost.promptTokens + challengersPromptTokens + synthesisCost.promptTokens,
-        projectedOutputTokens: proposerCost.projectedOutputTokens + synthesisCost.projectedOutputTokens,
+        projectedOutputTokens: proposerCost.projectedOutputTokens + challengersTokens -
+          challengersPromptTokens + synthesisCost.projectedOutputTokens,
         estimatedUsd: roundUsd(proposerCost.estimatedUsd + challengersEstimatedUsd + synthesisCost.estimatedUsd),
         pricingVersion: preFlightCost.pricingVersion,
         hasUnknownRate: preFlightCost.hasUnknownRate || proposerCost.hasUnknownRate || synthesisCost.hasUnknownRate,
       };
+    }
+
+    const userMsg: Message = { role: 'user', content: effectiveQuery };
+    const allMessages = [...history, userMsg];
+    // Reserve the same bounded three-round loop that will actually run.
+    // This includes tool schema, results, prompt growth and per-call fees.
+    // Regular memory retrieval is independent of native tool support.
+    let memoryToolInputUsd: number | undefined;
+    const selectedRoute = decision.servingRoute;
+    if (recallRequested && selectedRoute && supportsMemoryTools(decision)) {
+      const tariff = selectedRoute.tariff;
+      const toolInputUsd = memoryToolInputCeiling(
+        buildOpenAIStreamPayload(decision, allMessages, imageAttachments).messages as unknown[],
+        maximumRouteInputRate(selectedRoute), tariff.requestUsd,
+      );
+      if (toolInputUsd < requestMaximumUsd * 0.75) {
+        memoryToolInputUsd = toolInputUsd;
+        const outputRate = Math.max(tariff.outputPerMillion, tariff.reasoningPerMillion ?? 0);
+        const outputUsd = Math.min(decision.budgetCap, selectedRoute.maxOutputTokens) * outputRate / 1e6;
+        const upperUsd = Math.ceil((toolInputUsd + outputUsd) * 1e6) / 1e6;
+        preFlightCost = {
+          ...preFlightCost,
+          estimatedUsd: Math.max(preFlightCost.estimatedUsd, Math.min(requestMaximumUsd, upperUsd)),
+        };
+      }
+    }
+
+    // Reject the whole multi-stage plan before persisting a turn. An
+    // unaffordable review must never become a paid single-answer request.
+    if (spendCapUsd === 0 || preFlightCost.estimatedUsd > requestMaximumUsd) {
+      return new Response(JSON.stringify({ error: 'budget_exhausted', code: 'budget_exhausted' }), {
+        status: 402, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+      });
     }
 
     if (ENABLE_SERVER_SPEND_LIMIT) {
@@ -2043,10 +2035,7 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      const effectivePerRequestLimit =
-        typeof spendCapUsd === 'number' && spendCapUsd > 0
-          ? Math.min(PER_REQUEST_COST_LIMIT_USD, spendCapUsd)
-          : PER_REQUEST_COST_LIMIT_USD;
+      const effectivePerRequestLimit = Math.min(PER_REQUEST_COST_LIMIT_USD, spendCapUsd ?? Infinity);
 
       const spendGate = evaluateSpendGate({
         dailyTotalUsd: dailySpendUsd,
@@ -2083,13 +2072,6 @@ Deno.serve(async (req: Request) => {
         rationale: decision.rationaleTag,
       });
     }
-
-    const userMsg: Message = {
-      role: 'user',
-      content: effectiveQuery,
-    };
-
-    const allMessages = [...history, userMsg];
 
     // PX03: create the durable execution identity early (after entitlement and
     // routing, before any provider dispatch). The client_request_key is bound
@@ -2166,31 +2148,6 @@ Deno.serve(async (req: Request) => {
     // lease in ONE transaction. A denial returns 402 (budget) or 429
     // (rate/active) with a stable code and ZERO provider calls. Any authority
     // failure fails closed (503) — this gate never admits on uncertainty.
-    if (preFlightCost.estimatedUsd > requestMaximumUsd) {
-      if (debateEligibility.doDebate && !debateReq.requested) {
-        // Auto-debate estimated cost exceeds max allowed per execution: degrade to baseline chat
-        const baselineCost = routing.cost;
-        if (baselineCost.estimatedUsd > requestMaximumUsd) {
-          return new Response(
-            JSON.stringify({ error: 'budget_exhausted', code: 'budget_exhausted' }),
-            {
-              status: 402,
-              headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-            },
-          );
-        }
-        preFlightCost = baselineCost;
-        debateDisabledByBudget = true;
-      } else {
-        return new Response(
-          JSON.stringify({ error: 'budget_exhausted', code: 'budget_exhausted' }),
-          {
-            status: 402,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-          },
-        );
-      }
-    }
     const admissionResult: AdmissionResult = await admitExecution(storeClient, {
       subjectId: userId,
       executionId: activeExecution.id,
@@ -2226,17 +2183,8 @@ Deno.serve(async (req: Request) => {
     // maximum by the admitted per-execution ceiling, so debate/SMD stages cannot
     // collectively exceed the single up-front reservation.
     const executionOutputBudget = createExecutionOutputBudget(requestMaximumUsd);
-    // Offer native read-only tools for explicit recall requests when the full
-    // bounded loop fits admission. Other queries/protocols use automatic recall.
-    const toolInputUsd = memoryToolInputCeiling(
-      buildOpenAIStreamPayload(decision, allMessages, imageAttachments).messages as unknown[],
-      maximumRouteInputRate(decision.servingRoute!),
-    );
-    const memoryToolContext: MemoryToolContext | undefined = memoryEnabled &&
-      wantsMemoryTools(query) && supportsMemoryTools(decision) &&
-      toolInputUsd < requestMaximumUsd * 0.75
-      ? { client: storeClient, subject: userId, maxInputUsd: toolInputUsd }
-      : undefined;
+    const memoryToolContext: MemoryToolContext | undefined = memoryToolInputUsd === undefined
+      ? undefined : { client: storeClient, subject: userId, maxInputUsd: memoryToolInputUsd };
 
     const attemptCounters = new Map<string, number>();
     const allDispatchedUsagePromises: Promise<unknown>[] = [];
@@ -2459,8 +2407,8 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const releaseStreamSlot = acquireUserStreamSlot(userId);
-    if (!releaseStreamSlot) {
+    const releaseSlot = acquireUserStreamSlot(userId);
+    if (!releaseSlot) {
       // No provider call was made: confirmed-zero work, so release the hold.
       await settleAdmission('release', { reason: 'no_stream_slot' });
       return new Response(JSON.stringify({ error: 'Too many active streams' }), {
@@ -2469,91 +2417,43 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    const releaseStreamSlot = () => {
+      req.signal.removeEventListener('abort', onReqAbort);
+      releaseSlot();
+    };
+    releaseOnExit = releaseStreamSlot;
     let upstream: UpstreamCallResult;
     try {
-      // ── SMD v1.1 Light branch ─────────────────────────────────────────────
-      // Checked before the existing debate branch. SMD is:
-      //   - Triggered by mode === 'smd_light' in the request body
-      //   - Gated by ENABLE_SMD_LIGHT env flag (default off)
-      //   - Restricted to text-only, no images, no video
-      //   - Locked to Gemini Flash regardless of normal routing decision
-      const smdRequested = String(mode || '').trim().toLowerCase() === 'smd_light';
-      // SMD is locked to Gemini Flash; require Google to be ready for this
-      // account (this also honours the ENABLE_GOOGLE kill-switch).
-      const smdEligible =
-        ENABLE_SMD_LIGHT && smdRequested && !hasImages && !hasVideoAssets &&
-        !normalizedOverride && Boolean(providerResolver.routeForTier(SMD_MODEL_TIER, 'google'));
-
-      if (smdEligible) {
-        const queryTokens = countTokens(query);
-        const fastPath = smdFastPath(query, queryTokens);
-
-        if (fastPath.skip) {
-          console.log(`[SMD] fast-path triggered: ${fastPath.reason} — routing to baseline`);
+      if (smdRequested) {
+        if (smdFast) {
+          // Small prompts can skip critique, never the selected Google route.
           smdFastPathHit = true;
-          // Fast-path: use the normally routed model (not forced to Gemini Flash).
           upstream = await callProviderStream(
-            decision,
-            allMessages,
-            imageAttachments,
-            controller.signal,
-            normalizedGeminiFlashThinkingLevel,
-            providerResolver,
+            decision, allMessages, imageAttachments, controller.signal,
+            normalizedGeminiFlashThinkingLevel, providerResolver,
             makeMeter('smd-fastpath', decision.provider, decision.modelTier) ?? undefined,
           );
         } else {
-          const smdResult = await maybeRunSmdMode({
-            userQuery: query,
-            allMessages,
-            signal: controller.signal,
+          const result = await maybeRunSmdMode({
+            userQuery: query, allMessages, signal: controller.signal,
             geminiFlashThinkingLevel: normalizedGeminiFlashThinkingLevel,
-            resolver: providerResolver,
-            meter: makeMeter,
+            resolver: providerResolver, meter: makeMeter,
           });
-
-          if (smdResult) {
-            upstream = smdResult.upstream;
-            smdActive = true;
-            smdRunLog = smdResult.log;
-            responseDecision = smdResult.decision;
-          } else {
-            // All stage failures fall back silently to the normal baseline path.
-            console.log('[SMD] pipeline returned null — falling back to baseline');
-            upstream = await callProviderStream(
-              decision,
-              allMessages,
-              imageAttachments,
-              controller.signal,
-              normalizedGeminiFlashThinkingLevel,
-              providerResolver,
-              makeMeter('baseline', decision.provider, decision.modelTier) ?? undefined,
-              memoryToolContext,
-            );
-          }
+          if (!result) throw new ReviewIncompleteError();
+          upstream = result.upstream;
+          smdActive = true;
+          smdRunLog = result.log;
+          responseDecision = result.decision;
         }
-      } else {
-      // ── Existing debate + baseline branch (untouched) ─────────────────────
-      const debateEligibility = computeDebateEligibility({
-        profile: debateReq.profile,
-        enableDebateMode: ENABLE_DEBATE_MODE,
-        enableDebateAuto: ENABLE_DEBATE_AUTO && !normalizedOverride,
-        debateRequested: debateReq.requested,
-        debateOptOut: debateReq.optOut,
-        hasImages,
-        hasVideoAssets,
-        complexityScore: decision.complexityScore,
-        threshold: DEBATE_COMPLEXITY_THRESHOLD,
-      });
+      } else if (reviewPlan) {
+        // Worker token cap: challenger budget by profile (not synthesis model).
+        const workerMaxTokens = selectDebateWorkerMaxTokens(
+          debateReq.profile,
+          DEBATE_WORKER_MAX_TOKENS_GENERAL,
+          DEBATE_WORKER_MAX_TOKENS_CODE,
+          DEBATE_WORKER_MAX_TOKENS_VIDEO_UI,
+        );
 
-      // Worker token cap: challenger budget by profile (not synthesis model).
-      const workerMaxTokens = selectDebateWorkerMaxTokens(
-        debateReq.profile,
-        DEBATE_WORKER_MAX_TOKENS_GENERAL,
-        DEBATE_WORKER_MAX_TOKENS_CODE,
-        DEBATE_WORKER_MAX_TOKENS_VIDEO_UI,
-      );
-
-      if (debateEligibility.doDebate && !debateDisabledByBudget) {
         const forcedVideoUiTier = debateReq.profile === 'video_ui'
           ? resolveVideoUiDebateModelTier(providerResolver)
           : undefined;
@@ -2577,7 +2477,7 @@ Deno.serve(async (req: Request) => {
             geminiFlashThinkingLevel: normalizedGeminiFlashThinkingLevel,
             debateProfile: debateReq.profile,
             workerMaxTokens,
-            debateWasExplicit: debateReq.requested,
+            plan: reviewPlan, workerRoutes,
             resolver: providerResolver,
             ...(forcedVideoUiTier ? { forcedModelTier: forcedVideoUiTier } : {}),
             ...(debateReq.profile === 'video_ui'
@@ -2587,43 +2487,19 @@ Deno.serve(async (req: Request) => {
             meter: makeMeter,
           }),
         });
-        // On failure (no challengers succeeded), fall through to normal path with degraded reason.
-        if (debateResult) {
-          upstream = debateResult.upstream;
-          debateSynthesisMessages = debateResult.synthesisMessages;
-          debateActive = true;
-          debateProfileEffective = debateReq.profile;
-          debateTriggerEffective = debateEligibility.trigger;
-          debateOverrideHeader = debateReq.requested ? debateReq.overrideHeaderValue : '';
-          debateModelTierEffective = debateResult.debateModelTier;
-          responseDecision = debateResult.synthesisDecision;
-          debateParticipants = debateResult.participants;
-          debateUsagePromises = debateResult.usagePromises;
-        } else {
-          if (debateReq.requested) {
-            debateDegradedReason = 'debate_pipeline_failed_or_timed_out';
-          }
-          upstream = await callProviderStream(
-            decision,
-            allMessages,
-            imageAttachments,
-            controller.signal,
-            normalizedGeminiFlashThinkingLevel,
-            providerResolver,
-            makeMeter('baseline', decision.provider, decision.modelTier) ?? undefined,
-            memoryToolContext,
-          );
-        }
+        if (!debateResult) throw new ReviewIncompleteError();
+        upstream = debateResult.upstream;
+        debateSynthesisMessages = debateResult.synthesisMessages;
+        debateActive = !debateResult.draftOnly;
+        if (debateResult.draftOnly) debateDegradedReason = 'debate_draft_only';
+        debateProfileEffective = debateReq.profile;
+        debateTriggerEffective = debateEligibility.trigger;
+        debateOverrideHeader = debateReq.requested ? debateReq.overrideHeaderValue : '';
+        debateModelTierEffective = debateResult.debateModelTier;
+        responseDecision = debateResult.synthesisDecision;
+        debateParticipants = debateResult.participants;
+        debateUsagePromises = debateResult.usagePromises;
       } else {
-        if (debateReq.requested) {
-          debateDegradedReason = hasImages && debateReq.profile !== 'video_ui'
-            ? 'media_not_supported'
-            : debateReq.profile === 'video_ui' && !hasVideoAssets
-            ? 'video_required'
-            : !ENABLE_DEBATE_MODE
-            ? 'debate_mode_disabled'
-            : 'ineligible_request';
-        }
         upstream = await callProviderStream(
           decision,
           allMessages,
@@ -2635,9 +2511,16 @@ Deno.serve(async (req: Request) => {
           memoryToolContext,
         );
       }
-      } // end: else (not smdEligible)
     } catch (upstreamError) {
       releaseStreamSlot();
+      if (upstreamError instanceof ReviewIncompleteError) {
+        await settleAdmission('ledger');
+        const cancelled = req.signal.aborted;
+        await finalizeLedger(cancelled ? 'cancelled' : 'failed', cancelled ? 'client_cancelled' : 'review_incomplete');
+        return new Response(JSON.stringify({
+          error: 'review_incomplete', code: 'review_incomplete', executionId: activeExecution.id,
+        }), { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } });
+      }
       if (upstreamError instanceof BudgetExhaustedError) {
         await settleAdmission('ledger');
         await finalizeLedger('failed', 'budget_exhausted');
@@ -2719,10 +2602,14 @@ Deno.serve(async (req: Request) => {
         : status === 429 ? 'The provider is limiting requests. Wait before sending another request.'
         : 'The provider could not complete this request. Your conversation is still available.';
       await finalizeLedger('failed', error);
+      const retryDelay = status === 429 ? retryAfterSeconds(upstream.response.headers.get('Retry-After')) : undefined;
       await upstream.response.body?.cancel().catch(() => undefined);
       return new Response(JSON.stringify({ error, code: error, message, provider: responseDecision.provider }), {
         status: status === 429 || status === 402 ? status : connectionFailure ? 409 : 502,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        headers: {
+          ...CORS_HEADERS, 'Content-Type': 'application/json',
+          ...(retryDelay === undefined ? {} : { 'Retry-After': String(retryDelay) }),
+        },
       });
     }
 
@@ -2740,14 +2627,67 @@ Deno.serve(async (req: Request) => {
     }
 
     // When debate ran, preFlightCost already accurately covers all planned debate stages.
-    const effectiveCostEstimateUsd = debateActive
-      ? preFlightCost.estimatedUsd
-      : preFlightCost.estimatedUsd;
+    const effectiveCostEstimateUsd = preFlightCost.estimatedUsd;
 
     let assistantText = '';
     const finalPromptTokenCount = debateSynthesisMessages
       ? promptTokensForCost(debateSynthesisMessages, [], 0)
       : promptTokensForCost(allMessages, imageAttachments, estimatedVideoPromptTokens);
+
+    // Stream construction starts reading immediately. Validate the headers
+    // before that reader can persist or finalize an undeliverable answer.
+    const streamHeaders = new Headers({
+      ...CORS_HEADERS,
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Router-Model': responseDecision.modelTier,
+      'X-Router-Model-Id': effectiveModelId,
+      'X-Provider': responseDecision.provider,
+      // Preserve semantics: "override used or auto".
+      // If debate was explicitly requested, reflect that in X-Model-Override.
+      'X-Model-Override': debateOverrideHeader || normalizedOverride || 'auto',
+      'X-Router-Rationale': responseDecision.rationaleTag,
+      'X-Complexity-Score': responseDecision.complexityScore.toString(),
+      // Explainable route contract: compact JSON (URI-encoded for header
+      // safety) describing role/model/gateway/reason/fallback/price-basis.
+      // Derived from the actual routing decision; contains no secrets.
+      ...(responseDecision.explanation
+        ? { 'X-Route-Decision': encodeURIComponent(JSON.stringify(responseDecision.explanation)) }
+        : {}),
+      'X-Gemini-Thinking-Level': upstream.effectiveGeminiFlashThinkingLevel || 'n/a',
+      'X-Memory-Hits': String(memoryRetrieval.hits),
+      'X-Memory-Tokens': String(memoryRetrieval.tokenCount),
+      'X-Cost-Estimate-USD': effectiveCostEstimateUsd.toFixed(6),
+      'X-Cost-Pricing-Version': preFlightCost.pricingVersion,
+      // PX06: the execution identity for the client to correlate the terminal
+      // receipt (and the authenticated lookup after a disconnect).
+      'X-Prismatix-Execution-Id': activeExecution?.id ?? '',
+      // Debate headers are emitted ONLY when debate ran (or degraded headers when requested).
+      ...buildDebateHeaders({
+        debateActive,
+        debateProfile: debateProfileEffective,
+        debateTrigger: debateTriggerEffective,
+        ...(debateModelTierEffective ? { debateModelTier: debateModelTierEffective } : {}),
+        debateExecutionMode: debateActive ? debateExecutionMode : undefined,
+        costNote: 'estimated',
+        degraded: Boolean(debateDegradedReason),
+        degradedReason: debateDegradedReason,
+      }),
+      // SMD headers: emitted when SMD pipeline ran OR fast-path triggered.
+      ...(smdActive && smdRunLog ? {
+        'X-SMD-Mode': 'true',
+        'X-SMD-Issue-Count': String(smdRunLog.issueCount),
+        'X-SMD-High-Critical-Count': String(smdRunLog.highCriticalCount),
+        'X-SMD-Unresolved-Risk-Count': String(smdRunLog.unresolvedRiskCount),
+        'X-SMD-Parse-Status': (smdRunLog.skepticSchemaValid && smdRunLog.synthSchemaValid)
+          ? 'ok'
+          : 'degraded',
+        'X-SMD-Fast-Path': 'false',
+      } : smdFastPathHit ? {
+        'X-SMD-Mode': 'true',
+        'X-SMD-Fast-Path': 'true',
+      } : {}),
+    });
 
     const proxyStream = createNormalizedProxyStream({
       upstreamBody: upstream.response.body,
@@ -2786,9 +2726,9 @@ Deno.serve(async (req: Request) => {
         // terminal settlement.
         const disconnected = clientCancelled || req.signal.aborted;
         console.error('[PX06] upstream stream error:', err);
-        clearTimeout(timeoutId);
         releaseStreamSlot();
         await settleAdmission('ledger');
+        clearTimeout(timeoutId);
         if (disconnected) {
           await finalizeLedger('cancelled', 'client_cancelled');
         } else {
@@ -2824,7 +2764,7 @@ Deno.serve(async (req: Request) => {
                 tokenCount: assistantTokenCount,
                 modelUsed: `${responseDecision.provider}:${servedModelId}`,
                 attachments: [],
-                metadata: debateActive || (debateReq.requested && Boolean(debateDegradedReason))
+                metadata: debateActive || (Boolean(debateDegradedReason))
                   ? {
                       debate: {
                         active: debateActive,
@@ -2833,7 +2773,7 @@ Deno.serve(async (req: Request) => {
                         executionMode: debateExecutionMode,
                         participants: debateParticipants,
                         modelTier: debateModelTierEffective,
-                        degraded: debateReq.requested && !debateActive,
+                        degraded: Boolean(debateDegradedReason),
                         degradedReason: debateDegradedReason,
                       },
                     }
@@ -2903,10 +2843,11 @@ Deno.serve(async (req: Request) => {
           // authoritatively; if only priced calls remain pending (provider
           // reported no usage) a conservative reservation-capped estimate is
           // committed so the hold does not persist. Unknown price stays pending.
-          const fallbackEstimateUsd = debateActive
+          const fallbackEstimateUsd = debateActive || smdActive || memoryToolContext
             ? Math.max(costBreakdown.totalUsd, preFlightCost.estimatedUsd)
             : costBreakdown.totalUsd;
-          await settleAdmission('completion', { estimateUsd: fallbackEstimateUsd });
+          if (debateDegradedReason) await settleAdmission('ledger');
+          else await settleAdmission('completion', { estimateUsd: fallbackEstimateUsd });
 
           // Preliminary receipt projection to derive authoritative execution cost for cost_logs
           let interimReceipt: TerminalReceipt | undefined;
@@ -2926,9 +2867,7 @@ Deno.serve(async (req: Request) => {
           // settled (and can differ from provider-reported usage).
           const authoritativeTotalCost = interimReceipt?.settlement?.state === 'settled'
             ? interimReceipt.settlement.committedUsd
-            : debateActive
-            ? fallbackEstimateUsd
-            : costBreakdown.totalUsd;
+            : fallbackEstimateUsd;
 
           // PXQ-41 / R1: a settled row must not mix a settled total with an
           // estimated token/cost breakdown. When the ledger exposes complete
@@ -3055,62 +2994,12 @@ Deno.serve(async (req: Request) => {
       },
     });
 
+    const response = new Response(proxyStream, { headers: streamHeaders });
     streamReturned = true;
-    return new Response(proxyStream, {
-      headers: {
-        ...CORS_HEADERS,
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'X-Router-Model': responseDecision.modelTier,
-        'X-Router-Model-Id': effectiveModelId,
-        'X-Provider': responseDecision.provider,
-        // Preserve semantics: "override used or auto".
-        // If debate was explicitly requested, reflect that in X-Model-Override.
-        'X-Model-Override': debateOverrideHeader || normalizedOverride || 'auto',
-        'X-Router-Rationale': responseDecision.rationaleTag,
-        'X-Complexity-Score': responseDecision.complexityScore.toString(),
-        // Explainable route contract: compact JSON (URI-encoded for header
-        // safety) describing role/model/gateway/reason/fallback/price-basis.
-        // Derived from the actual routing decision; contains no secrets.
-        ...(responseDecision.explanation
-          ? { 'X-Route-Decision': encodeURIComponent(JSON.stringify(responseDecision.explanation)) }
-          : {}),
-        'X-Gemini-Thinking-Level': upstream.effectiveGeminiFlashThinkingLevel || 'n/a',
-        'X-Memory-Hits': String(memoryRetrieval.hits),
-        'X-Memory-Tokens': String(memoryRetrieval.tokenCount),
-        'X-Cost-Estimate-USD': effectiveCostEstimateUsd.toFixed(6),
-        'X-Cost-Pricing-Version': preFlightCost.pricingVersion,
-        // PX06: the execution identity for the client to correlate the terminal
-        // receipt (and the authenticated lookup after a disconnect).
-        'X-Prismatix-Execution-Id': activeExecution?.id ?? '',
-        // Debate headers are emitted ONLY when debate ran (or degraded headers when requested).
-        ...buildDebateHeaders({
-          debateActive,
-          debateProfile: debateProfileEffective,
-          debateTrigger: debateTriggerEffective,
-          ...(debateModelTierEffective ? { debateModelTier: debateModelTierEffective } : {}),
-          debateExecutionMode: debateActive ? debateExecutionMode : undefined,
-          costNote: 'estimated',
-          degraded: debateReq.requested && !debateActive,
-          degradedReason: debateDegradedReason,
-        }),
-        // SMD headers: emitted when SMD pipeline ran OR fast-path triggered.
-        ...(smdActive && smdRunLog ? {
-          'X-SMD-Mode': 'true',
-          'X-SMD-Issue-Count': String(smdRunLog.issueCount),
-          'X-SMD-High-Critical-Count': String(smdRunLog.highCriticalCount),
-          'X-SMD-Unresolved-Risk-Count': String(smdRunLog.unresolvedRiskCount),
-          'X-SMD-Parse-Status': (smdRunLog.skepticSchemaValid && smdRunLog.synthSchemaValid)
-            ? 'ok'
-            : 'degraded',
-          'X-SMD-Fast-Path': 'false',
-        } : smdFastPathHit ? {
-          'X-SMD-Mode': 'true',
-          'X-SMD-Fast-Path': 'true',
-        } : {}),
-      },
-    });
+    return response;
   } catch (error) {
+    // Stop outstanding provider work before waiting for the usage branch.
+    controller.abort();
     // PX05: a post-admission crash/timeout must still reach a terminal state.
     if (settleAdmissionOnExit) {
       try {
@@ -3143,6 +3032,8 @@ Deno.serve(async (req: Request) => {
     });
   } finally {
     if (!streamReturned) {
+      req.signal.removeEventListener('abort', onReqAbort);
+      releaseOnExit?.();
       clearTimeout(timeoutId);
     }
   }

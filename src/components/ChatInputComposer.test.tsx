@@ -159,6 +159,31 @@ describe('ChatInputComposer', () => {
     expect(onOpenProviderSettings).toHaveBeenCalledOnce();
   });
 
+  it('keeps the live region between start, drafts, receipts and cancellations', () => {
+    root = render(<ChatInputComposer {...defaultProps} />);
+    const live = container.querySelector('#composer-stream-status[aria-live="polite"][aria-atomic="true"]:not([role])');
+    expect(live?.textContent).toBe('');
+    act(() => root!.render(<ChatInputComposer {...defaultProps} isStreaming />));
+    expect(live?.textContent).toContain('Receiving a response');
+    const running = live?.textContent;
+    act(() => root!.render(<ChatInputComposer {...defaultProps} input='another draft' isStreaming />));
+    expect(live?.textContent).toBe(running);
+    act(() => root!.render(<ChatInputComposer {...defaultProps} streamOutcome={{ status: 'receipt' }} />));
+    expect(live).toBe(container.querySelector('#composer-stream-status'));
+    expect(live?.textContent).toBe('Response complete. Usage recording pending.');
+    act(() => root!.render(<ChatInputComposer {...defaultProps} streamOutcome={{
+      status: 'receipt', settlementState: 'settled', settledUsd: 0.000015,
+    }} />));
+    expect(live?.textContent).toBe('Response complete. Usage recorded at $0.000015.');
+    act(() => root!.render(<ChatInputComposer {...defaultProps} streamOutcome={{
+      status: 'comparison', completedResponses: 1,
+    }} />));
+    expect(live?.textContent).toBe('Comparison ended. 1 of 2 responses complete. Check each receipt for charges.');
+    expect(container.querySelector('.stream-outcome')).toBeNull();
+    act(() => root!.render(<ChatInputComposer {...defaultProps} streamOutcome={{ status: 'cancelled' }} />));
+    expect(live?.textContent).toBe('Response stopped');
+  });
+
   it('shows stop button and streaming status during active generation', () => {
     const onStop = vi.fn();
     root = render(
@@ -173,8 +198,10 @@ describe('ChatInputComposer', () => {
     const stopBtn = container.querySelector<HTMLButtonElement>('.stop-button')!;
     expect(stopBtn).not.toBeNull();
     act(() => {
+      stopBtn.focus();
       stopBtn.click();
     });
+    expect(document.activeElement).toBe(defaultProps.inputRef.current);
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 

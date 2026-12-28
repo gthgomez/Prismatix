@@ -22,6 +22,29 @@ function renderCard(validateKey: ProviderPlugins['validateKey'], result: Provide
 describe('FirstRunSetupCard connection status', () => {
   afterEach(() => { document.body.innerHTML = ''; });
 
+  it('describes malformed input and blocks implicit form submission before validation', async () => {
+    const validate = vi.fn();
+    const { container, root, plugins } = renderCard(validate);
+    const input = container.querySelector<HTMLInputElement>('#first-run-openrouter-key')!;
+    const submit = container.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    for (const value of ['short', 'test key with spaces', 'x'.repeat(513), 'test\u200Bvalue']) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(submit.disabled).toBe(true);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(input.getAttribute('aria-describedby')).toContain('first-run-format');
+      expect(container.querySelector('#first-run-format')?.textContent).toContain('8–512');
+      await act(async () => {
+        container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(validate).not.toHaveBeenCalled();
+      expect(plugins.setKey).not.toHaveBeenCalled();
+    }
+    act(() => root.unmount());
+  });
+
   it('does not let pre-save validation override unverified inventory returned after saving', async () => {
     const validateKey = vi.fn().mockResolvedValue({ provider: 'openrouter', status: 'enabled' });
     const { container, root, plugins, onSaved } = renderCard(validateKey as ProviderPlugins['validateKey'], {

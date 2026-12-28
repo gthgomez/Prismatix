@@ -1,4 +1,9 @@
 // Shared, runtime-independent contracts for owner-scoped memory and LLM tools.
+/** Use the same trigger for on-screen cost disclosure and route admission. */
+export function wantsMemoryTools(query: string): boolean {
+  return /\b(remember|recall|previous|earlier|preferences?|about me|my project|last time)\b/i.test(query);
+}
+
 export interface MemoryItem {
   id: string;
   text: string;

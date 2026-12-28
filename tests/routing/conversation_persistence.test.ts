@@ -128,9 +128,16 @@ function persistBodies(calls: FetchCall[]): Array<Record<string, unknown>> {
     .map((call) => JSON.parse(call.body) as Record<string, unknown>);
 }
 
-const STREAM_BODY =
+// Unmarked EOF after text is a broken Messages stream. Even a final usage
+// report cannot take the place of the provider's message_stop event.
+const TRUNCATED_STREAM =
   'data: {"type":"message_start","message":{"id":"m"}}\n\n' +
   'data: {"type":"content_block_delta","delta":{"text":"durable answer"}}\n\n';
+const MEASURED_STREAM =
+  'data: {"type":"message_start","message":{"id":"m","model":"haiku","usage":{"input_tokens":12}}}\n\n' +
+  'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"durable answer"}}\n\n' +
+  'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}\n\n';
+const STREAM_BODY = MEASURED_STREAM + 'data: {"type":"message_stop"}\n\n';
 
 function grantRow(): Record<string, unknown> {
   return {
@@ -201,7 +208,12 @@ function receiptPayload(): Record<string, unknown> {
 function makeRoutes(
   persist: (body: Record<string, unknown>, call: FetchCall) => Response | null,
   receipt = receiptPayload(),
+  streamBody = STREAM_BODY,
 ): (call: FetchCall) => Response | null {
+  // Each request here dispatches at most one call. Honor pending writes on
+  // interrupted streams. A separately configured final receipt exercises
+  // projection of the database's authoritative amount, including zero.
+  let measuredCost: number | null = null;
   return (call) => {
     if (call.url.includes('/auth/v1/user')) {
       return jsonResponse({ id: SUBJECT, aud: 'authenticated', role: 'authenticated' });
@@ -241,43 +253,47 @@ function makeRoutes(
       });
     }
     if (call.url.includes('/rest/v1/rpc/px03_record_model_call')) {
+      const row = JSON.parse(call.body) as Record<string, unknown>;
+      measuredCost = row.p_cost_status === 'settled' && typeof row.p_total_cost === 'number'
+        ? row.p_total_cost : null;
       return jsonResponse({
         id: 'c0000000-0000-4000-8000-0000000000dd',
-        execution_id: EXECUTION_ID,
-        stage: 'baseline',
-        participant: 'anthropic',
-        attempt_number: 1,
-        status: 'streaming',
-        input_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        input_cost: 0,
-        output_cost: 0,
-        thinking_cost: 0,
-        total_cost: 0,
-        cost_status: 'pending',
+        execution_id: row.p_execution_id,
+        stage: row.p_stage,
+        participant: row.p_participant,
+        attempt_number: row.p_attempt_number,
+        status: row.p_status,
+        input_tokens: row.p_input_tokens,
+        output_tokens: row.p_output_tokens,
+        thinking_tokens: row.p_thinking_tokens,
+        input_cost: row.p_input_cost,
+        output_cost: row.p_output_cost,
+        thinking_cost: row.p_thinking_cost,
+        total_cost: row.p_total_cost,
+        cost_status: row.p_cost_status,
       });
     }
     if (call.url.includes('/rest/v1/rpc/px05_commit_from_ledger')) {
       return jsonResponse({
-        state: 'committed',
+        state: measuredCost == null ? 'pending_reconcile' : 'committed',
         updated: true,
         reservation_id: 'r0000000-0000-4000-8000-0000000000dd',
-        committed_usd: '0.01',
-        pending_calls: 0,
+        committed_usd: String(measuredCost ?? 0),
+        pending_calls: measuredCost == null ? 1 : 0,
       });
     }
     if (call.url.includes('/rest/v1/rpc/px05_release_reservation')) {
       return jsonResponse({ state: 'released', updated: true, committed_usd: '0' });
     }
     if (call.url.includes('/rest/v1/rpc/px03_finalize_execution')) {
-      return jsonResponse({ execution: { id: EXECUTION_ID, status: 'completed' }, finalized: true });
+      const { p_status } = JSON.parse(call.body) as { p_status: string };
+      return jsonResponse({ execution: { id: EXECUTION_ID, status: p_status }, finalized: true });
     }
     if (call.url.includes('/rest/v1/rpc/px03_get_execution_receipt')) {
       return jsonResponse(receipt);
     }
     if (call.url.includes('api.anthropic.com')) {
-      return new Response(STREAM_BODY, {
+      return new Response(streamBody, {
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
       });
@@ -327,11 +343,15 @@ function freezeLegacyPricingFixtureDate(): void {
 }
 
 describe('PX07 user persist before dispatch', () => {
-  beforeEach(freezeLegacyPricingFixtureDate);
-  it('persists the ORIGINAL query with owned attachments and ordinals, before any provider call', async () => {
-    const calls = installFetchRecorder(makeRoutes(() => null));
-    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
+  let calls: FetchCall[];
+  let handler: ServeHandler;
+  beforeEach(async () => {
+    freezeLegacyPricingFixtureDate();
+    calls = installFetchRecorder(makeRoutes(() => null));
+    handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
+  });
 
+  it('persists the ORIGINAL query with owned attachments and ordinals, before any provider call', async () => {
     const res = await handler(
       routerRequest({
         conversationId: CONVERSATION_ID,
@@ -362,9 +382,6 @@ describe('PX07 user persist before dispatch', () => {
   });
 
   it('persists the ORIGINAL query while the model receives the expanded prompt', async () => {
-    const calls = installFetchRecorder(makeRoutes(() => null));
-    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
-
     const res = await handler(
       routerRequest({
         conversationId: CONVERSATION_ID,
@@ -383,9 +400,6 @@ describe('PX07 user persist before dispatch', () => {
   });
 
   it('drops a foreign image ref rather than persisting another subject path', async () => {
-    const calls = installFetchRecorder(makeRoutes(() => null));
-    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
-
     const res = await handler(
       routerRequest({
         conversationId: CONVERSATION_ID,
@@ -488,6 +502,50 @@ describe('PX07 idempotent replay', () => {
     expect(userPersists).toHaveLength(1);
     expect(providerCalls(calls)).toHaveLength(1);
     await readAll(res.body!);
+  });
+});
+
+describe('PX07 incomplete provider responses', () => {
+  beforeEach(freezeLegacyPricingFixtureDate);
+  it.each([
+    ['EOF after a text fragment', TRUNCATED_STREAM, 'pending'],
+    ['EOF after final usage', MEASURED_STREAM, 'settled'],
+    ['output limit before message_stop', STREAM_BODY.replace('end_turn', 'max_tokens'), 'settled'],
+  ] as const)('keeps only the user turn on %s', async (_reason, body, costStatus) => {
+    const calls = installFetchRecorder(makeRoutes(() => null, receiptPayload(), body));
+    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
+    const res = await handler(routerRequest({
+      conversationId: CONVERSATION_ID, query: 'Hello', modelOverride: 'anthropic:haiku',
+    }));
+    expect(res.status).toBe(200);
+    await expect(readAll(res.body!)).rejects.toThrow('provider_stream_incomplete');
+
+    // The reader is notified before the router has finished settlement. Keep
+    // the RPC recorder installed until finalization so we observe every write.
+    await vi.waitFor(() => expect(findCall(calls, 'px03_finalize_execution')).toBeGreaterThanOrEqual(0));
+    const writes = (rpc: string) => calls.filter((call) => call.url.endsWith('/rpc/' + rpc))
+      .map((call) => JSON.parse(call.body) as Record<string, unknown>);
+    expect(writes('px03_finalize_execution')).toEqual([
+      expect.objectContaining({ p_status: 'indeterminate', p_terminal_outcome: 'upstream_stream_error' }),
+    ]);
+    expect(persistBodies(calls).map((turn) => turn.p_role)).toEqual(['user']);
+    expect(providerCalls(calls)).toHaveLength(1);
+    expect(writes('px05_commit_from_ledger')).toHaveLength(1);
+    expect(writes('px05_commit_estimated')).toHaveLength(0);
+    expect(writes('px05_release_reservation')).toHaveLength(0);
+    const ledger = writes('px03_record_model_call');
+    expect(ledger).toHaveLength(2);
+    expect(ledger[0]).toMatchObject({ p_status: 'dispatched', p_cost_status: 'pending' });
+    if (costStatus === 'settled') {
+      expect(ledger[1]).toMatchObject({
+        p_cost_status: 'settled', p_input_tokens: 12, p_output_tokens: 4, p_total_cost: 0.000064,
+      });
+    } else {
+      expect(ledger[1]).toMatchObject({ p_status: 'usage_unsettled', p_cost_status: 'pending' });
+      expect(writes('px03_enqueue_reconciliation')).toContainEqual(
+        expect.objectContaining({ p_kind: 'model_call_unsettled' }),
+      );
+    }
   });
 });
 
@@ -642,7 +700,7 @@ describe('PX07 post-inference assistant persistence failure', () => {
   });
 
   it('reports transcript.saved = true when the assistant turn persists', async () => {
-    installFetchRecorder(makeRoutes(() => null));
+    const calls = installFetchRecorder(makeRoutes(() => null));
     const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
 
     const res = await handler(
@@ -655,6 +713,9 @@ describe('PX07 post-inference assistant persistence failure', () => {
 
     const receipt = receiptFromStream(await readAll(res.body!));
     expect(receipt!.transcript).toEqual({ saved: true });
+    expect(persistBodies(calls).map((turn) => [turn.p_role, turn.p_content])).toEqual([
+      ['user', 'Hello'], ['assistant', 'durable answer'],
+    ]);
   });
 
   it('reports transcript.saved = false (never true) when the assistant turn conflicts', async () => {
@@ -777,6 +838,7 @@ describe('PX07 current-priced OpenRouter persistence path', () => {
     settledCall.total_cost = '0.0137';
     (settledReceipt.reservation as Record<string, unknown>).committed_usd = '0.0137';
 
+    const routes = makeRoutes(() => null, settledReceipt);
     const calls = installFetchRecorder((call) => {
       if (call.url === 'https://openrouter.ai/api/v1/chat/completions') {
         return new Response(
@@ -792,7 +854,7 @@ describe('PX07 current-priced OpenRouter persistence path', () => {
           providers: [providerRow(OPENROUTER_HAIKU_ROUTE)],
         });
       }
-      return makeRoutes(() => null, settledReceipt)(call);
+      return routes(call);
     });
     const handler = await loadRouterHandler({
       ...BASE_ROUTER_ENV,
@@ -826,6 +888,7 @@ describe('PX07 current-priced OpenRouter persistence path', () => {
 
     const receipt = receiptFromStream(wire);
     expect(receipt?.status).toBe('completed');
+    expect(findCall(calls, 'px05_commit_estimated')).toBe(-1);
     expect(receipt?.settlement).toMatchObject({ state: 'settled', committedUsd: 0.0137 });
     expect(receipt?.transcript).toEqual({ saved: true });
 

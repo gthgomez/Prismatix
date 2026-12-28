@@ -39,7 +39,7 @@ describe('FormattedMessage', () => {
   });
 
   it('renders plain prose paragraphs cleanly', () => {
-    root = render(<FormattedMessage content='Hello world\nThis is a second line.' />);
+    root = render(<FormattedMessage content={'Hello world\nThis is a second line.'} />);
     expect(container.textContent).toContain('Hello world');
     expect(container.textContent).toContain('This is a second line.');
     expect(container.querySelectorAll('.formatted-p').length).toBe(2);
@@ -65,6 +65,18 @@ describe('FormattedMessage', () => {
     expect(pre?.textContent).toContain('const greeting: string = "hi";');
     expect(container.querySelector('.code-block-lang')?.textContent).toBe('typescript');
     expect(container.querySelector('.cursor-blink')).not.toBeNull();
+  });
+
+  it('copies only the exact source, including escapes, tabs, CRLF and embedded shorter fences', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const source = '\tprint("a\\nb")  \r\n```\r\nexit(0)';
+    const formula = '$\\nu + \\nabla f$';
+    root = render(<FormattedMessage content={formula + '\n````py\r\n' + source + '\r\n````'} />);
+    expect(container.querySelector('p')?.textContent).toBe(formula);
+    expect(container.querySelector('pre')?.textContent).toBe(source);
+    await act(async () => container.querySelector<HTMLButtonElement>('.code-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(source);
   });
 
   it('renders inline code, bold, and italic text', () => {

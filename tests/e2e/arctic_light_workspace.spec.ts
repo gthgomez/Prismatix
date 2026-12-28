@@ -520,7 +520,7 @@ test('model picker scrolls long provider filters without triggering shortcuts in
     await route.fulfill({ json: {
       routes: MOCK_CHAT_ROUTES,
       providers: ids.map((id) => ({
-        id, label: id, enabled: true, hasKey: true, status: 'enabled',
+        id, label: id, enabled: true, hasKey: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString(),
         keyLast4: '1234', offeredByDefault: false, defaultProvider: id === 'openrouter',
       })),
       defaultProvider: 'openrouter',

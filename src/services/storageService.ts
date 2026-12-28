@@ -3,7 +3,7 @@
 
 import { supabase } from '../lib/supabase';
 import { CONFIG } from '../config';
-import { devLog, devWarn, devError } from '../utils';
+import { devLog, devWarn } from '../utils';
 import type { FileUploadPayload, VideoAssetStatus } from '../types';
 
 const IMAGE_BUCKET_NAME = 'chat-uploads';
@@ -111,12 +111,6 @@ async function initVideoUpload(params: {
 }): Promise<VideoInitResponse> {
   const { intakeEndpoint } = requireVideoEndpoints();
   const token = await getAccessToken();
-  devLog('[Storage][Video] Init upload:', {
-    fileName: params.file.name,
-    mimeType: params.file.type || 'unknown',
-    sizeBytes: params.file.size,
-  });
-
   const response = await fetch(`${intakeEndpoint}/init`, {
     method: 'POST',
     headers: {
@@ -210,12 +204,9 @@ export async function uploadVideoAttachment(
   conversationId: string,
   onProgress?: (progressPercent: number) => void,
 ): Promise<VideoUploadResult> {
-  devLog('[Storage][Video] Uploading to signed URL for:', file.name);
   const init = await initVideoUpload({ file, conversationId });
   await uploadViaSignedUrl(init.signedUploadUrl, file, onProgress);
-  devLog('[Storage][Video] Signed upload complete. Finalizing asset:', init.assetId);
   await completeVideoUpload(init.assetId);
-  devLog('[Storage][Video] Finalized asset:', init.assetId);
   return {
     assetId: init.assetId,
     status: 'uploaded',
@@ -226,8 +217,7 @@ export async function uploadVideoAttachment(
  * Uploads an image attachment to Supabase Storage
  * Returns a private storage reference on success, null on failure
  *
- * IMPORTANT: This function is non-blocking - if storage fails,
- * the chat can still proceed with base64 data sent directly to the selected provider
+ * Callers must check for a failed upload before dispatching a paid request.
  *
  * @param file - The file payload with base64 image data
  * @param userId - The authenticated user's ID
@@ -249,12 +239,8 @@ export async function uploadAttachment(
     const byteArray = Uint8Array.from(byteCharacters, c => c.charCodeAt(0));
     const blob = new Blob([byteArray], { type: file.mediaType || 'application/octet-stream' });
 
-    // Generate unique path: user_id/timestamp_filename
-    const timestamp = Date.now();
-    const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
-    const filePath = `${userId}/${timestamp}_${safeName}`;
-
-    devLog('[Storage] Uploading to:', filePath);
+    // Preserve ownership without logging filenames or leaking them into URLs.
+    const filePath = `${userId}/${crypto.randomUUID()}`;
 
     // Attempt upload
     const { error: uploadError } = await supabase.storage
@@ -264,30 +250,8 @@ export async function uploadAttachment(
         upsert: false,
       });
 
-    if (uploadError) {
-      // Check for specific error types
-      if (uploadError.message?.includes('Bucket not found')) {
-        devWarn(
-          '[Storage] Bucket "' +
-            IMAGE_BUCKET_NAME +
-            '" does not exist. Create it in Supabase Dashboard -> Storage.',
-        );
-        devWarn(
-          '[Storage] Continuing without persistent storage - image will be sent as base64.',
-        );
-        return null;
-      }
-
-      devError('[Storage] Upload error:', uploadError);
-      return null;
-    }
-
-    const storageReference = toPrivateStorageReference(filePath);
-    devLog('[Storage] Upload successful:', storageReference);
-    return storageReference;
-  } catch (error) {
-    devError('[Storage] Unexpected error:', error);
-    // Return null instead of throwing - allow chat to continue
+    return uploadError ? null : toPrivateStorageReference(filePath);
+  } catch {
     return null;
   }
 }

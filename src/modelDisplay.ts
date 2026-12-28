@@ -1,3 +1,4 @@
+import { getProviderPlugin, isProviderId } from './providerRegistry';
 import type { ServingRoute } from '../supabase/functions/_shared/serving_routes';
 import { MODEL_CATALOG } from './modelCatalog';
 import type { Message, RouteExplanation, RouterModel } from './types';
@@ -85,7 +86,7 @@ export function routeRoleLabel(role?: string): string | undefined {
  * gracefully.
  */
 export function buildRouteExplanationRows(
-  msg: Pick<Message, 'routeInfo' | 'cost'>,
+  msg: Pick<Message, 'routeInfo' | 'cost' | 'provider'>,
 ): { rows: RouteExplanationRow[]; priceWarning?: string } {
   const info: RouteExplanation | undefined = msg.routeInfo;
   if (!info) return { rows: [] };
@@ -101,10 +102,13 @@ export function buildRouteExplanationRows(
   rows.push({ label: 'Why', value: info.reason });
 
   if (info.gateway) {
-    rows.push({
-      label: 'Gateway',
-      value: GATEWAY_LABELS[info.gateway] ?? info.gateway,
-    });
+    // The account router also uses direct_fallback for direct API and
+    // routed connections. Only fallbackUsed records an actual retry.
+    const provider = msg.provider && isProviderId(msg.provider) ? msg.provider : undefined;
+    const gateway = info.gateway === 'direct_fallback' && provider
+      ? GATEWAY_LABELS[provider] ?? getProviderPlugin(provider).label
+      : GATEWAY_LABELS[info.gateway] ?? info.gateway;
+    rows.push({ label: 'Gateway', value: gateway });
   }
 
   if (info.fallbackUsed !== undefined) {
@@ -125,7 +129,7 @@ export function buildRouteExplanationRows(
   }
 
   const priceWarning = info.priceKnown === false
-    ? 'Pricing for this model is unknown — Auto blocked the send (fail-closed cost safety).'
+    ? 'Pricing for this model is unknown. Check the provider account for the actual charge.'
     : undefined;
 
   return { rows, priceWarning };

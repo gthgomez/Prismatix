@@ -1,0 +1,34 @@
+/* Keep the pager outside the scrolling listbox so both pages are reachable
+   even when long route identifiers wrap to several lines. */
+.composer-route-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: 0.5rem;
+  padding-inline: 0.75rem;
+  border-bottom: 1px solid var(--color-border-subtle);
+  color: var(--color-text);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.composer-route-pages button {
+  flex: none;
+  width: 44px;
+  min-height: 44px;
+  font: inherit;
+  font-size: 1.5rem;
+  color: var(--color-text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.composer-route-pages button:hover:enabled { background: var(--color-surface-hover); }
+.composer-route-pages button:disabled { opacity: 0.45; cursor: default; }
+.composer-model-popover:has(.composer-route-pages) { overflow-y: auto; }
+.composer-model-popover:has(.composer-route-pages) .composer-model-scroll-area {
+  min-height: min(7rem, 34dvh);
+}

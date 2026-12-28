@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { MemoryRpcClient } from "../../supabase/functions/_shared/memory_contract";
 import { handleMemoryRequest } from "../../supabase/functions/memory/index";
 
 const subject = "11111111-1111-4111-8111-111111111111";
@@ -6,7 +7,7 @@ function fixture(user: string | null = subject) {
   const rpc = vi.fn(async (
     name: string,
     _params?: Record<string, unknown>,
-  ): Promise<{ data: unknown; error: { message?: string } | null }> => ({
+  ): Promise<{ data: unknown; error: { message?: string; code?: string } | null }> => ({
     data: name === "get_access_grant"
       ? {
         subject_id: subject,
@@ -141,5 +142,89 @@ describe("authenticated memory controls", () => {
         },
       )).status,
     ).toBe(503);
+  });
+});
+
+describe("atomic memory corrections", () => {
+  const id = "22222222-2222-4222-8222-222222222222";
+  const text = "My   editor is Vim";
+  const saved = {
+    id: "33333333-3333-4333-8333-333333333333",
+    text,
+    state: "active",
+    kind: "fact",
+    basis: "manual",
+    expires_at: null,
+    sources: [],
+  };
+  const unavailable = { error: "memory_storage_unavailable" };
+
+  async function correct(reply: MemoryRpcClient["rpc"], draft = text) {
+    const client = fixture();
+    const grant = client.rpc.getMockImplementation()!;
+    client.rpc.mockImplementation(async (name, params) =>
+      name === "get_access_grant" ? grant(name, params) : reply(name, params)
+    );
+    const response = await handleMemoryRequest(request({ action: "correct", id, text: draft }), {
+      getEnv: env,
+      createClient: () => client,
+    });
+    // No read-then-write race, local fingerprint guesses or retry through
+    // the older upsert RPC when the new migration is unavailable.
+    expect(client.rpc.mock.calls.map(([name]) => name)).toEqual(["get_access_grant", "memory_correct"]);
+    expect(client.rpc).toHaveBeenCalledWith("memory_correct", {
+      p_subject_id: subject, p_item_id: id, p_text: draft.trim(),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+
+  it.each([
+    "  My   editor is Vim  ", "My city is İZMIR", "My CODE is ΟΣ",
+    "My home is\u00a0BLUE", "My distance is 8\u202fKM", "My city is Évora",
+  ])("leaves database comparison authoritative for %s", async (draft) => {
+    const data = { ...saved, text: draft.trim() };
+    const result = await correct(async () => ({ data, error: null }), draft);
+    expect(result).toEqual({ status: 200, body: data });
+  });
+
+  it("maps stale sources and destination collisions to one private conflict", async () => {
+    const error = { code: "PT409", message: "memory_conflict", details: "private diagnostic" };
+    const result = await correct(async () => ({ data: null, error }));
+    expect(result).toEqual({ status: 409, body: { error: "memory_conflict" } });
+  });
+
+  it.each([
+    { code: "PT409", message: "unrelated conflict" },
+    { code: "23505", message: "memory_conflict" },
+    { code: "PGRST202", message: "RPC not found" },
+    { code: "42501", message: "permission denied" },
+  ])("keeps other storage errors private without fallback ($code)", async (error) => {
+    const result = await correct(async () => ({ data: saved, error }));
+    expect(result).toEqual({ status: 503, body: unavailable });
+  });
+
+  it("never retries on an interrupted response", async () => {
+    const result = await correct(async () => { throw new Error("private transport failure"); });
+    expect(result).toEqual({ status: 503, body: unavailable });
+  });
+
+  it.each([
+    [null], [[]], [{}], [{ ...saved, id }], [{ ...saved, id: "invalid" }],
+    [{ ...saved, state: "superseded" }], [{ ...saved, text: "old value" }],
+    [{ ...saved, basis: "legacy" }], [{ ...saved, kind: "summary" }],
+    [{ ...saved, sources: null }], [{ ...saved, expires_at: "2000-01-01T00:00:00Z" }],
+  ])("rejects an unconfirmed replacement %#", async (data) => {
+    const result = await correct(async () => ({ data, error: null }));
+    expect(result).toEqual({ status: 503, body: unavailable });
+  });
+
+  it("rejects caller-supplied ownership before any correction", async () => {
+    const client = fixture();
+    const response = await handleMemoryRequest(
+      request({ action: "correct", id, text, p_subject_id: id }),
+      { getEnv: env, createClient: () => client },
+    );
+    expect(response.status).toBe(400);
+    expect(client.rpc.mock.calls.map(([name]) => name)).toEqual(["get_access_grant"]);
   });
 });

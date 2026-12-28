@@ -48,7 +48,7 @@ test('verified first-run connection sends once and reloads fixture-persisted out
       fixture.enabled = false;
     }
     const providers = fixture.connected
-      ? [{ id: 'openrouter', label: 'OpenRouter', enabled: fixture.enabled, hasKey: true, keyLast4: '0701', offeredByDefault: true, defaultProvider: true, status: 'enabled', inventoryStatus: 'verified', qualifiedModelCount: fixture.enabled ? MOCK_CHAT_ROUTES.length : 0 }]
+      ? [{ id: 'openrouter', label: 'OpenRouter', enabled: fixture.enabled, hasKey: true, keyLast4: '0701', offeredByDefault: true, defaultProvider: true, status: 'enabled', inventoryStatus: 'verified', lastSuccessfulRefresh: new Date().toISOString(), qualifiedModelCount: fixture.enabled ? MOCK_CHAT_ROUTES.length : 0 }]
       : [{ id: 'openrouter', label: 'OpenRouter', enabled: false, hasKey: false, keyLast4: null, offeredByDefault: true, defaultProvider: true, status: 'not_configured' }];
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers, defaultProvider: null, routes: fixture.enabled ? MOCK_CHAT_ROUTES : [] }) });
   });
@@ -150,7 +150,9 @@ test('verified first-run connection sends once and reloads fixture-persisted out
   await settingsTrigger.click();
   const dialog = page.getByRole('dialog', { name: 'Provider plug-ins' });
   await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAttribute('aria-modal', 'true');
   await expect(dialog.getByRole('button', { name: 'Close provider plug-ins' })).toBeFocused();
+  await expect(dialog.getByRole('button', { name: 'Close provider plug-ins' })).toHaveAccessibleDescription('Press Escape to close this dialog.');
   await dialog.getByRole('button', { name: 'Close provider plug-ins' }).click();
   await expect(settingsTrigger).toBeFocused();
   const demo = page.getByRole('link', { name: 'Try the public demo' });

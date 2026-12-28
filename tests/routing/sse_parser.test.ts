@@ -19,6 +19,16 @@ import {
 } from '../../src/sseParser.ts';
 
 describe('client sseParser re-export', () => {
+  it('bounds an unterminated line and many small lines in the same event', () => {
+    const big = 'x'.repeat(2 ** 20);
+    expect(() => createSseParser().push('data: ' + big)).toThrow(/event.*too large/i);
+    const many = createSseParser();
+    expect(() => {
+      for (let i = 0; i < 1025; i++) many.push('data: ' + 'x'.repeat(1024) + '\n');
+    }).toThrow(/event.*too large/i);
+    const normal = createSseParser();
+    for (let i = 0; i < 1025; i++) expect(normal.push('data: ' + 'x'.repeat(1024) + '\n\n')).toHaveLength(1);
+  });
   it('re-exports the shared parser functions (one authority, no second parser)', () => {
     expect(clientCreateSseParser).toBe(createSseParser);
     expect(clientEncodeSseEvent).toBe(encodeSseEvent);

@@ -86,6 +86,32 @@ function reservation(overrides: Partial<RawReceiptReservation> = {}): RawReceipt
 }
 
 describe('projectReceipt', () => {
+  it('distinguishes placeholder counters on an unsettled call from a settled zero', () => {
+    const zeros = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0,
+      input_cost: 0, output_cost: 0, thinking_cost: 0, total_cost: 0 };
+    const receipt = projectReceipt({
+      execution: execution(), reservation: reservation({ state: 'held' }),
+      calls: [call({ ...zeros, cost_status: 'pending' }), call({ ...zeros, attempt_number: 2 })],
+    });
+    expect(receipt.calls[0]).not.toHaveProperty('usage');
+    expect(receipt.calls[0]).not.toHaveProperty('costs');
+    expect(receipt.calls[1]).toMatchObject({
+      usage: { promptTokens: 0, completionTokens: 0, reasoningTokens: 0 },
+      costs: { inputUsd: 0, outputUsd: 0, thinkingUsd: 0 },
+    });
+  });
+
+  it.each([Number.MAX_SAFE_INTEGER + 1, '9007199254740993', '1e3', '0x3', '-0', ' 43', '02', '1.00'])(
+    'withholds a breakdown for invalid token encoding %s', (input_tokens) => {
+      const receipt = projectReceipt({
+        execution: execution(), reservation: reservation(),
+        calls: [call({ input_tokens, output_tokens: 0, thinking_tokens: 0 })],
+      });
+      expect(receipt.calls[0]).not.toHaveProperty('usage');
+      expect(receipt.settlement.state).toBe('settled');
+    },
+  );
+
   it('projects a settled execution with its finalized timestamp', () => {
     const receipt = projectReceipt({
       execution: execution(),
@@ -1361,31 +1387,29 @@ describe('PX06 outer catch: post-admission crash finalizes indeterminate', () =>
       return null;
     });
 
-    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV });
-
+    const handler = await loadRouterHandler({ ...BASE_ROUTER_ENV, MAX_ACTIVE_STREAMS_PER_USER: '1' });
     debateHeaderInject.shouldThrow = true;
-    let res: Response;
     try {
-      res = await handler(
-        routerRequest({
-          conversationId: STREAM_CONVERSATION_ID,
-          query: 'Hello from Prism',
-          platform: 'mobile',
-          history: [],
-          modelOverride: 'anthropic:haiku',
-        }),
-      );
+      // The same user can reach the header stage again only if the slot was
+      // released. No background reader may persist or finalize a second time.
+      for (const attempt of [1, 2]) {
+        const res = await handler(
+          routerRequest({
+            conversationId: STREAM_CONVERSATION_ID,
+            query: 'Hello from Prism',
+            platform: 'mobile',
+            history: [],
+            modelOverride: 'anthropic:haiku',
+          }),
+        );
+        expect(res.status).toBe(500);
+        expect(finalizeBodies).toHaveLength(attempt);
+        expect(finalizeBodies[attempt - 1]).toMatchObject({
+          p_status: 'indeterminate', p_terminal_outcome: 'aborted',
+        });
+      }
     } finally {
       debateHeaderInject.shouldThrow = false;
     }
-
-    // The injected throw happens outside the upstream try/catch (while building
-    // the stream response headers) and is caught by the outer catch.
-    expect(res.status).toBe(500);
-
-    const finalize = finalizeBodies.find((body) => body.p_status !== undefined);
-    expect(finalize).toBeTruthy();
-    expect(finalize!.p_status).toBe('indeterminate');
-    expect(finalize!.p_terminal_outcome).toBe('aborted');
   });
 });

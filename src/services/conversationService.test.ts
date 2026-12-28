@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { createClient } from '@supabase/supabase-js';
 import {
+  archiveConversation,
+  bulkArchiveConversations,
   deleteConversation,
+  renameConversation,
+  setConversationTags,
+  getConversationProjectId,
   listConversations,
   loadConversation,
   parseModelUsed,
@@ -48,6 +53,10 @@ class FakeQuery {
   }
   delete(): this {
     this.calls.push('delete');
+    return this;
+  }
+  update(): this {
+    this.calls.push('update');
     return this;
   }
   maybeSingle(): Promise<QResult> {
@@ -109,6 +118,25 @@ function makeClient(fromResults: Record<string, QResult[]> = {}): FakeClient {
 function imageRef(storageRef: string, ordinal = 0): AttachmentRef {
   return { ordinal, kind: 'image', storageRef, videoAssetId: null, available: true };
 }
+
+describe('getConversationProjectId', () => {
+  it('distinguishes a valid empty project from a missing or inaccessible chat', async () => {
+    const fake = makeClient({ conversations: [
+      { data: [{ id: CONV, project_id: null }], error: null },
+      { data: [{ id: CONV, project_id: MSG }], error: null },
+      { data: [], error: null },
+      { data: [{ id: MSG, project_id: null }], error: null },
+      { data: null, error: { message: 'unavailable' } },
+    ] });
+    const load = () => getConversationProjectId(fake.client as never, CONV);
+    await expect(load()).resolves.toBeNull();
+    await expect(load()).resolves.toBe(MSG);
+    await expect(load()).rejects.toThrow('conversation_unavailable');
+    await expect(load()).rejects.toThrow('conversation_unavailable');
+    await expect(load()).rejects.toThrow('conversation_unavailable');
+    expect(fake.queries.conversations![0]!.calls).toContain('eq:id=' + CONV);
+  });
+});
 
 describe('listConversations', () => {
   it('bounds the nested preview query independently of conversation pagination', async () => {
@@ -377,6 +405,27 @@ describe('loadConversation', () => {
     expect(messages[messages.length - 1]!.id).toBe('msg-60');
   });
 
+  it.each([null, undefined, '', '  ', '0x10', false, -1, 1e-9, 1e6, '1000000.00', Number.NaN, Number.POSITIVE_INFINITY, 'unknown'])(
+    'never turns invalid saved costs (%j) into a settled amount', async amount => {
+      const fake = makeClient({
+        messages: [{ data: [{ id: MSG, role: 'assistant', content: 'Receipt', execution_id: CONV }], error: null }],
+        cost_logs: [{ data: [{ idempotency_key: CONV, total_cost: amount, cost_status: 'settled' }], error: null }],
+      });
+      const [message] = await loadConversation(fake.client as never, CONV);
+      expect(message?.provenance?.cost?.totalUsd).toBeUndefined();
+      expect(message?.provenance?.cost?.costStatus).toBe('unknown');
+    },
+  );
+
+  it.each([0, '0.000000', '0.010300', 0.000001, 999999.999999])('keeps confirmed numeric amounts including zero (%s)', async amount => {
+    const fake = makeClient({
+      messages: [{ data: [{ id: MSG, role: 'assistant', content: 'Receipt', execution_id: CONV }], error: null }],
+      cost_logs: [{ data: [{ idempotency_key: CONV, total_cost: amount, cost_status: 'settled' }], error: null }],
+    });
+    const [message] = await loadConversation(fake.client as never, CONV);
+    expect(message?.provenance?.cost).toMatchObject({ totalUsd: Number(amount), costStatus: 'settled' });
+  });
+
   it('rehydrates provenance and cost by joining messages with cost_logs on execution_id', async () => {
     const EXEC_ID = '99999999-9999-4999-8999-999999999999';
     const fake = makeClient({
@@ -637,6 +686,35 @@ describe('signAttachment', () => {
   });
 });
 
+describe('history write receipts', () => {
+  it.each([null, { id: 'different' }])('rejects missing or unrelated records %j', async data => {
+    const fake = makeClient({
+      messages: [{ data: [{ attachments: [imageRef('supabase://chat-uploads/u/a.png')] }], error: null }],
+      conversations: Array.from({ length: 4 }, () => ({ data, error: null })),
+    });
+    const client = fake.client as never;
+    await expect(archiveConversation(client, CONV)).resolves.toBe(false);
+    await expect(setConversationTags(client, CONV, ['trial'])).resolves.toBe(false);
+    await expect(renameConversation(client, CONV, 'New title')).rejects.toThrow('rename_conversation_failed');
+    await expect(deleteConversation(client, CONV)).rejects.toThrow('delete_conversation_failed');
+    expect(fake.removed).toEqual([]);
+    expect(fake.queries.messages).toHaveLength(1);
+    for (const query of fake.queries.conversations!) expect(query.calls).toContain('select:id');
+  });
+
+  it('counts only acknowledged distinct archive writes', async () => {
+    for (const count of [null, 0, 1, 2]) {
+      const client = { from: () => ({ update: () => ({ in: (column: string, ids: string[]) => {
+        expect(column).toBe('id');
+        expect(ids).toEqual(['a', 'b']);
+        return Promise.resolve({ count, error: null });
+      } }) }) };
+      expect(await bulkArchiveConversations(client as never, ['a', 'a', 'b']))
+        .toEqual({ success: count === 2, modifiedCount: count ?? 0 });
+    }
+  });
+});
+
 describe('deleteConversation', () => {
   it('deletes the conversation rows and removes objects referenced solely by it', async () => {
     const sole = 'supabase://chat-uploads/u/sole.png';
@@ -652,7 +730,7 @@ describe('deleteConversation', () => {
         { data: [], error: null },
         { data: [{ id: 'other' }], error: null },
       ],
-      conversations: [{ data: null, error: null }],
+      conversations: [{ data: { id: CONV }, error: null }],
     });
 
     await deleteConversation(fake.client as never, CONV);
@@ -668,7 +746,7 @@ describe('deleteConversation', () => {
         { data: [{ attachments: [imageRef('supabase://chat-uploads/u/a.png')], image_url: null }], error: null },
         { data: null, error: { message: 'offline' } },
       ],
-      conversations: [{ data: null, error: null }],
+      conversations: [{ data: { id: CONV }, error: null }],
     });
     await expect(deleteConversation(fake.client as never, CONV)).resolves.toEqual({ cleanupIncomplete: true });
     expect(fake.removed).toEqual([]);

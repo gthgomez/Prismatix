@@ -33,6 +33,18 @@ export function getScopedStorageKey(userId?: string | null): string {
 
 type WorkspaceSwitch = 'compare' | 'research';
 
+function restorePreferences(input: unknown): UserPreferences {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ...DEFAULT_PREFERENCES, maxSpendCap: 0 };
+  }
+  const prefs = input as Partial<UserPreferences>;
+  const limit = prefs.maxSpendCap;
+  // A damaged stored limit is not consent to remove the cap. Keep free
+  // requests available until the user chooses another limit.
+  const maxSpendCap = limit == null ? null : Number.isFinite(limit) && limit >= 0 ? limit : 0;
+  return { ...DEFAULT_PREFERENCES, ...prefs, maxSpendCap };
+}
+
 export function readWorkspaceSwitch(userId: string | undefined, mode: WorkspaceSwitch): boolean {
   try {
     return Boolean(userId && localStorage.getItem(`${getScopedStorageKey(userId)}.${mode}`) === 'true');
@@ -58,7 +70,11 @@ export function getLocalPreferences(userId?: string | null): UserPreferences {
     const key = getScopedStorageKey(userId);
     const raw = window.localStorage.getItem(key);
     if (!raw) return DEFAULT_PREFERENCES;
-    return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) };
+    try {
+      return restorePreferences(JSON.parse(raw));
+    } catch {
+      return { ...DEFAULT_PREFERENCES, maxSpendCap: 0 };
+    }
   } catch {
     return DEFAULT_PREFERENCES;
   }
@@ -123,7 +139,7 @@ export async function fetchServerPreferences(
       return local;
     }
 
-    const remotePrefs = (data.preferences || {}) as Partial<UserPreferences>;
+    const remotePrefs = restorePreferences(data.preferences ?? {});
     const remoteUpdatedAt = data.updated_at ? new Date(data.updated_at).getTime() : 0;
     const localUpdatedAt = local.updatedAt ? new Date(local.updatedAt).getTime() : 0;
 
@@ -165,11 +181,11 @@ export async function saveServerPreferences(
     if (!user || (expectedUserId && user.id !== expectedUserId)) return { success: false };
 
     const current = getLocalPreferences(user.id);
-    const merged: UserPreferences = {
+    const merged = restorePreferences({
       ...current,
       ...updated,
       updatedAt: new Date().toISOString(),
-    };
+    });
 
     // Update local cache immediately with account scoping
     setLocalPreferences(merged, user.id);

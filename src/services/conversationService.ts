@@ -11,6 +11,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DebateParticipant, RouterModel, RouterProvider, RouteRole } from '../types';
 import { isKnownModel } from '../modelCatalog';
+import { graphemePrefix } from '../utils/graphemePrefix';
 import { parseCompareGroup } from './compareGroups';
 import {
   parseStorageReference,
@@ -33,6 +34,16 @@ export interface LoadedMessageCost {
   totalUsd?: number;
   pricingVersion?: string;
   costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown';
+}
+
+// PostgREST may encode numeric(12,6) as a decimal string. Empty values and
+// coercible non-numbers must never acquire a settled zero-dollar receipt.
+function storedAmount(value: unknown): number | undefined {
+  const amount = typeof value === 'string' && /^\d{1,6}(?:\.\d{1,6})?$/.test(value)
+    ? Number(value) : value;
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0 || amount >= 1_000_000) return;
+  const micros = amount * 1_000_000;
+  return Math.abs(micros - Math.round(micros)) <= Number.EPSILON * Math.abs(micros) * 2 ? amount : undefined;
 }
 
 export interface LoadedMessageProvenance {
@@ -59,6 +70,8 @@ export interface LoadedMessage {
   provenance?: LoadedMessageProvenance;
   metadata?: Record<string, unknown>;
   debateParticipants?: DebateParticipant[];
+  debateDegraded?: boolean;
+  debateDegradedReason?: string;
   debateProfile?: string;
   debateTrigger?: string;
   debateExecutionMode?: 'auto' | 'manual';
@@ -228,7 +241,7 @@ export async function listConversations(
   return ((data ?? []) as Array<Record<string, unknown>>).map((row) => {
     const title = typeof row.title === 'string' ? row.title : null;
     const first = Array.isArray(row.messages) ? row.messages[0] as Record<string, unknown> | undefined : undefined;
-    const preview = typeof first?.content === 'string' ? first.content.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    const preview = typeof first?.content === 'string' ? graphemePrefix(first.content.replace(/\s+/g, ' ').trim(), 120) : '';
     return {
       id: String(row.id),
       title: (!title?.trim() || title.trim() === 'New Chat') && preview ? preview : title,
@@ -250,11 +263,12 @@ export async function archiveConversation(
   conversationId: string,
   archived: boolean = true,
 ): Promise<boolean> {
-  const { error } = await client
+  const { data, error } = await client
     .from('conversations')
     .update({ archived })
-    .eq('id', conversationId);
-  return !error;
+    .eq('id', conversationId)
+    .select('id').maybeSingle();
+  return !error && data?.id === conversationId;
 }
 
 /**
@@ -272,11 +286,12 @@ export async function setConversationTags(
         .filter((t) => t.length > 0),
     ),
   );
-  const { error } = await client
+  const { data, error } = await client
     .from('conversations')
     .update({ tags: cleanedTags })
-    .eq('id', conversationId);
-  return !error;
+    .eq('id', conversationId)
+    .select('id').maybeSingle();
+  return !error && data?.id === conversationId;
 }
 
 /**
@@ -288,11 +303,12 @@ export async function bulkArchiveConversations(
   archived: boolean = true,
 ): Promise<{ success: boolean; modifiedCount: number }> {
   if (conversationIds.length === 0) return { success: true, modifiedCount: 0 };
+  const ids = Array.from(new Set(conversationIds));
   const { error, count } = await client
     .from('conversations')
     .update({ archived }, { count: 'exact' })
-    .in('id', conversationIds);
-  return { success: !error, modifiedCount: count ?? (error ? 0 : conversationIds.length) };
+    .in('id', ids);
+  return { success: !error && count === ids.length, modifiedCount: count ?? 0 };
 }
 
 /**
@@ -303,11 +319,13 @@ export async function assignConversationProject(
   conversationId: string,
   projectId: string | null,
 ): Promise<boolean> {
-  const { error } = await client
+  const { data, error } = await client
     .from('conversations')
     .update({ project_id: projectId })
-    .eq('id', conversationId);
-  return !error;
+    .eq('id', conversationId)
+    .select('id, project_id')
+    .maybeSingle();
+  return !error && data?.id === conversationId && data.project_id === projectId;
 }
 
 /**
@@ -319,13 +337,14 @@ export async function getConversationProjectId(
 ): Promise<string | null> {
   const { data, error } = await client
     .from('conversations')
-    .select('project_id')
+    .select('id, project_id')
     .eq('id', conversationId)
-    .maybeSingle();
-  if (error || !data) return null;
-  return typeof (data as Record<string, unknown>).project_id === 'string'
-    ? ((data as Record<string, unknown>).project_id as string)
-    : null;
+    .limit(1);
+  // RLS returns no rows for a stale or inaccessible selection. Only a real
+  // conversation whose project_id is null may resume as a project-free chat.
+  const row = data?.find(item => item.id === conversationId);
+  if (error || !row) throw new Error('conversation_unavailable');
+  return typeof row.project_id === 'string' ? row.project_id : null;
 }
 
 /**
@@ -371,7 +390,7 @@ export async function loadConversation(
   const costLogsByExecutionId = new Map<
     string,
     {
-      totalCost: number;
+      totalCost?: number;
       pricingVersion?: string;
       routeRationale?: string;
       complexityScore?: number;
@@ -385,8 +404,9 @@ export async function loadConversation(
     for (const cl of costLogsResult.data as Array<Record<string, unknown>>) {
       if (typeof cl.idempotency_key === 'string' && cl.idempotency_key) {
         const rawStatus = typeof cl.cost_status === 'string' ? cl.cost_status : undefined;
+        const totalCost = storedAmount(cl.total_cost);
         const costStatus: 'settled' | 'pending' | 'estimated' | 'unknown' =
-          rawStatus === 'settled'
+          rawStatus === 'settled' && totalCost !== undefined
             ? 'settled'
             : rawStatus === 'pending'
             ? 'pending'
@@ -395,7 +415,7 @@ export async function loadConversation(
             : 'unknown';
 
         costLogsByExecutionId.set(cl.idempotency_key, {
-          totalCost: typeof cl.total_cost === 'number' ? cl.total_cost : Number(cl.total_cost ?? 0),
+          totalCost,
           pricingVersion: typeof cl.pricing_version === 'string' ? cl.pricing_version : undefined,
           routeRationale: typeof cl.route_rationale === 'string' ? cl.route_rationale : undefined,
           complexityScore: typeof cl.complexity_score === 'number' ? cl.complexity_score : undefined,
@@ -581,12 +601,15 @@ export async function deleteConversation(
     }
   }
 
-  const { error: deleteError } = await client
+  const { data: deleted, error: deleteError } = await client
     .from('conversations')
     .delete()
-    .eq('id', conversationId);
-  if (deleteError) {
-    throw new Error(`delete_conversation_failed: ${deleteError.message ?? 'unknown'}`);
+    .eq('id', conversationId)
+    .select('id').maybeSingle();
+  // A filtered write can affect zero rows with no transport error. Never
+  // delete files before a receipt identifies the conversation we removed.
+  if (deleteError || deleted?.id !== conversationId) {
+    throw new Error('delete_conversation_failed: unconfirmed deletion');
   }
 
   let cleanupIncomplete = false;
@@ -634,14 +657,15 @@ export async function renameConversation(
   conversationId: string,
   title: string,
 ): Promise<void> {
-  const trimmed = title.trim().slice(0, 120);
+  const trimmed = graphemePrefix(title.trim(), 120);
   if (!trimmed) throw new Error('rename_conversation_failed: empty title');
-  const { error } = await client
+  const { data, error } = await client
     .from('conversations')
     .update({ title: trimmed })
-    .eq('id', conversationId);
-  if (error) {
-    throw new Error(`rename_conversation_failed: ${error.message ?? 'unknown'}`);
+    .eq('id', conversationId)
+    .select('id').maybeSingle();
+  if (error || data?.id !== conversationId) {
+    throw new Error('rename_conversation_failed: unconfirmed update');
   }
 }
 

@@ -66,8 +66,18 @@ export interface ProviderInventory {
 export const INVENTORY_FRESHNESS_MS = 24 * 60 * 60 * 1000;
 
 export function isCurrentRouteTariff(tariff: RouteTariff | null | undefined, now = Date.now()): boolean {
-  return Boolean(tariff?.version && tariff.source &&
-    (tariff.expiresAt === undefined || Date.parse(tariff.expiresAt) > now));
+  return Boolean(typeof tariff?.version === 'string' && tariff.version.trim() &&
+    typeof tariff.source === 'string' && tariff.source.trim() &&
+    (tariff.expiresAt === undefined || (typeof tariff.expiresAt === 'string' && Date.parse(tariff.expiresAt) > now)));
+}
+
+/** One conservative projection for the draft UI and router admission. This is
+ * not a reservation or settled usage. Round once, before converting to USD. */
+export function projectRouteUsd(tariff: RouteTariff, promptTokens: number, projectedOutputTokens: number): number {
+  const inputRate = Math.max(tariff.inputPerMillion, tariff.cachedReadPerMillion ?? 0, tariff.cachedWritePerMillion ?? 0);
+  const outputRate = Math.max(tariff.outputPerMillion, tariff.reasoningPerMillion ?? 0);
+  const micros = promptTokens * inputRate + projectedOutputTokens * outputRate + (tariff.requestUsd ?? 0) * 1_000_000;
+  return Math.ceil(micros) / 1_000_000;
 }
 
 export function isCurrentInventory(inventory: ProviderInventory | null | undefined, now = Date.now()): inventory is ProviderInventory {

@@ -27,7 +27,7 @@ import {
   type RecordModelCallInput,
 } from './execution_store.ts';
 import type { ExecutionOutputBudget } from './admission.ts';
-import type { NormalizedUsage } from './usage.ts';
+import { normalizeUsage, type NormalizedUsage } from './usage.ts';
 import type { ServingRoute } from '../_shared/serving_routes.ts';
 
 export type { NormalizedUsage } from './usage.ts';
@@ -73,6 +73,8 @@ export interface PriceSnapshot {
   billingArrangement?: ServingRoute['tariff']['billing'];
   tariffSource?: string;
   servingRouteId?: string;
+  upstreamId?: string;
+  canonicalId?: string;
   upstreamProtocol?: ServingRoute['protocol'];
 }
 
@@ -81,12 +83,21 @@ export function priceSnapshotForRoute(route: ServingRoute): PriceSnapshot {
   return {
     pricingVersion: tariff.version, tariffSource: tariff.source,
     billingArrangement: tariff.billing, servingRouteId: route.id, upstreamProtocol: route.protocol,
+    upstreamId: route.upstreamId, canonicalId: route.canonicalId,
     inputRatePer1M: tariff.inputPerMillion, outputRatePer1M: tariff.outputPerMillion,
     thinkingRatePer1M: tariff.reasoningPerMillion ?? tariff.outputPerMillion,
     cachedReadRatePer1M: tariff.cachedReadPerMillion,
     cachedWriteRatePer1M: tariff.cachedWritePerMillion,
     requestUsd: tariff.requestUsd,
   };
+}
+
+/** Model substitution is not evidence that the selected tariff still applies.
+ * Only accept identifiers in the server's route inventory. Legacy snapshots
+ * have no route binding and retain their original settlement semantics. */
+export function matchesTariff(snapshot: PriceSnapshot | null | undefined, model: string | null | undefined): boolean {
+  if (!snapshot?.servingRouteId || model == null) return true;
+  return model.length > 0 && (model === snapshot.upstreamId || model === snapshot.canonicalId);
 }
 
 // Only documented provider response headers are correlation evidence. Never
@@ -158,23 +169,6 @@ interface ComputedCosts {
 // NORMALIZATION
 // ============================================================================
 
-function normalizeToken(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
-  return Math.floor(value);
-}
-
-function normalizeUsage(usage: NormalizedUsage | null | undefined): NormalizedUsage | null {
-  if (!usage) return null;
-  const inputTokens = normalizeToken(usage.inputTokens);
-  const outputTokens = normalizeToken(usage.outputTokens);
-  const thinkingTokens = normalizeToken(usage.thinkingTokens);
-  if (inputTokens === null || outputTokens === null || thinkingTokens === null) return null;
-  const cachedReadTokens = normalizeToken(usage.cachedReadTokens) ?? 0;
-  const cachedWriteTokens = normalizeToken(usage.cachedWriteTokens) ?? 0;
-  if (cachedReadTokens + cachedWriteTokens > inputTokens) return null;
-  return { inputTokens, outputTokens, thinkingTokens, cachedReadTokens, cachedWriteTokens };
-}
-
 function round6(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
@@ -201,9 +195,9 @@ function computeCosts(
     : finiteRate(snapshot.thinkingRatePer1M);
   if (inputRate === null || outputRate === null || thinkingRate === null) return null;
 
-  const cacheReadRate = finiteRate(snapshot.cachedReadRatePer1M ?? inputRate);
-  const cacheWriteRate = finiteRate(snapshot.cachedWriteRatePer1M ?? inputRate);
-  const fee = finiteRate(snapshot.requestUsd ?? 0);
+  const cacheReadRate = finiteRate(snapshot.cachedReadRatePer1M === undefined ? inputRate : snapshot.cachedReadRatePer1M);
+  const cacheWriteRate = finiteRate(snapshot.cachedWriteRatePer1M === undefined ? inputRate : snapshot.cachedWriteRatePer1M);
+  const fee = finiteRate(snapshot.requestUsd === undefined ? 0 : snapshot.requestUsd);
   if (cacheReadRate === null || cacheWriteRate === null || fee === null) return null;
   const cachedRead = usage.cachedReadTokens ?? 0;
   const cachedWrite = usage.cachedWriteTokens ?? 0;
@@ -211,12 +205,9 @@ function computeCosts(
   const inputCost = round6((uncached * inputRate + cachedRead * cacheReadRate + cachedWrite * cacheWriteRate) / TOKENS_PER_MILLION + fee);
   const outputCost = round6((usage.outputTokens / TOKENS_PER_MILLION) * outputRate);
   const thinkingCost = round6((usage.thinkingTokens / TOKENS_PER_MILLION) * thinkingRate);
-  return {
-    inputCost,
-    outputCost,
-    thinkingCost,
-    totalCost: round6(inputCost + outputCost + thinkingCost),
-  };
+  const totalCost = round6(inputCost + outputCost + thinkingCost);
+  if (!Number.isFinite(totalCost)) return null;
+  return { inputCost, outputCost, thinkingCost, totalCost };
 }
 
 function errorMessage(error: unknown): string {
@@ -354,7 +345,8 @@ export async function runMeteredCall<T>(
   // 3) Normalize usage and settle only when both usage and a server price are
   //    known. Anything else stays pending with a durable reconciliation job.
   const usage = input.deferSettlement ? null : normalizeUsage(outcome.usage);
-  const costs = usage ? computeCosts(input.priceSnapshot, usage) : null;
+  const modelMatches = matchesTariff(input.priceSnapshot, outcome.servedModel);
+  const costs = usage && modelMatches ? computeCosts(input.priceSnapshot, usage) : null;
 
   if (usage && costs) {
     try {
@@ -396,6 +388,7 @@ export async function runMeteredCall<T>(
       upstreamRequestId: outcome.upstreamRequestId ?? null,
       usageProvided: usage !== null,
       priceProvided: Boolean(input.priceSnapshot),
+      ...(!modelMatches ? { reason: 'served_model_mismatch' } : {}),
     });
   }
 
@@ -416,7 +409,8 @@ export async function settleMeteredCallFromUsage(
   upstreamRequestId: string | null = null,
 ): Promise<void> {
   const normalized = normalizeUsage(usage);
-  const costs = normalized ? computeCosts(input.priceSnapshot, normalized) : null;
+  const modelMatches = matchesTariff(input.priceSnapshot, resolvedModel);
+  const costs = normalized && modelMatches ? computeCosts(input.priceSnapshot, normalized) : null;
   const attemptNumber = input.attemptNumber ?? 1;
   const identity = { stage: input.stage, participant: input.participant, attemptNumber, upstreamRequestId };
   const base: RecordModelCallInput = {
@@ -440,6 +434,7 @@ export async function settleMeteredCallFromUsage(
       });
       await safeEnqueue(input.store, input.execution.id, 'model_call_unsettled', {
         ...identity, usageProvided: normalized !== null, priceProvided: Boolean(input.priceSnapshot),
+        ...(!modelMatches ? { reason: 'served_model_mismatch' } : {}),
       });
     }
     return;

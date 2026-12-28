@@ -122,7 +122,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ 
           </button>
         </div>
 
-        <div className='shortcuts-modal-body'>
+        <div className='shortcuts-modal-body' tabIndex={0} role='region' aria-label='Shortcut list'>
           {KEYBOARD_SHORTCUT_CATEGORIES.map((category) => (
             <div key={category.title} className='shortcuts-section'>
               <h3 className='shortcuts-section-heading'>{category.title}</h3>

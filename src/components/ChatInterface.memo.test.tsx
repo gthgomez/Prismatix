@@ -1,6 +1,8 @@
 // Streaming updates must not rerender earlier messages when their props are unchanged.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes';
+import { servingRouteFixture } from '../../tests/helpers/serving-route-fixtures';
 import type { ReactNode } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -8,10 +10,20 @@ import type { User } from '@supabase/supabase-js';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
+vi.mock('../services/projectService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/projectService')>(),
+  listProjects: vi.fn(async () => []),
+}));
+
 vi.mock('../lib/supabase', () => ({
   supabase: {
     auth: { getSession: vi.fn(async () => ({ data: { session: null }, error: null })) },
   },
+}));
+
+vi.mock('../services/financeTracker', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/financeTracker')>(),
+  fetchServerDailyTotal: vi.fn(async () => 0),
 }));
 
 vi.mock('../services/conversationService', async (importOriginal) => {
@@ -34,7 +46,7 @@ vi.mock('../smartFetch', async (importOriginal) => {
 });
 
 const providerPlugins = vi.hoisted(() => ({
-  routes: [],
+  routes: [] as ServingRoute[],
   providers: [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }],
   defaultProvider: 'openrouter',
   enabledProviders: new Set(['openrouter']),
@@ -152,6 +164,7 @@ describe('ChatInterface message memo', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    providerPlugins.routes = [servingRouteFixture('openrouter', 'google/gemini-3.8-flash')];
     localStorage.clear();
     sessionStorage.clear();
     chatMessageItemRenderLog.length = 0;
@@ -410,6 +423,7 @@ describe('ChatInterface message memo', () => {
       await flushPromises();
     });
     const regenerate = assistants()[0]!.querySelector<HTMLButtonElement>('.message-regenerate-btn')!;
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
     await act(async () => {
       regenerate.click();
       await flushPromises();
@@ -417,6 +431,8 @@ describe('ChatInterface message memo', () => {
     });
     const calls = (askPrismatix as unknown as ReturnType<typeof vi.fn>).mock.calls;
     expect(calls[calls.length - 1]?.[0]).toBe('First question');
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/charg|cost|bill/i));
+    confirm.mockRestore();
     expect(host.textContent).toContain('First question');
     expect(host.textContent).not.toContain('Second question');
     await act(async () => {

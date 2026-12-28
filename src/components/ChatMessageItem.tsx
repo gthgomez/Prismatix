@@ -1,6 +1,7 @@
 import '../styles/Transcript.css';
 import React, { useEffect, useState } from 'react';
-import type { Message, RouterModel } from '../types';
+import type { Message } from '../types';
+import { formatUsd } from '../utils/costFormat';
 import { assistantModelPillDisplay, buildRouteExplanationRows } from '../modelDisplay';
 import { RouteExplanationList } from './RouteExplanationList';
 import { shouldShowDebateBadges } from '../debateMode';
@@ -10,7 +11,7 @@ import { FormattedMessage } from './FormattedMessage';
 import { DebateView } from './DebateView';
 import { PrismatixPulse } from './PrismatixPulse';
 import { getCatalogEntry } from '../modelCatalog';
-import { MessageActionToolbar } from './MessageActionToolbar';
+import { MessageActionToolbar, type MessageActionToolbarProps } from './MessageActionToolbar';
 import { extractTextContent } from '../utils';
 import { chatMessageItemRenderLog } from './chatMessageItemRenderLog';
 
@@ -25,8 +26,9 @@ export interface ChatMessageItemProps {
   onToggleMetadata: (index: number) => void;
   registerRef?: (index: number, el: HTMLDivElement | null) => void;
   onCopy?: (index: number) => void;
-  onRegenerate?: (index: number, modelOverride?: RouterModel) => void;
-  onEditPrompt?: (index: number, newContent: string) => void;
+  onRegenerate?: (index: number, modelOverride?: string) => void;
+  regenerateModels?: MessageActionToolbarProps['regenerateModels'];
+  onEditPrompt?: (index: number, newContent: string) => Promise<void> | void;
   onFeedback?: (index: number, type: 'up' | 'down') => void;
   onBranch?: (index: number) => void;
   onSelectComparisonPreference?: (index: number, preferred: 'A' | 'B') => void;
@@ -45,6 +47,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
   registerRef,
   onCopy,
   onRegenerate,
+  regenerateModels,
   onEditPrompt,
   onFeedback,
   onBranch,
@@ -88,6 +91,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
     : textContent;
 
   const [isEditing, setIsEditing] = useState(false);
+  const [checkingEdit, setCheckingEdit] = useState(false);
   const [editText, setEditText] = useState(activeContent);
   const [viewedSide, setViewedSide] = useState<'A' | 'B'>();
   const activeSide = viewedSide ?? message.comparisonResults?.preferred ?? 'A';
@@ -118,9 +122,16 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
   const handleSaveEdit = () => {
     const trimmed = editText.trim();
-    if (!trimmed) return;
-    setIsEditing(false);
-    onEditPrompt?.(index, trimmed);
+    if (!trimmed || checkingEdit) return;
+    const pending = onEditPrompt?.(index, trimmed);
+    if (pending) {
+      // The parent replaces this row only after admission. A spending or
+      // file check that blocks the send leaves the revision editable.
+      setCheckingEdit(true);
+      void pending.finally(() => setCheckingEdit(false));
+    } else {
+      setIsEditing(false);
+    }
   };
 
   const handleCancelEdit = () => {
@@ -225,9 +236,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                       <div className='metadata-divider' />
                       {message.debateDegraded && (
                         <div className='metadata-item'>
-                          <span className='item-label'>Degraded</span>
+                          <span className='item-label'>Review status</span>
                           <span className='item-value' style={{ color: 'var(--color-warning, #f59e0b)' }}>
-                            {message.debateDegradedReason ? `Yes (${message.debateDegradedReason})` : 'Yes'}
+                            {message.debateDegradedReason === 'debate_draft_only' ? 'Unreviewed draft' : 'Debate unavailable'}
                           </span>
                         </div>
                       )}
@@ -387,8 +398,10 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
             <textarea
               className='message-inline-edit-textarea'
               value={editText}
+              readOnly={checkingEdit}
               onChange={(e) => setEditText(e.target.value)}
               onKeyDown={(e) => {
+                if (checkingEdit) return;
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   handleCancelEdit();
@@ -401,10 +414,12 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
               aria-label='Edit prompt'
               autoFocus
             />
+            <small>Submitting may incur a new charge and replace later messages in this view.</small>
             <div className='message-inline-edit-actions'>
               <button
                 type='button'
                 className='message-inline-edit-cancel'
+                disabled={checkingEdit}
                 onClick={handleCancelEdit}
               >
                 Cancel
@@ -413,7 +428,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                 type='button'
                 className='message-inline-edit-save'
                 onClick={handleSaveEdit}
-                disabled={!editText.trim()}
+                disabled={checkingEdit || !editText.trim()}
               >
                 Save &amp; Submit
               </button>
@@ -437,11 +452,12 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
             {(() => {
               const imageGen = message.metadata?.imageGeneration as
-                | { imageUrl?: string; prompt?: string; modelId?: string; costUsd?: number; isMock?: boolean }
+                | { imageUrl?: string; prompt?: string; modelId?: string; costUsd?: number; costStatus?: string; isMock?: boolean }
                 | undefined;
               if (!imageGen?.imageUrl) return null;
               const isPreview = imageGen.isMock === true
                 || (imageGen.isMock == null && imageGen.imageUrl.startsWith('data:image/svg+xml'));
+              const imagePrice = imageGen.costStatus === 'settled' ? formatUsd(imageGen.costUsd) : '—';
               return (
                 <div
                   className='generated-image-card'
@@ -476,7 +492,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                     }}
                   >
                     <span style={{ fontSize: '0.75rem', color: '#9ca3af' }}>
-                      {isPreview ? 'Preview placeholder • Free' : `🎨 ${imageGen.modelId} • $${imageGen.costUsd?.toFixed(4) ?? '0.0000'}`}
+                      {isPreview ? 'Preview placeholder • Free' : `🎨 ${imageGen.modelId} • ${imagePrice === '—' ? 'Cost unknown' : imagePrice}`}
                     </span>
                     <a
                       href={imageGen.imageUrl}
@@ -512,12 +528,14 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
               >
                 <span aria-hidden='true'>⚠️</span>
                 <span>
-                  Debate mode degraded to standard response{message.debateDegradedReason ? `: ${message.debateDegradedReason}` : ''}.
+                  {message.debateDegradedReason === 'debate_draft_only'
+                    ? 'The reviewers could not finish. This is the unreviewed first draft. Earlier requests may still be charged.'
+                    : 'Debate could not finish. This response has no completed review.'}
                 </span>
               </div>
             )}
 
-            {message.role === 'assistant' && message.debateParticipants && message.debateParticipants.length > 0 && (
+            {message.role === 'assistant' && !message.debateDegraded && message.debateParticipants && message.debateParticipants.length > 0 && (
               <DebateView
                 participants={message.debateParticipants}
                 executionMode={message.debateExecutionMode}
@@ -537,7 +555,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                         <span className='citation-num'>[{c.id}]</span>
                         <span className='citation-domain'>{c.domain}</span>
                         <span className='citation-title'>
-                          {c.title.length > 28 ? `${c.title.slice(0, 25)}…` : c.title}
+                          {c.title}
                         </span>
                       </>
                     );
@@ -575,18 +593,21 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                   const comparison = message.comparisonResults!;
                   const result = side === 'A' ? comparison.modelA : comparison.modelB;
                   const preferred = comparison.preferred === side;
-                  const canChoose = !isStreaming && !comparison.preferencePending
+                  const hasResponse = result.hasResponse ?? Boolean(result.content.trim());
+                  const canChoose = hasResponse && !isStreaming && !comparison.preferencePending
                     && (!result.status || result.status === 'completed');
+                  const status = result.status === 'failed' ? 'Failed'
+                    : result.status === 'stopped' ? (hasResponse ? 'Stopped · partial response' : 'Stopped before a response')
+                    : result.status === 'interrupted' ? (hasResponse ? 'Interrupted · partial response' : 'Interrupted before a response')
+                    : result.status === 'completed' && !hasResponse ? 'No response' : '';
                   return (
                     <div key={side} data-selected={activeSide === side} className={`comparison-column model-${side.toLowerCase()} ${preferred ? 'is-preferred' : ''}`}>
                       <div className='comparison-header'>
                         <span className='comparison-model-badge'>{result.model}</span>
-                        {result.status && result.status !== 'completed' && (
-                          <span role='status'>{result.status === 'failed' ? 'Failed' : result.status === 'stopped' ? 'Stopped · partial response' : 'Interrupted · partial response'}</span>
-                        )}
-                        {result.cost === undefined ? <span className='comparison-cost'>Cost unknown</span> : (
-                          <span className='comparison-cost' aria-label={`Model ${side} cost ${result.costStatus ?? 'unknown'}: ${result.cost.toFixed(4)} dollars`}>
-                            {result.costStatus === 'settled' ? '$' : '~$'}{result.cost.toFixed(4)} · {result.costStatus ?? 'unknown'}
+                        {status && <span role='status'>{status}</span>}
+                        {formatUsd(result.cost) === '—' ? <span className='comparison-cost'>Cost unknown</span> : (
+                          <span className='comparison-cost' aria-label={`Model ${side} cost ${result.costStatus ?? 'unknown'}: ${formatUsd(result.cost)}`}>
+                            {result.costStatus === 'settled' ? '' : '~'}{formatUsd(result.cost)} · {result.costStatus ?? 'unknown'}
                           </span>
                         )}
                       </div>
@@ -594,7 +615,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                         <FormattedMessage content={result.content} />
                       </div>
                       <div className='comparison-footer'>
-                        <button className='comparison-action' type='button' disabled={!result.content} onClick={() => void copyRecoveryText(result.content, side)}>
+                        <button className='comparison-action' type='button' disabled={!hasResponse || isStreaming} onClick={() => void copyRecoveryText(result.content, side)}>
                           {copiedSide === side ? 'Copied' : 'Copy response'}
                         </button>
                         <button
@@ -614,12 +635,13 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
             )}
 
             {message.transcriptSaved === false && (
-              <div className='transcript-unsaved-notice' role='alert'>
+              <div className='transcript-unsaved-notice' role='note'>
                 {message.comparisonResults?.modelA.transcriptSaved && message.comparisonResults.modelB.transcriptSaved
                   ? 'Both replies were saved individually. The side-by-side view could not be saved or confirmed.'
                   : message.comparisonResults
-                    ? 'One or both replies could not be saved or confirmed. Copy any replies you need before leaving. Sending again may create a new paid request.'
-                    : 'This response could not be saved, or its save could not be confirmed. Copy or select it before leaving. Sending again may create a new paid request.'}
+                    ? 'One or both replies could not be saved or confirmed.'
+                    : 'This response could not be saved, or its save could not be confirmed.'}
+                {' '}Copy or select it before leaving. Be aware that sending again may create a new paid request.
               </div>
             )}
             {copyFallback !== null && (
@@ -649,7 +671,8 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
                   setEditText(activeContent);
                   setIsEditing(true);
                 }}
-                onRegenerate={(override) => onRegenerate?.(index, override)}
+                onRegenerate={onRegenerate ? (override) => onRegenerate(index, override) : undefined}
+                regenerateModels={regenerateModels}
                 onBranch={onBranch ? () => onBranch(index) : undefined}
                 feedback={message.feedback}
                 onFeedback={(type) => onFeedback?.(index, type)}

@@ -9,7 +9,8 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 import { ByokConfigError, decryptKey, encryptKey } from '../_shared/byok_crypto.ts';
 import { discoverProviderInventory } from '../_shared/provider_discovery.ts';
 import { loadModelsDevMetadata } from '../_shared/models_dev_metadata.ts';
-import { isCurrentInventory, isCurrentRouteTariff, isTextEmbeddingRoute, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
+import { isCurrentInventory, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
+import { hasSafeRouteMetadata } from '../_shared/eligible_route.ts';
 import { inferenceProviderEnabled, qualificationProviderBase } from '../_shared/provider_endpoint.ts';
 import type { InferenceProviderId } from '../_shared/serving_routes.ts';
 import {
@@ -286,13 +287,14 @@ export function buildProviderStates(
   const defaultProvider = resolveDefaultProvider(config);
   const now = Date.now();
   const usable = (row: RawProviderRow | undefined): row is RawProviderRow & { inventory: ProviderInventory } =>
-    Boolean(row && row.enabled === true && row.has_key === true && isCurrentInventory(row.inventory as ProviderInventory | undefined, now));
+    Boolean(row && row.enabled === true && row.has_key === true && typeof row.credential_revision === 'string'
+      && row.credential_revision.trim() && isCurrentInventory(row.inventory as ProviderInventory | undefined, now));
   const routes = PROVIDER_PLUGIN_ORDER.flatMap((id) => {
     const row = rows.get(id);
     if (id === 'brave' || !usable(row) || !inferenceProviderEnabled(id, getEnv)) return [];
     const restricted = row.inventory.restrictedRouteIds ?? [];
-    return row.inventory.routes.filter((route) => !restricted.includes(route.id) &&
-      !isTextEmbeddingRoute(route) && isCurrentRouteTariff(route.tariff, now));
+    if (!Array.isArray(row.inventory.routes) || !Array.isArray(restricted)) return [];
+    return row.inventory.routes.filter((route) => hasSafeRouteMetadata(route, id, now) && !restricted.includes(route.id));
   });
   const selectedDefault = defaultProvider && routes.some((route) => route.provider === defaultProvider) ? defaultProvider : null;
 

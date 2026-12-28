@@ -4,7 +4,7 @@
 // and insert structured comparative analysis prompts into the chat composer.
 
 import React, { useState } from 'react';
-import { createPortal } from 'react-dom';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import { generateDocumentComparison, type DocumentComparisonResult } from '../services/multiDocComparison';
 
 export interface DocumentComparisonModalProps {
@@ -27,6 +27,12 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
 
   if (!isOpen) return null;
 
+  const edit = (update: (text: string) => void) =>
+    (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      update(event.target.value);
+      setComparisonResult(null);
+    };
+
   const handleCompare = () => {
     if (!docAContent.trim() || !docBContent.trim()) return;
 
@@ -44,15 +50,14 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
     }
   };
 
-  const modalContent = (
-    <div className='knowledge-modal-backdrop' onClick={onClose} role='dialog' aria-modal='true'>
+  return (
+    <WorkspaceDialog label='Multi-Document Comparison & Analysis' onClose={onClose} returnTo='tools'>
       <div
         className='knowledge-modal-card document-comparison-modal'
-        onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: '800px', width: '92%', maxHeight: '85vh', display: 'flex', flexDirection: 'column' }}
+        style={{ maxWidth: '800px', width: '92%' }}
       >
         <div className='knowledge-modal-header'>
-          <h3>Multi-Document Comparison & Analysis</h3>
+          <h2>Multi-Document Comparison & Analysis</h2>
           <button
             type='button'
             className='knowledge-modal-close'
@@ -63,20 +68,21 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
           </button>
         </div>
 
-        <div className='knowledge-modal-body' style={{ overflowY: 'auto', flex: 1 }}>
+        <div className='knowledge-modal-body'>
           <p style={{ fontSize: '0.85rem', color: 'var(--color-text-dim, #9ca3af)', marginBottom: '1rem' }}>
             Compare specifications, contracts, code revisions, or requirements documents side-by-side. Inspect vocabulary overlap and synthesize key divergences.
           </p>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 270px), 1fr))', gap: '1rem', marginBottom: '1rem' }}>
             <div>
-              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem' }}>
+              <label htmlFor='document-A-name' style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem' }}>
                 Document A Name
               </label>
               <input
                 type='text'
+                id='document-A-name'
                 value={docAName}
-                onChange={(e) => setDocAName(e.target.value)}
+                onChange={edit(setDocAName)}
                 style={{
                   width: '100%',
                   padding: '0.45rem',
@@ -89,8 +95,9 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
                 }}
               />
               <textarea
+                aria-label='Document A text'
                 value={docAContent}
-                onChange={(e) => setDocAContent(e.target.value)}
+                onChange={edit(setDocAContent)}
                 placeholder='Paste Document A text or code here…'
                 rows={8}
                 style={{
@@ -107,13 +114,14 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
             </div>
 
             <div>
-              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem' }}>
+              <label htmlFor='document-B-name' style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem' }}>
                 Document B Name
               </label>
               <input
                 type='text'
+                id='document-B-name'
                 value={docBName}
-                onChange={(e) => setDocBName(e.target.value)}
+                onChange={edit(setDocBName)}
                 style={{
                   width: '100%',
                   padding: '0.45rem',
@@ -126,8 +134,9 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
                 }}
               />
               <textarea
+                aria-label='Document B text'
                 value={docBContent}
-                onChange={(e) => setDocBContent(e.target.value)}
+                onChange={edit(setDocBContent)}
                 placeholder='Paste Document B text or code here…'
                 rows={8}
                 style={{
@@ -153,7 +162,7 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
               style={{
                 padding: '0.45rem 1rem',
                 background: 'var(--color-primary, #4ecdc4)',
-                color: '#0f172a',
+                color: 'var(--color-content-on-primary)',
                 border: 'none',
                 borderRadius: '4px',
                 fontWeight: 600,
@@ -166,10 +175,10 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
 
           {comparisonResult && (
             <div style={{ border: '1px solid var(--color-border, rgba(255,255,255,0.1))', borderRadius: '6px', padding: '1rem', background: 'rgba(255,255,255,0.02)' }}>
-              <h4 style={{ margin: '0 0 0.5rem 0' }}>Comparison Metrics</h4>
-              <p style={{ fontSize: '0.85rem', color: '#4ecdc4', fontWeight: 600 }}>{comparisonResult.summary}</p>
+              <h3 style={{ margin: '0 0 0.5rem 0' }}>Comparison Metrics</h3>
+              <p style={{ fontSize: '0.85rem', color: 'var(--color-primary)', fontWeight: 600 }}>{comparisonResult.summary}</p>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem', marginTop: '0.75rem', fontSize: '0.8rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: '0.5rem', marginTop: '0.75rem', fontSize: '0.8rem' }}>
                 <div style={{ background: 'rgba(255,255,255,0.04)', padding: '0.5rem', borderRadius: '4px' }}>
                   <span style={{ color: 'var(--color-text-dim, #9ca3af)', display: 'block' }}>Vocabulary Overlap</span>
                   <strong style={{ fontSize: '1rem' }}>{Math.round(comparisonResult.metrics.jaccardSimilarity * 100)}%</strong>
@@ -220,7 +229,7 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
               style={{
                 padding: '0.45rem 1rem',
                 background: 'var(--color-primary, #4ecdc4)',
-                color: '#0f172a',
+                color: 'var(--color-content-on-primary)',
                 border: 'none',
                 borderRadius: '4px',
                 fontWeight: 600,
@@ -232,8 +241,6 @@ export const DocumentComparisonModal: React.FC<DocumentComparisonModalProps> = (
           )}
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };

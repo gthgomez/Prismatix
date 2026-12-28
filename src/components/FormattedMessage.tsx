@@ -69,56 +69,44 @@ interface Block {
  */
 function parseBlocks(markdown: string): Block[] {
   const blocks: Block[] = [];
-  const normalized = markdown.replace(/\r\n/g, '\n').replace(/\\n/g, '\n');
-  const lines = normalized.split('\n');
-  let inCode = false;
-  let currentLang = '';
-  let currentCode: string[] = [];
-  let currentText: string[] = [];
+  const prose: string[] = [];
+  const code: string[] = [];
+  let fence = '';
+  let language = '';
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (line.trimStart().startsWith('```')) {
-      if (!inCode) {
-        // Opening code fence
-        if (currentText.length > 0) {
-          blocks.push({ type: 'text', content: currentText.join('\n') });
-          currentText = [];
-        }
-        inCode = true;
-        currentLang = line.trimStart().slice(3).trim();
-        currentCode = [];
+  const flushProse = () => {
+    if (!prose.length) return;
+    blocks.push({ type: 'text', content: prose.join('\n') });
+    prose.length = 0;
+  };
+
+  // Keep original line endings inside fences. The wire decoder already
+  // unescaped JSON, so a literal backslash-n is code (or math), not a newline.
+  for (const raw of markdown.split(/(?<=\n)/)) {
+    const line = raw.replace(/\r?\n$/, '');
+    if (fence) {
+      const marker = line.trim();
+      if (marker.startsWith(fence) && /^(?:`+|~+)$/.test(marker)) {
+        blocks.push({ type: 'code', language, content: code.join('').replace(/\r?\n$/, '') });
+        code.length = 0;
+        fence = '';
       } else {
-        // Closing code fence
-        inCode = false;
-        blocks.push({
-          type: 'code',
-          language: currentLang,
-          content: currentCode.join('\n'),
-        });
-        currentLang = '';
-        currentCode = [];
+        code.push(raw);
       }
+      continue;
+    }
+    const opening = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (opening) {
+      flushProse();
+      fence = opening[1]!;
+      language = opening[2]!.trim();
     } else {
-      if (inCode) {
-        currentCode.push(line);
-      } else {
-        currentText.push(line);
-      }
+      prose.push(line);
     }
   }
 
-  // Handle unclosed code block (common during live token streaming)
-  if (inCode && currentCode.length > 0) {
-    blocks.push({
-      type: 'code',
-      language: currentLang,
-      content: currentCode.join('\n'),
-    });
-  } else if (currentText.length > 0) {
-    blocks.push({ type: 'text', content: currentText.join('\n') });
-  }
-
+  if (fence && code.length) blocks.push({ type: 'code', language, content: code.join('') });
+  flushProse();
   return blocks;
 }
 

@@ -1,8 +1,8 @@
 // src/components/PromptLibraryModal.tsx
 // F19: Reusable prompt template library modal with variable substitution.
 
-import React, { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import { supabase } from '../lib/supabase';
 import {
   listPromptTemplates,
@@ -17,162 +17,201 @@ import '../styles/KnowledgeWorkspace.css';
 
 interface PromptLibraryModalProps {
   isOpen: boolean;
+  ownerId?: string;
   onClose: () => void;
   onSelectPrompt: (promptText: string) => void;
   activeProjectId?: string | null;
 }
 
-export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
-  isOpen,
-  onClose,
-  onSelectPrompt,
-  activeProjectId,
-}) => {
-  const [templates, setTemplates] = useState<PromptTemplate[]>([]);
+export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = props => {
+  const { ownerId, isOpen } = props;
+  if (!isOpen || !ownerId) return null;
+  // Each dialog owns its fields and requests. A closed dialog or a previous
+  // project/account must never update a newly opened form.
+  return <PromptLibrarySession {...props} key={ownerId + '/' + (props.activeProjectId ?? '')} ownerId={ownerId} />;
+};
+
+type Editor = { id?: string; title: string; description: string; category: string; text: string };
+const fresh: Editor = { title: '', description: '', category: 'general', text: '' };
+
+function PromptLibrarySession({
+  onClose, onSelectPrompt, activeProjectId, ownerId,
+}: PromptLibraryModalProps & { ownerId: string }) {
+  const [templates, setTemplates] = useState<PromptTemplate[] | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<PromptTemplate | null>(null);
   const [variableValues, setVariableValues] = useState<Record<string, string>>({});
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
-  const [isCreating, setIsCreating] = useState(false);
-  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
-
-  // New/Edit template form state
-  const [newTitle, setNewTitle] = useState('');
-  const [newDescription, setNewDescription] = useState('');
-  const [newCategory, setNewCategory] = useState('general');
-  const [newTemplateText, setNewTemplateText] = useState('');
-  const [isSaving, setIsSaving] = useState(false);
-
-  const loadTemplates = async () => {
-    const list = await listPromptTemplates(supabase, {
-      projectId: activeProjectId,
-      search: search || undefined,
-    });
-    setTemplates(list);
-  };
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const [initial, setInitial] = useState<Editor>(fresh);
+  const [pending, setPending] = useState<'save' | 'delete' | 'duplicate' | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null);
+  const keepButton = useRef<HTMLButtonElement | null>(null);
+  const errorBox = useRef<HTMLDivElement | null>(null);
+  const firstField = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      void loadTemplates();
-      setSelectedTemplate(null);
-      setIsCreating(false);
-      setEditingTemplateId(null);
-    }
-  }, [isOpen, activeProjectId, search]);
+    let current = true;
+    setLoadFailed(false);
+    setTemplates(null);
+    void listPromptTemplates(supabase, { ownerId, projectId: activeProjectId, search })
+      .then(list => { if (current) setTemplates(list); })
+      .catch(() => { if (current) setLoadFailed(true); });
+    return () => { current = false; };
+  }, [ownerId, activeProjectId, search, reload]);
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (deleting) keepButton.current?.focus();
+  }, [deleting]);
+
+  useEffect(() => {
+    if (error) errorBox.current?.focus();
+  }, [error]);
+
+  const editing = editor !== null;
+  useEffect(() => {
+    if (editing) firstField.current?.focus();
+  }, [editing]);
+
+  const keep = () => {
+    setDeleting(null);
+    deleteTrigger.current?.focus();
+  };
+
+  const requestClose = () => {
+    if (deleting && !pending) return keep();
+    const dirty = editor && (editor.title !== initial.title || editor.text !== initial.text ||
+      editor.description !== initial.description || editor.category !== initial.category);
+    if (pending && !window.confirm('A template change is still in progress. Close and check the library before trying again?')) return;
+    if (!pending && dirty && !window.confirm('Discard unsaved changes to this template?')) return;
+    onClose();
+  };
+
+  const clearFeedback = () => {
+    setNotice('');
+    setError('');
+    setDeleting(null);
+  };
+
+  const refresh = (message: string) => {
+    setTemplates(null);
+    setNotice(message);
+    setSearch('');
+    setCategoryFilter('all');
+    setReload(value => value + 1);
+  };
 
   const handleSelectTemplateToUse = (tpl: PromptTemplate) => {
+    clearFeedback();
     setSelectedTemplate(tpl);
-    const initialVals: Record<string, string> = {};
-    for (const v of tpl.variables) {
-      initialVals[v] = '';
-    }
-    setVariableValues(initialVals);
+    setVariableValues(Object.fromEntries(tpl.variables.map(name => [name, ''])));
   };
 
   const handleApplyToComposer = () => {
     if (!selectedTemplate) return;
-    const resolved = substituteVariables(selectedTemplate.template, variableValues);
-    onSelectPrompt(resolved);
+    onSelectPrompt(substituteVariables(selectedTemplate.template, variableValues));
     onClose();
   };
 
-  const handleStartEdit = (tpl: PromptTemplate) => {
-    setEditingTemplateId(tpl.id);
-    setNewTitle(tpl.title);
-    setNewDescription(tpl.description || '');
-    setNewCategory(tpl.category);
-    setNewTemplateText(tpl.template);
-    setIsCreating(true);
+  const beginEdit = (tpl?: PromptTemplate) => {
+    const fields = tpl ? {
+      id: tpl.id, title: tpl.title, description: tpl.description, category: tpl.category, text: tpl.template,
+    } : fresh;
+    clearFeedback();
+    setInitial(fields);
+    setEditor(fields);
   };
 
-  const handleSaveForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim() || !newTemplateText.trim()) return;
+  const closeEditor = () => {
+    setEditor(null);
+    setInitial(fresh);
+    clearFeedback();
+  };
 
-    setIsSaving(true);
-    let res: { success: boolean; template?: PromptTemplate; error?: string };
-
-    if (editingTemplateId) {
-      res = await updatePromptTemplate(supabase, editingTemplateId, {
-        title: newTitle,
-        description: newDescription,
-        category: newCategory,
-        template: newTemplateText,
-        projectId: activeProjectId,
-      });
-    } else {
-      res = await createPromptTemplate(supabase, {
-        title: newTitle,
-        description: newDescription,
-        category: newCategory,
-        template: newTemplateText,
-        projectId: activeProjectId,
-      });
+  const handleSaveForm = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pending || !editor) return;
+    if (!editor.title.trim() || !editor.text.trim()) {
+      setError('Enter a title and prompt text before saving.');
+      return;
     }
-
-    setIsSaving(false);
-
-    if (res.success && res.template) {
-      setNewTitle('');
-      setNewDescription('');
-      setNewTemplateText('');
-      setEditingTemplateId(null);
-      setIsCreating(false);
-      void loadTemplates();
+    const fields = {
+      title: editor.title, description: editor.description, category: editor.category, template: editor.text,
+    };
+    setError('');
+    setPending('save');
+    const saved = editor.id
+      ? await updatePromptTemplate(supabase, editor.id, fields, ownerId)
+      : await createPromptTemplate(supabase, { ...fields, projectId: activeProjectId }, ownerId);
+    setPending(null);
+    if (!saved.success || !saved.template) {
+      setError('Could not confirm the save. Your changes are still here. Check your connection and try again.');
+      return;
     }
+    closeEditor();
+    refresh('Template saved.');
   };
 
-  const handleDelete = async (id: string) => {
-    await deletePromptTemplate(supabase, id);
-    if (selectedTemplate?.id === id) setSelectedTemplate(null);
-    void loadTemplates();
+  const changeTemplate = async (action: 'delete' | 'duplicate', id: string) => {
+    if (pending || (action === 'delete' && id !== deleting)) return;
+    setError('');
+    setNotice('');
+    setPending(action);
+    const result = action === 'delete'
+      ? await deletePromptTemplate(supabase, id, ownerId)
+      : await duplicatePromptTemplate(supabase, id, ownerId);
+    setPending(null);
+    setDeleting(null);
+    if (!result.success) {
+      setError(`Could not ${action} the template. Check your connection and try again.`);
+      return;
+    }
+    refresh(action === 'delete' ? 'Template deleted.' : 'Template duplicated.');
   };
 
-  const handleDuplicate = async (id: string) => {
-    await duplicatePromptTemplate(supabase, id);
-    void loadTemplates();
-  };
-
-  const filtered = templates.filter((t) => {
-    if (categoryFilter !== 'all' && t.category !== categoryFilter) return false;
-    return true;
-  });
+  const filtered = templates?.filter(t => categoryFilter === 'all' || t.category === categoryFilter) ?? [];
+  const feedback = error && <div ref={errorBox} tabIndex={-1} role='alert'>{error}</div>;
 
   const previewResolved = selectedTemplate
     ? substituteVariables(selectedTemplate.template, variableValues)
     : '';
 
-  const modalContent = (
-    <div className='knowledge-modal-backdrop' onClick={onClose} role='dialog' aria-modal='true'>
+  return (
+    <WorkspaceDialog label='Prompt Library' onClose={requestClose} returnTo='tools'>
       <div
         className='knowledge-modal-card prompt-library-modal'
-        onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: '750px', width: '92%', maxHeight: '85vh', display: 'flex', flexDirection: 'column' }}
+        style={{ maxWidth: '750px', width: '92%' }}
       >
         <div className='knowledge-modal-header'>
-          <h3>Prompt Library</h3>
+          <h2>Prompt Library</h2>
           <button
             type='button'
             className='knowledge-modal-close'
-            onClick={onClose}
+            onClick={requestClose}
             aria-label='Close prompt library'
           >
             ✕
           </button>
         </div>
 
-        <div className='knowledge-modal-body' style={{ overflowY: 'auto', flex: 1 }}>
-          {isCreating ? (
+        <div className='knowledge-modal-body'>
+          {editor ? (
             <form onSubmit={handleSaveForm} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-              <h4>{editingTemplateId ? 'Edit Prompt Template' : 'Create Prompt Template'}</h4>
+              <h3>{editor.id ? 'Edit Prompt Template' : 'Create Prompt Template'}</h3>
               <div>
-                <label style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Template Title</label>
+                <label htmlFor='template-title' style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Template Title</label>
                 <input
+                  id='template-title'
+                  ref={firstField}
                   type='text'
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
+                  value={editor.title}
+                  disabled={!!pending}
+                  onChange={(e) => setEditor({ ...editor, title: e.target.value })}
                   placeholder='e.g., Code Reviewer, API Spec Generator'
                   required
                   style={{
@@ -187,11 +226,13 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Description</label>
+                <label htmlFor='template-description' style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Description</label>
                 <input
+                  id='template-description'
                   type='text'
-                  value={newDescription}
-                  onChange={(e) => setNewDescription(e.target.value)}
+                  value={editor.description}
+                  disabled={!!pending}
+                  onChange={(e) => setEditor({ ...editor, description: e.target.value })}
                   placeholder='Brief explanation of what this prompt does'
                   style={{
                     width: '100%',
@@ -205,10 +246,12 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Category</label>
+                <label htmlFor='template-category' style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>Category</label>
                 <select
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value)}
+                  id='template-category'
+                  value={editor.category}
+                  disabled={!!pending}
+                  onChange={(e) => setEditor({ ...editor, category: e.target.value })}
                   style={{
                     width: '100%',
                     padding: '0.5rem',
@@ -226,12 +269,14 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>
+                <label htmlFor='template-text' style={{ fontSize: '0.8rem', display: 'block', marginBottom: '0.25rem' }}>
                   Prompt Template Text (use <code>{'{{variable}}'}</code> for placeholder fields)
                 </label>
                 <textarea
-                  value={newTemplateText}
-                  onChange={(e) => setNewTemplateText(e.target.value)}
+                  id='template-text'
+                  value={editor.text}
+                  disabled={!!pending}
+                  onChange={(e) => setEditor({ ...editor, text: e.target.value })}
                   rows={5}
                   placeholder='Review this {{language}} code snippet for performance and security flaws:&#10;&#10;{{code}}'
                   required
@@ -248,20 +293,23 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                 />
               </div>
 
+              {feedback}
+              {pending && <div role='status'>Saving template…</div>}
               <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button
                   type='button'
                   className='knowledge-btn-secondary'
-                  onClick={() => setIsCreating(false)}
+                  onClick={closeEditor}
+                  disabled={!!pending}
                 >
                   Cancel
                 </button>
                 <button
                   type='submit'
                   className='knowledge-btn-primary'
-                  disabled={isSaving}
+                  disabled={!!pending}
                 >
-                  {isSaving ? 'Saving…' : 'Save Template'}
+                  {pending ? 'Saving…' : 'Save Template'}
                 </button>
               </div>
             </form>
@@ -275,7 +323,7 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                 >
                   ← Back to template list
                 </button>
-                <h4>{selectedTemplate.title}</h4>
+                <h3>{selectedTemplate.title}</h3>
                 {selectedTemplate.description && (
                   <p style={{ fontSize: '0.85rem', color: 'var(--color-text-dim, #9ca3af)' }}>{selectedTemplate.description}</p>
                 )}
@@ -283,12 +331,13 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
 
               {selectedTemplate.variables.length > 0 && (
                 <div style={{ background: 'rgba(255, 255, 255, 0.04)', padding: '0.75rem', borderRadius: '6px' }}>
-                  <h5 style={{ marginBottom: '0.5rem' }}>Fill Template Variables:</h5>
+                  <h4 style={{ marginBottom: '0.5rem' }}>Fill Template Variables:</h4>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                     {selectedTemplate.variables.map((varName) => (
                       <div key={varName}>
-                        <label style={{ fontSize: '0.75rem', color: '#4ecdc4', fontWeight: 600 }}>{`{{${varName}}}`}</label>
+                        <label htmlFor={`template-variable-${varName}`} style={{ fontSize: '0.75rem', color: 'var(--color-primary)', fontWeight: 600 }}>{`{{${varName}}}`}</label>
                         <input
+                          id={`template-variable-${varName}`}
                           type='text'
                           value={variableValues[varName] || ''}
                           onChange={(e) =>
@@ -312,10 +361,10 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
               )}
 
               <div>
-                <h5 style={{ marginBottom: '0.35rem' }}>Resolved Prompt Preview:</h5>
+                <h4 style={{ marginBottom: '0.35rem' }}>Resolved Prompt Preview:</h4>
                 <pre
                   style={{
-                    background: '#111827',
+                    background: 'var(--color-bg)',
                     padding: '0.75rem',
                     borderRadius: '6px',
                     fontSize: '0.8rem',
@@ -352,8 +401,14 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <input
                   type='text'
+                  aria-label='Search templates'
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  disabled={!!pending}
+                  onChange={(e) => {
+                    clearFeedback();
+                    setSearch(e.target.value);
+                    setTemplates(null);
+                  }}
                   placeholder='Search templates…'
                   style={{
                     padding: '0.45rem 0.75rem',
@@ -365,10 +420,12 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                   }}
                 />
 
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <div className='template-filter-actions'>
                   <select
+                    aria-label='Filter by template category'
                     value={categoryFilter}
-                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    disabled={!!pending}
+                    onChange={(e) => { clearFeedback(); setCategoryFilter(e.target.value); }}
                     style={{
                       padding: '0.45rem',
                       background: 'var(--color-surface, #1f2937)',
@@ -387,14 +444,29 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                   <button
                     type='button'
                     className='knowledge-btn-primary'
-                    onClick={() => setIsCreating(true)}
+                    onClick={() => beginEdit()}
+                    disabled={!!pending}
                   >
                     + New Template
                   </button>
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '0.75rem' }}>
+              {feedback}
+              {loadFailed ? (
+                <div role='alert'>
+                  Could not load templates. Check your connection.
+                  <button className='knowledge-btn-secondary' type='button' onClick={() => setReload(value => value + 1)}>
+                    Retry loading templates
+                  </button>
+                </div>
+              ) : (
+                <div role='status'>
+                  {pending === 'duplicate' ? 'Duplicating template…' : pending === 'delete' ? 'Deleting template…'
+                    : templates === null ? 'Loading templates…' : notice}
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))', gap: '0.75rem' }}>
                 {filtered.map((tpl) => (
                   <div
                     key={tpl.id}
@@ -410,14 +482,14 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                   >
                     <div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                        <h5 style={{ margin: 0, fontWeight: 600 }}>{tpl.title}</h5>
+                        <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>{tpl.title}</h3>
                         <span
                           style={{
                             fontSize: '0.7rem',
                             padding: '0.15rem 0.4rem',
                             borderRadius: '4px',
                             background: 'rgba(78, 205, 196, 0.15)',
-                            color: '#4ecdc4',
+                            color: 'var(--color-primary)',
                             textTransform: 'capitalize',
                           }}
                         >
@@ -443,7 +515,7 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                             <span
                               key={v}
                               style={{
-                                fontSize: '0.65rem',
+                                fontSize: '0.75rem',
                                 background: 'rgba(255, 255, 255, 0.08)',
                                 padding: '0.1rem 0.35rem',
                                 borderRadius: '3px',
@@ -456,43 +528,54 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.75rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255,255,255,0.05)' }}>
-                      <div style={{ display: 'flex', gap: '0.35rem' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.75rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255,255,255,0.05)' }}>
+                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
                         <button
                           type='button'
-                          onClick={() => handleStartEdit(tpl)}
+                          onClick={() => beginEdit(tpl)}
+                          disabled={!!pending}
                           title='Edit template'
                           aria-label={`Edit ${tpl.title}`}
-                          style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.85rem' }}
+                          className='workspace-icon-action'
                         >
-                          ✏️
+                          <svg aria-hidden='true' viewBox='0 0 24 24'><path d='M4 15 16 3l5 5L9 20l-6 1zM13 6l5 5' /></svg>
                         </button>
                         <button
                           type='button'
-                          onClick={() => handleDuplicate(tpl.id)}
+                          onClick={() => changeTemplate('duplicate', tpl.id)}
+                          disabled={!!pending}
                           title='Duplicate template'
-                          style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.85rem' }}
+                          aria-label={`Duplicate ${tpl.title}`}
+                          className='workspace-icon-action'
                         >
-                          📋
+                          <svg aria-hidden='true' viewBox='0 0 24 24'><rect x='8' y='8' width='13' height='13' rx='2' /><path d='M15 5V3H3v12h2' /></svg>
                         </button>
                         <button
                           type='button'
-                          onClick={() => handleDelete(tpl.id)}
+                          onClick={event => {
+                            clearFeedback();
+                            deleteTrigger.current = event.currentTarget;
+                            setDeleting(tpl.id);
+                          }}
+                          disabled={!!pending}
+                          aria-expanded={deleting === tpl.id}
                           title='Delete template'
-                          style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.85rem', color: '#ef4444' }}
+                          aria-label={`Delete ${tpl.title}`}
+                          className='workspace-icon-action destructive'
                         >
-                          🗑️
+                          <svg width='20' height='20' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7' /></svg>
                         </button>
                       </div>
                       <button
                         type='button'
                         className='knowledge-btn'
                         onClick={() => handleSelectTemplateToUse(tpl)}
+                        disabled={!!pending}
                         style={{
                           fontSize: '0.75rem',
                           padding: '0.25rem 0.6rem',
                           background: 'var(--color-primary, #4ecdc4)',
-                          color: '#0f172a',
+                          color: 'var(--color-content-on-primary)',
                           fontWeight: 600,
                           borderRadius: '4px',
                         }}
@@ -500,11 +583,30 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
                         Use Template
                       </button>
                     </div>
+                    {deleting === tpl.id && (
+                      <div role='group' aria-label={`Confirm deletion of ${tpl.title}`}>
+                        <p>Delete “{tpl.title}”? This cannot be undone.</p>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                          <button
+                            type='button' className='knowledge-btn-secondary'
+                            ref={keepButton} disabled={!!pending} onClick={keep}
+                          >
+                            Keep template
+                          </button>
+                          <button
+                            type='button' className='knowledge-btn'
+                            disabled={!!pending} onClick={() => changeTemplate('delete', tpl.id)}
+                          >
+                            Confirm deletion
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
 
-              {filtered.length === 0 && (
+              {templates && filtered.length === 0 && (
                 <div style={{ textAlign: 'center', padding: '2rem 1rem', color: 'var(--color-text-dim, #9ca3af)' }}>
                   No templates found. Click <strong>+ New Template</strong> to create one.
                 </div>
@@ -513,8 +615,6 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
-};
+}

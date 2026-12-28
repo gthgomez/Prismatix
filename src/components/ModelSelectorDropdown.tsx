@@ -49,7 +49,7 @@ function readStoredTab(): SelectorTab {
 
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import { supportsFlashThinking, type ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
-import { filterAccountRoutes, routeRates } from './accountRouteDisplay';
+import { filterAccountRoutes, routeIdentity, routeRates } from './accountRouteDisplay';
 
 interface ModelSelectorDropdownProps {
   currentModel: RouterModel;
@@ -453,7 +453,7 @@ export const ModelSelectorDropdown: React.FC<ModelSelectorDropdownProps> = ({
                         <button key={route.id} type='button' className={`model-option ${manualModelOverride === route.id ? 'manual' : ''}`} aria-pressed={manualModelOverride === route.id} onClick={() => onModelSelect(route.id)}>
                           <div className='option-info'>
                             <span className='option-name'>{route.name}</span>
-                            <span className='option-desc'>{route.id} · {route.protocol}</span>
+                            <span className='option-desc'>{routeIdentity(route)}</span>
                             <span className='option-price'>{routeRates(route)}</span>
                           </div>
                         </button>

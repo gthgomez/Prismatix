@@ -210,8 +210,8 @@ export interface Message {
     snippet: string;
   }>;
   comparisonResults?: {
-    modelA: { model: string; content: string; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
-    modelB: { model: string; content: string; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
+    modelA: { model: string; content: string; hasResponse?: boolean; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
+    modelB: { model: string; content: string; hasResponse?: boolean; cost?: number; costStatus?: 'settled' | 'pending' | 'estimated' | 'unknown'; status?: 'completed' | 'interrupted' | 'stopped' | 'failed'; transcriptSaved?: boolean; executionId?: string; assistantMessageId?: string };
     preferred?: 'A' | 'B';
     preferencePending?: boolean;
   };

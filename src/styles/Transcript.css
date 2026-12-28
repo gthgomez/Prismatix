@@ -29,7 +29,19 @@
 .message .version-btn:disabled { opacity: 0.45; cursor: default; }
 
 /* Route details stay in reading order, even on very short landscape screens. */
-.message .message-metadata-container { max-width: 100%; }
+.message .message-metadata-container,
+.message .cost-badge-container { max-width: 100%; }
+.message :is(.message-model-pill, .cost-badge-interactive) {
+  min-height: 32px;
+  max-width: 100%;
+}
+.message .cost-badge-label { min-width: 0; overflow-wrap: anywhere; }
+@media (any-pointer: coarse), (max-width: 768px) {
+  .message :is(.message-model-pill, .cost-badge-interactive) {
+    min-height: 44px;
+    min-width: min(44px, 100%);
+  }
+}
 .message .message-metadata-container:has(.expanded) { flex-basis: 100%; }
 .message .message-model-pill { max-width: 100%; font-size: 0.75rem; text-transform: none; }
 .message .message-model-pill.expanded .pill-text { white-space: normal; max-width: none; overflow-wrap: anywhere; }
@@ -159,4 +171,15 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .message .regenerate-model-dropdown, .message .debate-chevron { animation: none; transition: none; }
+}
+
+.message .regenerate-model-dropdown {
+  max-height: min(18rem, 42dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.message .regenerate-model-dropdown .model-opt-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
 }

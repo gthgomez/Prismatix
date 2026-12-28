@@ -1,11 +1,12 @@
 // opencode_adapters.ts
 // Protocol-specific adapters for OpenCode Zen/Console models with multimodal support and AbortSignal propagation.
 
-import { ModelConfig } from './models_hub.ts';
+import { record, chatDeltas, responsesDeltas, messagesDeltas, googleDeltas } from './provider_deltas.ts';
+import type { ModelConfig } from './models_hub.ts';
 
 export interface UpstreamStreamResult {
   response: Response;
-  extractDeltas: (payload: any) => string[];
+  extractDeltas: (payload: unknown) => string[];
 }
 
 export interface AdapterMessage {
@@ -16,6 +17,30 @@ export interface AdapterMessage {
 export interface AdapterImage {
   data: string;
   mediaType: string;
+}
+
+// Older gateways may supply untyped Responses envelopes or a Messages text
+// delta in a message_delta event. Keep these compatibility shapes local.
+function openCodeResponses(payload: unknown): string[] {
+  const data = record(payload);
+  if (!data || data.type !== undefined) return responsesDeltas(payload);
+  const output = record(record(data.response)?.output_text);
+  const itemText = record(record(data.output_item)?.text);
+  const value = [record(data.delta)?.text, output?.delta, itemText?.delta, data.delta, data.text]
+    .find((part): part is string => typeof part === 'string' && part.length > 0);
+  if (value) return [value];
+  if (!Array.isArray(data.output_items)) return [];
+  return data.output_items.flatMap((item) => {
+    const delta = record(record(item)?.text)?.delta;
+    return typeof delta === 'string' && delta ? [delta] : [];
+  });
+}
+
+function openCodeMessages(payload: unknown): string[] {
+  const data = record(payload);
+  return data?.type === 'message_delta'
+    ? messagesDeltas({ type: 'content_block_delta', delta: data.delta })
+    : messagesDeltas(payload);
 }
 
 export async function dispatchOpenCodeStream(params: {
@@ -88,17 +113,7 @@ export async function dispatchOpenCodeStream(params: {
 
       return {
         response,
-        extractDeltas: (payload: any) => {
-          if (!payload?.choices || !Array.isArray(payload.choices)) return [];
-          const deltas: string[] = [];
-          for (const choice of payload.choices) {
-            const text = choice?.delta?.content;
-            if (typeof text === 'string' && text.length > 0) {
-              deltas.push(text);
-            }
-          }
-          return deltas;
-        },
+        extractDeltas: chatDeltas,
       };
     }
 
@@ -147,34 +162,7 @@ export async function dispatchOpenCodeStream(params: {
 
       return {
         response,
-        extractDeltas: (payload: any) => {
-          if (!payload) return [];
-          // Typed Responses events carry output, reasoning summaries, and terminal
-          // snapshots. Only output-text deltas belong in the assistant's answer.
-          if (typeof payload.type === 'string' && payload.type !== 'response.output_text.delta') return [];
-          // Support official OpenAI Responses streaming event types & output items
-          const text =
-            payload?.delta?.text ||
-            payload?.response?.output_text?.delta ||
-            payload?.output_item?.text?.delta ||
-            (typeof payload?.delta === 'string' ? payload.delta : undefined) ||
-            (typeof payload?.text === 'string' ? payload.text : undefined);
-
-          if (typeof text === 'string' && text.length > 0) {
-            return [text];
-          }
-
-          if (Array.isArray(payload?.output_items)) {
-            const deltas: string[] = [];
-            for (const item of payload.output_items) {
-              if (typeof item?.text?.delta === 'string' && item.text.delta.length > 0) {
-                deltas.push(item.text.delta);
-              }
-            }
-            return deltas;
-          }
-          return [];
-        },
+        extractDeltas: openCodeResponses,
       };
     }
 
@@ -207,7 +195,8 @@ export async function dispatchOpenCodeStream(params: {
           };
         });
 
-      const body: any = {
+      const body = {
+        ...(systemMsg ? { system: systemMsg } : {}),
         model: config.modelId,
         messages: nonSystemMessages,
         max_tokens: maxTokens,
@@ -215,9 +204,6 @@ export async function dispatchOpenCodeStream(params: {
         // Claude 5.5 removed sampling controls; compatible Messages models keep them.
         ...(/^claude-.*-5-5$/.test(config.modelId) ? {} : { temperature }),
       };
-      if (systemMsg) {
-        body.system = systemMsg;
-      }
 
       const response = await fetch(`${openCodeBaseUrl}/messages`, {
         method: 'POST',
@@ -235,16 +221,7 @@ export async function dispatchOpenCodeStream(params: {
 
       return {
         response,
-        extractDeltas: (payload: any) => {
-          if (payload?.type === 'content_block_delta') {
-            const text = payload?.delta?.text;
-            return typeof text === 'string' && text.length > 0 ? [text] : [];
-          }
-          if (payload?.type === 'message_delta' && typeof payload?.delta?.text === 'string') {
-            return [payload.delta.text];
-          }
-          return [];
-        },
+        extractDeltas: openCodeMessages,
       };
     }
 
@@ -252,7 +229,7 @@ export async function dispatchOpenCodeStream(params: {
       // Gemini streaming via specialized endpoint or proxy with multimodal inline_data support
       const formattedContents = messages.map((m, idx) => {
         const isLastUser = m.role === 'user' && idx === messages.length - 1;
-        const parts: any[] = [{ text: m.content }];
+        const parts: ({ text: string } | { inline_data: { mime_type: string; data: string } })[] = [{ text: m.content }];
         if (isLastUser && images.length > 0) {
           for (const img of images) {
             parts.push({
@@ -294,21 +271,7 @@ export async function dispatchOpenCodeStream(params: {
 
       return {
         response,
-        extractDeltas: (payload: any) => {
-          if (!payload?.candidates || !Array.isArray(payload.candidates)) return [];
-          const deltas: string[] = [];
-          for (const candidate of payload.candidates) {
-            const parts = candidate?.content?.parts;
-            if (Array.isArray(parts)) {
-              for (const part of parts) {
-                if (typeof part?.text === 'string' && part.text.length > 0) {
-                  deltas.push(part.text);
-                }
-              }
-            }
-          }
-          return deltas;
-        },
+        extractDeltas: googleDeltas,
       };
     }
   }

@@ -19,7 +19,7 @@ import {
   releaseReservation,
   resolveEffectiveLimits,
 } from '../router/admission.ts';
-import { MeteredDispatchNotSentError, priceSnapshotForRoute, runMeteredCall } from '../router/metered_call.ts';
+import { matchesTariff, MeteredDispatchNotSentError, priceSnapshotForRoute, runMeteredCall } from '../router/metered_call.ts';
 import type { MemoryJob } from './worker.ts';
 
 export async function createMemoryExtractor(
@@ -107,7 +107,8 @@ export async function createMemoryExtractor(
     }
     let dispatched = false;
     try {
-      const text = await runMeteredCall({
+      const priceSnapshot = priceSnapshotForRoute(route);
+      const extraction = await runMeteredCall({
         store: client,
         execution,
         stage: 'memory-extract',
@@ -115,7 +116,7 @@ export async function createMemoryExtractor(
         attemptNumber: 1,
         requestedModel: route.id,
         resolvedModel: model,
-        priceSnapshot: priceSnapshotForRoute(route),
+        priceSnapshot,
       }, async () => {
         let apiKey: string;
         try {
@@ -128,18 +129,42 @@ export async function createMemoryExtractor(
           route, apiKey, messages: [{ role: 'user', content: prompt }], images: [],
           outputCap: outputMax, signal: AbortSignal.timeout(30000), getEnv, sessionId: job.conversation_id,
         });
-        if (!result.response.ok || !result.response.body) throw new Error('memory_upstream_failed');
+        if (!result.response.ok || !result.response.body) {
+          void result.response.body?.cancel().catch(() => {});
+          throw new Error('memory_upstream_failed');
+        }
         const tracker = createUsageTracker(gateway, route.protocol),
           parser = createSseParser(),
           reader = result.response.body.getReader();
         let answer = '';
+        let doneSeen = false, invalid = false, malformed = false;
         const observe = (events: ReturnType<typeof parser.push>) => {
           for (const event of events) {
-            if (!event.data || isDoneData(event)) continue;
-            const payload = JSON.parse(event.data);
+            if (event.event === 'error') invalid = true;
+            if (!event.data.trim()) continue;
+            if (doneSeen) invalid = true;
+            if (isDoneData(event)) {
+              doneSeen = true;
+              continue;
+            }
+            let payload: unknown;
+            try {
+              payload = JSON.parse(event.data);
+            } catch {
+              malformed = true;
+              invalid = true;
+              continue;
+            }
+            // Even a rejected extraction can have a valid, late usage report.
             tracker.observe(payload);
-            answer += result.extractDeltas(payload).join('');
-            if (answer.length > 12000) throw new Error('memory_output_too_large');
+            if (invalid) continue;
+            try {
+              const delta = result.extractDeltas(payload).join('');
+              if (answer.length + delta.length > 12000) invalid = true;
+              else answer += delta;
+            } catch {
+              invalid = true;
+            }
           }
         };
         try {
@@ -152,21 +177,26 @@ export async function createMemoryExtractor(
         } finally {
           await reader.cancel().catch(() => undefined);
         }
-        if (!answer.trim()) throw new Error('memory_empty_output');
+        const servedModel = tracker.servedModel?.() ?? model;
+        const text = answer.trim().replace(/^```(?:json)?\s*/, '').replace(/```$/, '').trim();
+        const complete = !invalid && !!text && result.isComplete(doneSeen) &&
+          !tracker.hasIdentityConflict?.() && matchesTariff(priceSnapshot, servedModel);
         return {
-          result: answer.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''),
-          servedModel: model,
-          usage: tracker.usage(),
-          status: 'completed',
+          result: { text: complete ? text : null, servedModel },
+          servedModel,
+          usage: malformed ? null : tracker.usage(),
+          status: complete ? 'completed' : 'failed',
         };
       });
+      // Reject the job only after the meter has recorded this attempt.
+      if (!extraction.text) throw new Error('memory_output_incomplete');
       await commitFromLedger(client, execution.id);
       await finalizeExecution(client, execution.id, {
         status: 'completed',
         terminalOutcome: 'ok',
-        servedModel: model,
+        servedModel: extraction.servedModel,
       });
-      return text;
+      return extraction.text;
     } catch (error) {
       if (dispatched) await commitFromLedger(client, execution.id);
       else await releaseReservation(client, execution.id, 'memory_zero_dispatch');

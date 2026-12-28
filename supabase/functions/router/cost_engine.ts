@@ -1,6 +1,6 @@
 import { countTokens, type RouterModel } from './router_logic.ts';
 import { getModelPricing, PRICING_VERSION } from './pricing_registry.ts';
-import type { RouteTariff } from '../_shared/serving_routes.ts';
+import { projectRouteUsd, type RouteTariff } from '../_shared/serving_routes.ts';
 
 const TOKENS_PER_MILLION = 1_000_000;
 
@@ -55,14 +55,9 @@ export function calculatePreFlightCost(
   const promptTokens = countTokens(contextText) + imageTokens + Math.max(0, additionalPromptTokens);
   const projectedOutputTokens = Math.max(64, Math.ceil(promptTokens * 0.35));
   if (tariff) {
-    const inputRate = Math.max(tariff.inputPerMillion, tariff.cachedReadPerMillion ?? 0, tariff.cachedWritePerMillion ?? 0);
-    const outputRate = Math.max(tariff.outputPerMillion, tariff.reasoningPerMillion ?? 0);
-    // Round once in microdollars. A USD round trip can turn 255 into 255.00000000000003.
-    const maximumMicros = promptTokens * inputRate + projectedOutputTokens * outputRate +
-      (tariff.requestUsd ?? 0) * TOKENS_PER_MILLION;
     return {
       tokenEstimate: promptTokens + projectedOutputTokens, promptTokens, projectedOutputTokens,
-      estimatedUsd: Math.ceil(maximumMicros) / TOKENS_PER_MILLION,
+      estimatedUsd: projectRouteUsd(tariff, promptTokens, projectedOutputTokens),
       pricingVersion: tariff.version, hasUnknownRate: false,
     };
   }

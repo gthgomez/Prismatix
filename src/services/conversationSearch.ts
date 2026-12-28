@@ -5,6 +5,7 @@
 // Provides XSS-safe HTML sanitization on snippets.
 
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { graphemeBoundary, graphemePrefix } from '../utils/graphemePrefix';
 
 export interface ChatSearchResult {
   conversationId: string;
@@ -56,23 +57,25 @@ export function extractSafeSnippet(text: string, query: string, maxLength = 160)
   const lowerQuery = query.toLowerCase().trim();
 
   if (!lowerQuery) {
-    return clean.length <= maxLength ? clean : `${clean.slice(0, maxLength)}…`;
+    return clean.length <= maxLength ? clean : `${graphemePrefix(clean, maxLength)}…`;
   }
 
   const matchIdx = lowerText.indexOf(lowerQuery);
   if (matchIdx === -1) {
-    return clean.length <= maxLength ? clean : `${clean.slice(0, maxLength)}…`;
+    return clean.length <= maxLength ? clean : `${graphemePrefix(clean, maxLength)}…`;
   }
 
-  const start = Math.max(0, matchIdx - 40);
-  const end = Math.min(clean.length, matchIdx + lowerQuery.length + 80);
+  const matchStart = graphemeBoundary(clean, matchIdx);
+  const matchEnd = graphemeBoundary(clean, matchIdx + lowerQuery.length, 'end');
+  const start = graphemeBoundary(clean, matchStart - 40);
+  const end = graphemeBoundary(clean, matchEnd + 80);
 
   const prefix = start > 0 ? '…' : '';
   const suffix = end < clean.length ? '…' : '';
 
-  const matchedPart = clean.slice(matchIdx, matchIdx + lowerQuery.length);
-  const beforeMatch = clean.slice(start, matchIdx);
-  const afterMatch = clean.slice(matchIdx + lowerQuery.length, end);
+  const matchedPart = clean.slice(matchStart, matchEnd);
+  const beforeMatch = clean.slice(start, matchStart);
+  const afterMatch = clean.slice(matchEnd, end);
 
   return `${prefix}${beforeMatch}<mark>${matchedPart}</mark>${afterMatch}${suffix}`;
 }
@@ -115,24 +118,27 @@ export async function searchChatHistory(
   }
 
   // 2. Client RLS query fallback (works in local/staging without migration applied)
-  const [convResult, msgResult] = await Promise.all([
-    client
-      .from('conversations')
-      .select('id, title, created_at')
-      .ilike('title', `%${trimmed}%`)
-      .order('created_at', { ascending: false })
-      .range(offset, offset + limit - 1),
-    client
-      .from('messages')
-      .select('id, conversation_id, role, content, created_at, conversations!inner(id, title)')
-      .ilike('content', `%${trimmed}%`)
-      .order('created_at', { ascending: false })
-      .range(offset, offset + limit - 1),
-  ]);
+  // The fallback orders message matches first, then titles. Applying the
+  // combined offset to both tables loses every title displaced by a message.
+  const pattern = `%${trimmed}%`;
+  const unavailable = () => new Error('Could not search all conversations. Please try again.');
+  let messageCount: number | null = null;
+  if (offset > 0) {
+    const count = await client.from('messages').select('id, conversations!inner(id)', { head: true, count: 'exact' }).ilike('content', pattern);
+    if (count.error || count.count === null) throw unavailable();
+    messageCount = count.count;
+  }
 
   const results: ChatSearchResult[] = [];
-
-  if (Array.isArray(msgResult.data)) {
+  if (messageCount === null || offset < messageCount) {
+    const msgResult = await client
+      .from('messages')
+      .select('id, conversation_id, role, content, created_at, conversations!inner(id, title)')
+      .ilike('content', pattern)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(offset, offset + limit - 1);
+    if (msgResult.error || !Array.isArray(msgResult.data)) throw unavailable();
     for (const row of msgResult.data as Array<Record<string, unknown>>) {
       const conv = row.conversations as Record<string, unknown> | undefined;
       results.push({
@@ -147,7 +153,16 @@ export async function searchChatHistory(
     }
   }
 
-  if (Array.isArray(convResult.data)) {
+  if (results.length < limit) {
+    const titleOffset = Math.max(0, offset - (messageCount ?? 0));
+    const convResult = await client
+      .from('conversations')
+      .select('id, title, created_at')
+      .ilike('title', pattern)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(titleOffset, titleOffset + limit - results.length - 1);
+    if (convResult.error || !Array.isArray(convResult.data)) throw unavailable();
     for (const row of convResult.data as Array<Record<string, unknown>>) {
       results.push({
         conversationId: String(row.id),

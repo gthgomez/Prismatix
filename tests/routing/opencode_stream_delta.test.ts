@@ -3,6 +3,21 @@ import { dispatchOpenCodeStream } from '../../supabase/functions/router/opencode
 import { CURATED_OPENCODE_REGISTRY } from '../../supabase/functions/router/models_hub';
 
 describe('OpenCode Stream Delta Extraction & Multimodal Payload Preservation', () => {
+  it('never exposes Gemini thinking parts in the answer', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response('data: [DONE]\n\n');
+    try {
+      const { extractDeltas } = await dispatchOpenCodeStream({
+        config: CURATED_OPENCODE_REGISTRY['gemini-3.8-flash']!,
+        messages: [{ role: 'user', content: 'Reply OK.' }],
+        openCodeApiKey: 'fixture-only-key',
+      });
+      const parts = [{ thought: true, text: 'discard' }, null, { text: 'OK' }];
+      expect(extractDeltas({ candidates: [null, { content: { parts } }] })).toEqual(['OK']);
+      expect(extractDeltas({ candidates: 'unexpected' })).toEqual([]);
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
   it.each(Object.entries(CURATED_OPENCODE_REGISTRY)
     .filter(([, config]) => config.family === 'openai' || /^claude-.*-5-5$/.test(config.modelId))
     .map(([tier]) => tier))(

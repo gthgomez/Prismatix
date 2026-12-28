@@ -1,8 +1,8 @@
 // src/components/ProjectModal.tsx
 // F09: Create/edit project workspaces with scoped instructions.
 
-import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   createProject,
@@ -21,6 +21,7 @@ import '../styles/KnowledgeWorkspace.css';
 
 interface ProjectModalProps {
   client: SupabaseClient;
+  userId?: string;
   isOpen: boolean;
   initialProject?: Project | null;
   onClose: () => void;
@@ -29,291 +30,236 @@ interface ProjectModalProps {
 
 const MAX_INSTRUCTIONS_LENGTH = 12000;
 
-export const ProjectModal: React.FC<ProjectModalProps> = ({
-  client,
-  isOpen,
-  initialProject,
-  onClose,
-  onSaved,
-}) => {
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [instructions, setInstructions] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'settings' | 'documents'>('settings');
-  const [documents, setDocuments] = useState<ProjectDocument[]>([]);
-  const [isLoadingDocs, setIsLoadingDocs] = useState(false);
-  const [uploadText, setUploadText] = useState('');
-  const [uploadDocName, setUploadDocName] = useState('');
-  const [isUploadingDoc, setIsUploadingDoc] = useState(false);
+export function ProjectModal({ isOpen, ...props }: ProjectModalProps) {
+  return isOpen ? <ProjectEditor key={props.initialProject?.id ?? 'new'} {...props} /> : null;
+}
 
-  const loadDocuments = async (projectId: string) => {
-    setIsLoadingDocs(true);
-    try {
-      const docs = await listProjectDocuments(client, projectId);
-      setDocuments(docs);
-    } finally {
-      setIsLoadingDocs(false);
-    }
-  };
+function ProjectEditor({ client, userId, initialProject, onClose, onSaved }: Omit<ProjectModalProps, 'isOpen'>) {
+  const [name, setName] = useState(initialProject?.name ?? '');
+  const [description, setDescription] = useState(initialProject?.description ?? '');
+  const [instructions, setInstructions] = useState(initialProject?.instructions ?? '');
+  const [view, setView] = useState<'settings' | 'documents'>('settings');
+  const [documents, setDocuments] = useState<ProjectDocument[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [note, setNote] = useState('');
+  const [title, setTitle] = useState('');
+  const [file, setFile] = useState<File | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const mounted = useRef(false);
+  const locked = useRef(false);
+  const feedback = useRef<HTMLDivElement>(null);
+  const chooseFile = useRef<HTMLInputElement>(null);
+  const busy = Boolean(pending);
+  const projectId = initialProject?.id;
+  const filesDirty = Boolean(note || title || file);
+  const dirty = filesDirty || name !== (initialProject?.name ?? '') ||
+    description !== (initialProject?.description ?? '') || instructions !== (initialProject?.instructions ?? '');
 
   useEffect(() => {
-    if (isOpen && initialProject?.id && activeTab === 'documents') {
-      void loadDocuments(initialProject.id);
-    }
-  }, [isOpen, initialProject?.id, activeTab]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (error) feedback.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [error]);
+  useEffect(() => {
+    if (view !== 'documents' || !projectId || !userId || documents) return;
+    let current = true;
+    setLoadFailed(false);
+    void listProjectDocuments(client, projectId, userId).then(rows => {
+      if (current) setDocuments(rows);
+    }).catch(() => {
+      if (current) setLoadFailed(true);
+    });
+    return () => { current = false; };
+  }, [client, projectId, userId, documents, view, attempt]);
 
-  const handleAddDocument = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!initialProject?.id || !uploadText.trim() || !uploadDocName.trim()) return;
-
-    setIsUploadingDoc(true);
-    try {
-      const res = await addProjectDocument(client, {
-        projectId: initialProject.id,
-        name: uploadDocName.trim(),
-        extractedText: uploadText.trim(),
-      });
-      if (res.success && res.document) {
-        setDocuments((prev) => [res.document!, ...prev]);
-        setUploadText('');
-        setUploadDocName('');
-      } else {
-        setError(res.error || 'Failed to add document.');
-      }
-    } finally {
-      setIsUploadingDoc(false);
-    }
+  const dismiss = () => {
+    if (!locked.current && (!dirty || window.confirm('Discard your unsaved project changes?'))) onClose();
   };
 
-  const handleDeleteDocument = async (docId: string) => {
-    const ok = await deleteProjectDocument(client, docId);
-    if (ok) {
-      setDocuments((prev) => prev.filter((d) => d.id !== docId));
-    } else {
-      setError('Failed to delete document from database or storage.');
-    }
-  };
-
-  const handleDownloadDocument = async (doc: ProjectDocument) => {
-    if (!doc.filePath) {
-      setError(`Original file for "${doc.name}" is not stored in cloud storage.`);
+  const perform = async (progress: string, failure: string, operation: () => Promise<void>) => {
+    if (locked.current) return;
+    if (!userId) {
+      setError('Sign in again to use this workspace.');
       return;
     }
-    setError(null);
+    locked.current = true;
+    setPending(progress);
+    setError('');
+    setNotice('');
     try {
-      const { data, error: dlErr } = await downloadProjectDocumentFile(client, doc.filePath);
-      if (dlErr || !data) {
-        setError(dlErr || 'Failed to download original document.');
+      await operation();
+    } catch {
+      if (mounted.current) setError(failure);
+    } finally {
+      locked.current = false;
+      if (mounted.current) setPending(null);
+    }
+  };
+
+  const save = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!name.trim() || busy) return;
+    if (filesDirty && !window.confirm('Save the workspace and discard your unsaved note or file selection?')) return;
+    const fields = { name: name.trim(), description: description.trim(), instructions: instructions.trim() };
+    void perform('Saving…', 'Could not confirm the project save. Your edits are still here. Check the project list before trying again.', async () => {
+      const saved = projectId
+        ? await updateProject(client, projectId, fields, userId)
+        : await createProject(client, fields, userId);
+      if (!mounted.current) return;
+      onSaved(saved);
+      onClose();
+    });
+  };
+
+  const selectFile = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const next = event.target.files?.[0];
+    event.target.value = '';
+    if (!next || busy) return;
+    setNotice('');
+    setError('');
+    if (next.size > 20 * 1024 * 1024 || !next.size) {
+      setError('Choose a nonempty file up to 20 MB.');
+      return;
+    }
+    if (!/\.(txt|md|pdf|docx|xlsx)$/i.test(next.name)) {
+      setError('Choose a TXT, Markdown, PDF, DOCX or XLSX file.');
+      return;
+    }
+    setFile(next);
+  };
+
+  const add = (kind: 'file' | 'note') => {
+    if (!projectId || !userId || !documents || busy) return;
+    const original = kind === 'file' ? file : null;
+    const docName = original?.name ?? title.trim();
+    if (!docName || (kind === 'file' ? !original : !note.trim())) return;
+    void perform('Saving to this workspace…', 'Could not confirm the new document. Your selection is still here. Refresh the list before trying again.', async () => {
+      let text = note.trim();
+      let metadata: Record<string, unknown> = {};
+      if (original) {
+        if (/\.(pdf|docx|xlsx)$/i.test(original.name)) {
+          const parsed = await parseDocumentFile(original);
+          text = parsed.text;
+          metadata = parsed.metadata ?? {};
+        } else {
+          text = await original.text();
+        }
+      }
+      if (!text.trim()) {
+        setError('No readable text found. Try a different document.');
         return;
       }
+      const fileBytes = await original?.arrayBuffer();
+      if (!mounted.current) return;
+      const result = await addProjectDocument(client, {
+        userId, projectId, name: docName, extractedText: text, metadata, fileBytes,
+        fileType: original?.type || (original ? 'application/octet-stream' : 'text/plain'),
+        sizeBytes: original?.size ?? new Blob([text]).size,
+      });
+      const doc = result.document;
+      if (!result.success || !doc || doc.userId !== userId || doc.projectId !== projectId) {
+        throw new Error('missing_document');
+      }
+      if (!mounted.current) return;
+      setDocuments(previous => [doc, ...(previous ?? [])]);
+      if (original) setFile(null);
+      else { setTitle(''); setNote(''); }
+      setNotice('Saved to this workspace.');
+    });
+  };
+
+  const download = (doc: ProjectDocument) => {
+    const path = doc.filePath;
+    if (!path || !userId || !projectId) return;
+    void perform('Preparing download…', 'Could not download the original. Refresh the list and try again.', async () => {
+      const { data, error } = await downloadProjectDocumentFile(client, path, { userId, projectId, documentId: doc.id });
+      if (!mounted.current) return;
+      if (error || !data) throw new Error('missing_original');
       const url = URL.createObjectURL(data);
       const a = document.createElement('a');
       a.href = url;
       a.download = doc.name;
       document.body.appendChild(a);
       a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download exception');
-    }
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice('Download started.');
+    });
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !initialProject?.id) return;
-
-    if (file.size > 20 * 1024 * 1024) {
-      setError('File exceeds 20MB maximum size limit.');
-      return;
-    }
-
-    setIsUploadingDoc(true);
-    setError(null);
-    try {
-      const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
-      let extractedText = '';
-      let metadata: Record<string, unknown> = {};
-
-      if (['.pdf', '.docx', '.xlsx'].includes(ext)) {
-        const parsed = await parseDocumentFile(file);
-        extractedText = parsed.text;
-        metadata = parsed.metadata || {};
-      } else {
-        extractedText = await file.text();
-      }
-
-      if (!extractedText.trim()) {
-        setError(`Could not extract readable text from "${file.name}".`);
-        return;
-      }
-
-      const fileBytes = await file.arrayBuffer();
-
-      const res = await addProjectDocument(client, {
-        projectId: initialProject.id,
-        name: file.name,
-        fileType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
-        extractedText: extractedText.trim(),
-        fileBytes,
-        metadata,
-      });
-
-      if (res.success && res.document) {
-        setDocuments((prev) => [res.document!, ...prev]);
-      } else {
-        setError(res.error || 'Failed to upload document.');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed');
-    } finally {
-      setIsUploadingDoc(false);
-      e.target.value = '';
-    }
+  const remove = (doc: ProjectDocument) => {
+    if (busy || !userId || !projectId ||
+        !window.confirm(`Delete “${doc.name}” and its stored content from this workspace?`)) return;
+    void perform('Deleting…', 'Could not confirm deletion. Refresh the list and check the original before retrying.', async () => {
+      if (!await deleteProjectDocument(client, doc.id, { userId, projectId })) throw new Error('delete_failed');
+      if (!mounted.current) return;
+      setDocuments(previous => previous?.filter(item => item.id !== doc.id) ?? null);
+      setNotice('Document removed.');
+    });
   };
 
-  useEffect(() => {
-    if (isOpen) {
-      if (initialProject) {
-        setName(initialProject.name);
-        setDescription(initialProject.description);
-        setInstructions(initialProject.instructions);
-      } else {
-        setName('');
-        setDescription('');
-        setInstructions('');
-      }
-      setError(null);
-    }
-  }, [isOpen, initialProject]);
-
-  if (!isOpen) return null;
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setError('Project name is required.');
-      return;
-    }
-
-    setIsSubmitting(true);
-    setError(null);
-
-    try {
-      let saved: Project;
-      if (initialProject) {
-        saved = await updateProject(client, initialProject.id, {
-          name: trimmedName,
-          description: description.trim(),
-          instructions: instructions.trim(),
-        });
-      } else {
-        saved = await createProject(client, {
-          name: trimmedName,
-          description: description.trim(),
-          instructions: instructions.trim(),
-        });
-      }
-      onSaved(saved);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save project.');
-    } finally {
-      setIsSubmitting(false);
-    }
+  const refresh = () => {
+    if (busy) return;
+    setError('');
+    setNotice('');
+    setDocuments(null);
+    setAttempt(value => value + 1);
+  };
+  const changeView = (next: typeof view) => {
+    if (busy || next === view) return;
+    setView(next);
+    setError('');
+    setNotice('');
   };
 
-  const modalContent = (
-    <div className='knowledge-modal-backdrop' onClick={onClose}>
-      <div
-        className='knowledge-modal-card'
-        role='dialog'
-        aria-label={initialProject ? 'Edit Project' : 'New Project'}
-        onClick={(e) => e.stopPropagation()}
-      >
+  return (
+    <WorkspaceDialog label={initialProject ? 'Edit Project' : 'New Project'} onClose={dismiss} returnTo='history'>
+      <div className='knowledge-modal-card project-editor'>
         <div className='knowledge-modal-header'>
-          <h3>{initialProject ? 'Edit Project Workspace' : 'New Project Workspace'}</h3>
+          <h2>{initialProject ? 'Edit Project Workspace' : 'New Project Workspace'}</h2>
           <button
             type='button'
             className='btn-secondary'
-            style={{ border: 'none', padding: '0.2rem 0.5rem', fontSize: '1.2rem' }}
-            onClick={onClose}
-          >
-            ×
-          </button>
+            aria-label='Close project dialog'
+            onClick={dismiss}
+            disabled={busy}
+          >×</button>
         </div>
 
         {initialProject && (
-          <div style={{ display: 'flex', borderBottom: '1px solid var(--color-border, rgba(255,255,255,0.08))', padding: '0 1.5rem' }}>
-            <button
-              type='button'
-              onClick={() => setActiveTab('settings')}
-              style={{
-                padding: '0.6rem 1rem',
-                border: 'none',
-                background: 'none',
-                color: activeTab === 'settings' ? 'var(--color-primary, #4ecdc4)' : 'var(--color-text-dim, #9ca3af)',
-                borderBottom: activeTab === 'settings' ? '2px solid #4ecdc4' : 'none',
-                fontWeight: activeTab === 'settings' ? 600 : 400,
-                cursor: 'pointer',
-              }}
-            >
-              Workspace Settings
-            </button>
-            <button
-              type='button'
-              onClick={() => setActiveTab('documents')}
-              style={{
-                padding: '0.6rem 1rem',
-                border: 'none',
-                background: 'none',
-                color: activeTab === 'documents' ? 'var(--color-primary, #4ecdc4)' : 'var(--color-text-dim, #9ca3af)',
-                borderBottom: activeTab === 'documents' ? '2px solid #4ecdc4' : 'none',
-                fontWeight: activeTab === 'documents' ? 600 : 400,
-                cursor: 'pointer',
-              }}
-            >
-              Knowledge Files (F21)
-            </button>
+          <div className='project-views' role='group' aria-label='Workspace views'>
+            <button type='button' disabled={busy} aria-pressed={view === 'settings'}
+              onClick={() => changeView('settings')}>Workspace Settings</button>
+            <button type='button' disabled={busy} aria-pressed={view === 'documents'}
+              onClick={() => changeView('documents')}>Knowledge Files</button>
           </div>
         )}
-
-        {activeTab === 'settings' ? (
-          <form onSubmit={handleSubmit}>
+        <div ref={feedback} className='project-feedback'>
+          {error && <div className='project-error' role='alert'>{error}</div>}
+          <span role='status'>{pending ?? notice}</span>
+        </div>
+        {view === 'settings' ? (
+          <form onSubmit={save} aria-busy={busy}>
             <div className='knowledge-modal-body'>
-              {error && (
-                <div
-                  style={{
-                    background: 'rgba(255, 107, 107, 0.15)',
-                    border: '1px solid rgba(255, 107, 107, 0.3)',
-                    color: 'var(--color-danger, #ff6b6b)',
-                    padding: '0.5rem 0.75rem',
-                    borderRadius: '6px',
-                    fontSize: '0.85rem',
-                  }}
-                >
-                  {error}
-                </div>
-              )}
-
               <div className='form-group'>
                 <label htmlFor='project-name'>Project Name *</label>
                 <input
                   id='project-name'
                   type='text'
-                  placeholder='e.g. Q4 Tax Planning, Mobile App Refactor'
+                  placeholder='e.g. Mobile App Refactor'
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  readOnly={busy}
+                  onChange={event => setName(event.target.value)}
                   maxLength={100}
-                  autoFocus
+                  data-initial-focus
                   required
                 />
               </div>
-
               <div className='form-group'>
                 <label htmlFor='project-desc'>Description (optional)</label>
                 <input
@@ -321,227 +267,98 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   type='text'
                   placeholder='Brief description of this workspace'
                   value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  readOnly={busy}
+                  onChange={event => setDescription(event.target.value)}
                   maxLength={250}
                 />
               </div>
-
               <div className='form-group'>
-                <label htmlFor='project-instructions'>
-                  Scoped System Instructions
-                </label>
+                <label htmlFor='project-instructions'>Scoped System Instructions</label>
                 <textarea
                   id='project-instructions'
                   rows={5}
-                  placeholder='Instructions automatically injected into all prompts in this workspace (e.g. "Always respond in TypeScript with strict typing. Never use any.")'
+                  placeholder='e.g. Use TypeScript with strict typing.'
                   value={instructions}
-                  onChange={(e) => setInstructions(e.target.value.slice(0, MAX_INSTRUCTIONS_LENGTH))}
+                  readOnly={busy}
+                  maxLength={MAX_INSTRUCTIONS_LENGTH}
+                  aria-describedby='workspace-instructions-help'
+                  onChange={event => setInstructions(event.target.value)}
                 />
-                <div className='instructions-counter'>
-                  {instructions.length} / {MAX_INSTRUCTIONS_LENGTH} characters
-                </div>
+                <small id='workspace-instructions-help'>These instructions go to the selected provider with every prompt in this workspace.</small>
+                <div className='instructions-counter'>{instructions.length} / {MAX_INSTRUCTIONS_LENGTH} characters</div>
               </div>
             </div>
-
             <div className='knowledge-modal-footer'>
-              <button
-                type='button'
-                className='btn-secondary'
-                onClick={onClose}
-                disabled={isSubmitting}
-              >
-                Cancel
-              </button>
-              <button
-                type='submit'
-                className='btn-primary'
-                disabled={isSubmitting || !name.trim()}
-              >
-                {isSubmitting ? 'Saving…' : initialProject ? 'Update Project' : 'Create Project'}
+              <button type='button' className='btn-secondary' onClick={dismiss} disabled={busy}>Cancel</button>
+              <button type='submit' className='btn-primary' disabled={busy || !name.trim()}>
+                {busy ? 'Saving…' : initialProject ? 'Update Project' : 'Create Project'}
               </button>
             </div>
           </form>
         ) : (
-          <div className='knowledge-modal-body' style={{ overflowY: 'auto', maxHeight: '60vh' }}>
-            <p style={{ fontSize: '0.85rem', color: 'var(--color-text-dim, #9ca3af)', marginBottom: '1rem' }}>
-              Persistent files in this workspace library are automatically chunked and indexed. They ground reasoning and responses across all conversations in this project.
-            </p>
-
-            {/* Real File Upload Drop Zone (F21) */}
-            <div
-              style={{
-                marginBottom: '1.25rem',
-                padding: '1rem',
-                background: 'rgba(78, 205, 196, 0.05)',
-                borderRadius: '8px',
-                border: '1px dashed var(--color-primary, #4ecdc4)',
-                textAlign: 'center',
-              }}
-            >
-              <h5 style={{ margin: '0 0 0.35rem 0', fontWeight: 600, color: 'var(--color-primary, #4ecdc4)' }}>
-                📁 Upload Project Document (PDF, Word, Excel, Markdown, Text)
-              </h5>
-              <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.8rem', color: 'var(--color-text-dim, #9ca3af)' }}>
-                Select a document to store original bytes privately and extract searchable knowledge chunks.
-              </p>
-              <label
-                htmlFor='project-file-upload'
-                style={{
-                  display: 'inline-block',
-                  padding: '0.45rem 1rem',
-                  backgroundColor: 'var(--color-primary, #4ecdc4)',
-                  color: '#0f172a',
-                  fontWeight: 600,
-                  fontSize: '0.85rem',
-                  borderRadius: '6px',
-                  cursor: isUploadingDoc ? 'not-allowed' : 'pointer',
-                  opacity: isUploadingDoc ? 0.6 : 1,
-                }}
-              >
-                {isUploadingDoc ? 'Uploading & Parsing…' : 'Choose File to Ingest'}
-              </label>
-              <input
-                id='project-file-upload'
-                type='file'
-                accept='.pdf,.docx,.xlsx,.txt,.md,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-                onChange={handleFileUpload}
-                disabled={isUploadingDoc}
-                style={{ display: 'none' }}
-              />
+          <section className='knowledge-modal-body project-documents' aria-label='Workspace documents'>
+            <h3>{initialProject?.name}</h3>
+            <p>Files and notes are stored in this workspace. Matching excerpts can go to the selected provider and increase the cost of a reply.</p>
+            <div className='project-file-actions'>
+              <input type='file' accept='.pdf,.docx,.xlsx,.txt,.md' ref={chooseFile} hidden
+                aria-label='Workspace file' onChange={selectFile} />
+              <button type='button' className='btn-secondary' disabled={busy || !documents}
+                onClick={() => chooseFile.current?.click()}>Choose file</button>
+              <small>PDF, DOCX, XLSX, TXT or Markdown up to 20 MB</small>
             </div>
-
-            {/* Optional Pasted Text Form */}
-            <details style={{ marginBottom: '1.25rem', padding: '0.5rem 0.75rem', background: 'rgba(255,255,255,0.02)', borderRadius: '6px', border: '1px solid var(--color-border, #374151)' }}>
-              <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 500, color: 'var(--color-text-dim, #9ca3af)' }}>
-                ✏️ Or add pasted text / markdown note
-              </summary>
-              <form onSubmit={handleAddDocument} style={{ marginTop: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '0.5rem', marginBottom: '0.5rem' }}>
-                  <input
-                    type='text'
-                    placeholder='Note Title (e.g. Project Architecture Notes.md)'
-                    value={uploadDocName}
-                    onChange={(e) => setUploadDocName(e.target.value)}
-                    required
-                    style={{
-                      padding: '0.45rem',
-                      background: 'var(--color-surface, #1f2937)',
-                      border: '1px solid var(--color-border, #374151)',
-                      borderRadius: '4px',
-                      color: 'inherit',
-                      fontSize: '0.85rem',
-                    }}
-                  />
-                  <textarea
-                    placeholder='Paste plain text or markdown content to index into workspace knowledge…'
-                    value={uploadText}
-                    onChange={(e) => setUploadText(e.target.value)}
-                    rows={4}
-                    required
-                    style={{
-                      padding: '0.45rem',
-                      background: 'var(--color-surface, #1f2937)',
-                      border: '1px solid var(--color-border, #374151)',
-                      borderRadius: '4px',
-                      color: 'inherit',
-                      fontFamily: 'monospace',
-                      fontSize: '0.8rem',
-                    }}
-                  />
-                </div>
-                <button
-                  type='submit'
-                  className='knowledge-btn-primary'
-                  disabled={isUploadingDoc || !uploadDocName.trim() || !uploadText.trim()}
-                  style={{
-                    padding: '0.4rem 0.8rem',
-                    background: 'var(--color-primary, #4ecdc4)',
-                    color: '#0f172a',
-                    border: 'none',
-                    borderRadius: '4px',
-                    fontWeight: 600,
-                    fontSize: '0.8rem',
-                    cursor: isUploadingDoc || !uploadDocName.trim() || !uploadText.trim() ? 'not-allowed' : 'pointer',
-                  }}
-                >
-                  {isUploadingDoc ? 'Indexing…' : 'Save Note to Knowledge Library'}
-                </button>
-              </form>
-            </details>
-
-            {/* Document list */}
-            {isLoadingDocs ? (
-              <div style={{ textAlign: 'center', padding: '1rem', color: 'var(--color-text-dim, #9ca3af)' }}>Loading documents…</div>
-            ) : documents.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--color-text-dim, #9ca3af)' }}>
-                No files in this project library yet. Add your first document above.
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                {documents.map((doc) => (
-                  <div
-                    key={doc.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '0.6rem 0.8rem',
-                      background: 'rgba(255,255,255,0.03)',
-                      borderRadius: '4px',
-                      border: '1px solid var(--color-border, rgba(255,255,255,0.05))',
-                    }}
-                  >
-                    <div>
-                      <strong style={{ fontSize: '0.85rem' }}>📄 {doc.name}</strong>
-                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-dim, #9ca3af)', marginTop: '0.2rem' }}>
-                        {doc.metadata?.chunkCount ?? 1} chunks • {(doc.sizeBytes / 1024).toFixed(1)} KB • {new Date(doc.createdAt).toLocaleDateString()}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                      {doc.filePath && (
-                        <button
-                          type='button'
-                          onClick={() => void handleDownloadDocument(doc)}
-                          title='Download original file'
-                          aria-label={`Download ${doc.name}`}
-                          style={{
-                            background: 'rgba(255,255,255,0.06)',
-                            border: '1px solid var(--color-border, #374151)',
-                            borderRadius: '4px',
-                            color: 'var(--color-text-primary, #f9fafb)',
-                            cursor: 'pointer',
-                            padding: '0.25rem 0.5rem',
-                            fontSize: '0.75rem',
-                          }}
-                        >
-                          ⬇️ Download
-                        </button>
-                      )}
-                      <button
-                        type='button'
-                        onClick={() => void handleDeleteDocument(doc.id)}
-                        title='Delete document'
-                        aria-label={`Delete ${doc.name}`}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          color: '#ef4444',
-                          cursor: 'pointer',
-                          padding: '0.3rem 0.5rem',
-                        }}
-                      >
-                        🗑️
-                      </button>
-                    </div>
-                  </div>
-                ))}
+            {file && (
+              <div className='project-file-actions'>
+                <span>{file.name}</span>
+                <button type='button' className='btn-primary' disabled={busy || !documents} onClick={() => add('file')}>Upload file</button>
+                <button type='button' className='btn-secondary' disabled={busy} onClick={() => setFile(null)}>Clear selection</button>
               </div>
             )}
-          </div>
+            <details open={Boolean(note || title) || undefined}>
+              <summary>Add a text note</summary>
+              <form onSubmit={event => { event.preventDefault(); add('note'); }}>
+                <div className='form-group'>
+                  <label htmlFor='knowledge-note-title'>Note title</label>
+                  <input id='knowledge-note-title' required value={title} maxLength={200}
+                    readOnly={busy} onChange={event => setTitle(event.target.value)} />
+                  <label htmlFor='knowledge-note-content'>Note content</label>
+                  <textarea id='knowledge-note-content' rows={4} required value={note}
+                    readOnly={busy} onChange={event => setNote(event.target.value)} />
+                  <button type='submit' className='btn-primary'
+                    disabled={!documents || busy || !title.trim() || !note.trim()}>Save note</button>
+                </div>
+              </form>
+            </details>
+            <div className='project-file-actions'>
+              <h3>Saved documents</h3>
+              <button type='button' className='btn-secondary' disabled={busy || (!documents && !loadFailed)}
+                onClick={refresh}>{loadFailed ? 'Retry loading documents' : 'Refresh list'}</button>
+            </div>
+            {loadFailed ? (
+              <p className='project-error' role='alert'>Could not load this workspace’s documents.</p>
+            ) : !documents ? (
+              <p role='status'>Loading documents…</p>
+            ) : documents.length === 0 ? (
+              <p>No saved documents in this workspace.</p>
+            ) : (
+              <ul>
+                {documents.map(doc => (
+                  <li key={doc.id}>
+                    <strong>{doc.name}</strong>
+                    <div className='project-file-actions'>
+                      {doc.filePath && (
+                        <button type='button' disabled={busy} className='btn-secondary' aria-label={`Download ${doc.name}`}
+                          onClick={() => download(doc)}>Download</button>
+                      )}
+                      <button type='button' disabled={busy} className='btn-secondary' aria-label={`Delete ${doc.name}`}
+                        onClick={() => remove(doc)}>Delete</button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         )}
       </div>
-    </div>
+    </WorkspaceDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
-};
+}

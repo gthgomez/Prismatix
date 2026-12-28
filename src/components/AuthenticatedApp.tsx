@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useLayoutEffect, useState } from 'react';
 import { Auth } from './Auth';
 import { ResetPassword } from './ResetPassword';
 import { useAuth } from '../hooks/useAuth';
+import { applyTheme, readTheme } from '../theme';
 
 const ChatInterface = lazy(() => import('./ChatInterface').then((module) => ({ default: module.ChatInterface })));
 
@@ -19,18 +20,10 @@ function isRecoveryFlow(): boolean {
 }
 
 export function AuthenticatedApp() {
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    try {
-      return localStorage.getItem('prismatix-theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
+  const [theme, setTheme] = useState(readTheme);
 
   useLayoutEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    document.querySelector('meta[name="theme-color"]')
-      ?.setAttribute('content', theme === 'dark' ? '#03070b' : '#f7faff');
+    applyTheme(theme);
     try {
       localStorage.setItem('prismatix-theme', theme);
     } catch {

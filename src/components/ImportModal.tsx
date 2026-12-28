@@ -2,7 +2,7 @@
 // F16: Conversation import modal with preview, schema validation, and safe execution.
 
 import React, { useState } from 'react';
-import { createPortal } from 'react-dom';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import { supabase } from '../lib/supabase';
 import {
   previewConversationImport,
@@ -13,13 +13,13 @@ import {
 import '../styles/KnowledgeWorkspace.css';
 
 interface ImportModalProps {
-  isOpen: boolean;
+  accountId?: string;
   onClose: () => void;
   onImportComplete: () => void;
 }
 
 export const ImportModal: React.FC<ImportModalProps> = ({
-  isOpen,
+  accountId,
   onClose,
   onImportComplete,
 }) => {
@@ -29,14 +29,34 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [isImporting, setIsImporting] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
 
-  if (!isOpen) return null;
+  const fileReader = React.useRef<FileReader | null>(null);
+  const importController = React.useRef<AbortController | null>(null);
+  const [readError, setReadError] = useState(false);
+  const done = React.useRef<HTMLButtonElement>(null);
+  React.useLayoutEffect(() => () => {
+    fileReader.current?.abort();
+    importController.current?.abort();
+  }, []);
+  React.useEffect(() => {
+    if (result) done.current?.focus();
+  }, [result]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || importController.current) return;
+    fileReader.current?.abort();
+    setPreview(null);
+    setFileContent(null);
+    setReadError(false);
+    e.target.value = '';
 
     const reader = new FileReader();
+    fileReader.current = reader;
+    reader.onerror = () => {
+      if (fileReader.current === reader) setReadError(true);
+    };
     reader.onload = (evt) => {
+      if (fileReader.current !== reader) return;
       const content = evt.target?.result as string;
       setFileContent(content);
       const prev = previewConversationImport(content);
@@ -47,39 +67,44 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   const handleExecuteImport = async () => {
-    if (!fileContent || !preview?.valid) return;
+    if (!fileContent || !preview?.valid || importController.current || !accountId) return;
+    const controller = new AbortController();
+    importController.current = controller;
 
     setIsImporting(true);
     try {
       const res = await executeConversationImport(supabase, fileContent, {
         skipExisting,
+        accountId,
+        signal: controller.signal,
       });
-      setResult(res);
-      if (res.success) {
-        onImportComplete();
-      }
-    } catch (err) {
+      if (!controller.signal.aborted) setResult(res);
+      if (res.importedConversations > 0 && !controller.signal.aborted) onImportComplete();
+    } catch {
+      if (controller.signal.aborted) return;
       setResult({
         success: false,
         importedConversations: 0,
         importedMessages: 0,
         skippedConversations: 0,
-        errors: [(err as Error).message],
+        errors: ['Import could not finish. Check your history before retrying.'],
       });
     } finally {
-      setIsImporting(false);
+      if (!controller.signal.aborted) {
+        setIsImporting(false);
+        importController.current = null;
+      }
     }
   };
 
-  const modalContent = (
-    <div className='knowledge-modal-backdrop' onClick={onClose} role='dialog' aria-modal='true'>
+  return (
+    <WorkspaceDialog label='Import Conversations' onClose={onClose} returnTo='history'>
       <div
         className='knowledge-modal-card import-modal'
-        onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: '600px', width: '90%' }}
       >
         <div className='knowledge-modal-header'>
-          <h3>Import Conversations</h3>
+          <h2>Import Conversations</h2>
           <button
             type='button'
             className='knowledge-modal-close'
@@ -106,8 +131,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   id='conversation-import-file'
                   style={{ display: 'none' }}
                 />
-                <label
-                  htmlFor='conversation-import-file'
+                <button
+                  type='button'
+                  onClick={() => document.getElementById('conversation-import-file')?.click()}
+                  disabled={isImporting}
                   className='knowledge-btn'
                   style={{
                     display: 'inline-block',
@@ -121,14 +148,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     boxSizing: 'border-box',
                   }}
                 >
-                  {preview ? '✓ Choose a different JSON file' : '📁 Select Prismatix JSON Export File'}
-                </label>
+                  {preview ? 'Choose a different JSON file' : 'Select JSON export file'}
+                </button>
               </div>
 
+              {readError && <p role='alert'>This file could not be read. Choose a local JSON export.</p>}
               {preview && !preview.valid && (
                 <div
                   className='knowledge-error-banner'
-                  style={{ color: '#ef4444', background: 'rgba(239, 68, 68, 0.1)', padding: '0.75rem', borderRadius: '4px', marginBottom: '1rem' }}
+                  role='alert'
+                  style={{ color: 'var(--color-content-on-error)', background: 'var(--color-surface-error)', padding: '0.75rem', borderRadius: '4px', marginBottom: '1rem' }}
                 >
                   ⚠️ {preview.error}
                 </div>
@@ -149,10 +178,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     {preview.projects.length > 0 && ` across ${preview.projects.length} project(s)`}
                   </div>
 
-                  <div style={{ maxHeight: '160px', overflowY: 'auto', border: '1px solid var(--color-border, #374151)', borderRadius: '4px' }}>
-                    {preview.conversations.map((c) => (
+                  {preview.warnings.length > 0 && (
+                    <ul role='status' className='import-warnings'>
+                      {preview.warnings.map((warning, i) => <li key={i}>{warning}</li>)}
+                    </ul>
+                  )}
+                  <div role='region' aria-label='Conversations in this file' tabIndex={0}
+                    style={{ maxHeight: '160px', overflowY: 'auto', border: '1px solid var(--color-border, #374151)', borderRadius: '4px' }}>
+                    {preview.conversations.map((c, index) => (
                       <div
-                        key={c.id}
+                        key={index}
                         style={{
                           padding: '0.4rem 0.6rem',
                           borderBottom: '1px solid var(--color-border, #374151)',
@@ -176,6 +211,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                       type='checkbox'
                       id='skip-existing-check'
                       checked={skipExisting}
+                      disabled={isImporting}
                       onChange={(e) => setSkipExisting(e.target.checked)}
                     />
                     <label htmlFor='skip-existing-check' style={{ fontSize: '0.85rem', cursor: 'pointer' }}>
@@ -191,14 +227,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 style={{
                   padding: '1rem',
                   borderRadius: '6px',
-                  background: result.success ? 'rgba(78, 205, 196, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                  color: result.success ? '#4ecdc4' : '#ef4444',
+                  background: result.success ? 'var(--color-surface-success)' : 'var(--color-surface-error)',
+                  color: result.success ? 'var(--color-content-on-success)' : 'var(--color-content-on-error)',
                   marginBottom: '1rem',
                 }}
               >
-                <h4>{result.success ? '✓ Import Completed' : '⚠️ Import Encountered Issues'}</h4>
+                <h3>{result.success ? 'Import completed' : 'Import encountered issues'}</h3>
                 <p style={{ fontSize: '0.85rem', marginTop: '0.5rem' }}>
-                  Successfully imported <strong>{result.importedConversations}</strong> conversation(s) and{' '}
+                  Imported <strong>{result.importedConversations}</strong> conversation(s) and{' '}
                   <strong>{result.importedMessages}</strong> message(s).
                   {result.skippedConversations > 0 && ` Skipped ${result.skippedConversations} existing conversation(s).`}
                 </p>
@@ -215,23 +251,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         </div>
 
         <div className='knowledge-modal-actions'>
-          <button type='button' className='knowledge-btn-secondary' onClick={onClose} disabled={isImporting}>
-            {result ? 'Done' : 'Cancel'}
+          {isImporting && <span role='status'>Closing stops the next conversation. The current one may finish.</span>}
+          <button ref={done} type='button' className='knowledge-btn-secondary' onClick={onClose}>
+            {result ? 'Done' : isImporting ? 'Stop and close' : 'Cancel'}
           </button>
           {!result && preview?.valid && (
             <button
               type='button'
               className='knowledge-btn-primary'
               onClick={handleExecuteImport}
-              disabled={isImporting}
+              disabled={isImporting || !accountId}
             >
               {isImporting ? 'Importing…' : 'Start Import'}
             </button>
           )}
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };

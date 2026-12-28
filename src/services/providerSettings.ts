@@ -6,7 +6,7 @@
 import { supabase } from '../lib/supabase';
 import { CONFIG } from '../config';
 import type { ProviderSettingsPayload } from '../types';
-import type { ProviderId } from '../providerRegistry';
+import { isProviderId, type ProviderId } from '../providerRegistry';
 
 async function authedToken(expectedUserId: string): Promise<string> {
   const { data, error } = await supabase.auth.getSession();
@@ -45,21 +45,24 @@ async function request(
   });
 
   if (!response.ok) {
-    let message = `provider_settings_failed: ${response.status}`;
-    try {
-      const parsed = (await response.json()) as { error?: unknown };
-      if (typeof parsed?.error === 'string') message = parsed.error;
-    } catch {
-      /* keep default */
-    }
-    throw new Error(message);
+    // Upstream diagnostics can contain request fragments. Only surface known
+    // status codes, never a provider's raw message.
+    if (response.status === 429 && body?.action === 'refresh_inventory') throw new Error('refresh_throttled');
+    throw new Error(`provider_settings_failed: ${response.status}`);
   }
 
   const payload: unknown = await response.json();
   if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { routes?: unknown }).routes)) {
     throw new Error('provider_settings_invalid_response: routes are required');
   }
-  return payload as ProviderSettingsPayload;
+  const settings = payload as ProviderSettingsPayload;
+  if (!Array.isArray(settings.providers) || !settings.providers.every((provider) =>
+    provider && isProviderId(provider.id) && typeof provider.label === 'string'
+      && typeof provider.enabled === 'boolean' && typeof provider.hasKey === 'boolean')
+      || (settings.defaultProvider != null && !isProviderId(settings.defaultProvider))) {
+    throw new Error('provider_settings_invalid_response');
+  }
+  return settings;
 }
 
 export function fetchProviderSettings(expectedUserId: string): Promise<ProviderSettingsPayload> {
@@ -117,16 +120,14 @@ export async function validateProviderKey(
     body: JSON.stringify({ action: 'validate_key', provider, apiKey }),
   });
 
-  if (!response.ok) {
-    let message = `validate_key_failed: ${response.status}`;
-    try {
-      const parsed = (await response.json()) as { error?: unknown };
-      if (typeof parsed?.error === 'string') message = parsed.error;
-    } catch {
-      /* keep default */
-    }
-    throw new Error(message);
+  if (!response.ok) throw new Error(`validate_key_failed: ${response.status}`);
+  const result = await response.json() as ProviderValidationResult;
+  if (!result || result.provider !== provider || ![
+    'enabled', 'not_configured', 'invalid_revoked', 'unavailable', 'restricted', 'disabled', 'unknown',
+  ].includes(result.status)) {
+    return { provider, status: 'unavailable', stale: true };
   }
-
-  return (await response.json()) as ProviderValidationResult;
+  // Some older backends returned “Key saved” as a successful check.
+  const status = result.status === 'enabled' && result.message === 'Key saved' ? 'unknown' : result.status;
+  return { provider, status };
 }

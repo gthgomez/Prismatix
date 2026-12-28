@@ -32,42 +32,33 @@ export async function listProjects(
   client: SupabaseClient,
   includeArchived = false,
 ): Promise<Project[]> {
-  try {
-    let query = client
-      .from('projects')
-      .select('id, name, description, instructions, archived, created_at, updated_at')
-      .order('created_at', { ascending: false });
+  let query = client
+    .from('projects')
+    .select('id, name, description, instructions, archived, created_at, updated_at')
+    .order('created_at', { ascending: false });
 
-    if (!includeArchived) {
-      query = query.eq('archived', false);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      console.warn('[projectService] Failed to list projects:', error.message);
-      return [];
-    }
-
-    if (!Array.isArray(data)) return [];
-
-    return data.map((row) => ({
-      id: String(row.id),
-      name: String(row.name || 'Untitled Project'),
-      description: String(row.description || ''),
-      instructions: String(row.instructions || ''),
+  if (!includeArchived) query = query.eq('archived', false);
+  const { data, error } = await query;
+  if (error || !Array.isArray(data)) throw new Error('project_list_failed');
+  return data.map(row => {
+    if (typeof row?.id !== 'string' || !row.id || typeof row.name !== 'string' ||
+        (row.instructions != null && typeof row.instructions !== 'string')) throw new Error('invalid_project');
+    return {
+      id: row.id,
+      name: row.name || 'Untitled Project',
+      description: typeof row.description === 'string' ? row.description : '',
+      instructions: row.instructions ?? '',
       archived: Boolean(row.archived),
       createdAt: String(row.created_at || ''),
       updatedAt: String(row.updated_at || ''),
-    }));
-  } catch (err) {
-    console.error('[projectService] listProjects exception:', err);
-    return [];
-  }
+    };
+  });
 }
 
 export async function createProject(
   client: SupabaseClient,
   input: CreateProjectInput,
+  expectedOwner?: string,
 ): Promise<Project> {
   const trimmedName = input.name.trim();
   if (!trimmedName) {
@@ -77,7 +68,7 @@ export async function createProject(
   const {
     data: { user },
   } = await client.auth.getUser();
-  if (!user) {
+  if (!user || (expectedOwner && user.id !== expectedOwner)) {
     throw new Error('Authenticated user required to create a project.');
   }
 
@@ -95,8 +86,9 @@ export async function createProject(
     .select('id, name, description, instructions, archived, created_at, updated_at')
     .single();
 
-  if (error || !data) {
-    throw new Error(`Failed to create project: ${error?.message || 'Unknown error'}`);
+  if (error || typeof data?.id !== 'string' || !data.id.trim() || data.name !== trimmedName ||
+      data.description !== (input.description || '').trim() || data.instructions !== boundedInstructions) {
+    throw new Error('Project creation was not confirmed.');
   }
 
   return {
@@ -114,6 +106,7 @@ export async function updateProject(
   client: SupabaseClient,
   id: string,
   updates: UpdateProjectInput,
+  expectedOwner?: string,
 ): Promise<Project> {
   const payload: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
@@ -137,15 +130,16 @@ export async function updateProject(
     payload.archived = updates.archived;
   }
 
-  const { data, error } = await client
-    .from('projects')
-    .update(payload)
-    .eq('id', id)
-    .select('id, name, description, instructions, archived, created_at, updated_at')
+  let query = client.from('projects').update(payload).eq('id', id);
+  if (expectedOwner) query = query.eq('user_id', expectedOwner);
+  const { data, error } = await query
+    .select('id, user_id, name, description, instructions, archived, created_at, updated_at')
     .single();
 
-  if (error || !data) {
-    throw new Error(`Failed to update project: ${error?.message || 'Unknown error'}`);
+  const fields = ['name', 'description', 'instructions', 'archived'] as const;
+  if (error || data?.id !== id || (expectedOwner && data.user_id !== expectedOwner) ||
+      fields.some(field => field in payload && data[field] !== payload[field])) {
+    throw new Error('Project update was not confirmed.');
   }
 
   return {

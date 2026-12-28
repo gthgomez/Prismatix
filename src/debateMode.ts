@@ -17,12 +17,12 @@ export function hasReadyVideoAttachment(attachments: FileUploadPayload[]): boole
 
 export function getDebatePayload(
   selection: DebateSelection,
-): { mode?: 'debate' | 'off'; debateProfile?: DebateProfile | 'off' } {
+): { mode: 'debate' | 'off' | 'auto'; debateProfile?: DebateProfile | 'off' } {
   if (selection === 'off') {
     return { mode: 'off', debateProfile: 'off' };
   }
   if (selection === 'auto') {
-    return {};
+    return { mode: 'auto' };
   }
   return {
     mode: 'debate',

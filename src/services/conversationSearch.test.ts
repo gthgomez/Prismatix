@@ -27,6 +27,16 @@ describe('conversationSearch', () => {
       expect(snippet).toContain('<mark>lazy dog</mark>');
     });
 
+    it('keeps emoji intact at both excerpt boundaries and around the marked term', () => {
+      const cluster = '👩🏽‍💻';
+      const before = 'a'.repeat(34);
+      const after = 'b'.repeat(79);
+      const excerpt = extractSafeSnippet(cluster + before + cluster + after + cluster, '👩');
+      expect(excerpt).toContain('<mark>' + cluster + '</mark>');
+      const text = cluster + before + 'Orchid' + after + cluster;
+      expect(extractSafeSnippet(text, 'Orchid')).toBe(cluster + before + '<mark>Orchid</mark>' + after + '…');
+    });
+
     it('handles query not found gracefully', () => {
       const text = 'Short text';
       const snippet = extractSafeSnippet(text, 'nonexistent');
@@ -73,6 +83,58 @@ describe('conversationSearch', () => {
       expect(results[0]?.snippet).toContain('<mark>Prismatix</mark>');
     });
 
+    it('distinguishes a failed fallback from a successful empty search', async () => {
+      const client = {
+        rpc: vi.fn().mockResolvedValue({ error: { message: 'missing' } }),
+        from: (table: string) => {
+          const builder = {
+            select: () => builder,
+            ilike: () => builder,
+            order: () => builder,
+            range: async () => table === 'messages'
+              ? { data: null, error: { message: 'private backend details' } }
+              : { data: [], error: null },
+          };
+          return builder;
+        },
+      } as unknown as SupabaseClient;
+      await expect(searchChatHistory(client, 'query')).rejects.toThrow('Could not search all conversations.');
+    });
+
+    it('continues with titles displaced by message results on the preceding page', async () => {
+      const requests: Array<[string, number, number]> = [];
+      const client = {
+        rpc: async () => ({ error: { message: 'missing' } }),
+        from: (table: string) => {
+          const data = Array.from({ length: table === 'messages' ? 3 : 2 }, (_, index) => ({
+            id: table + index, title: 'Orchid', content: 'Orchid',
+          }));
+          const builder = {
+            select: (_: string, options?: { head?: boolean }) => options?.head
+              ? { ilike: async () => ({ count: data.length, error: null }) }
+              : builder,
+            ilike: () => builder,
+            order: () => builder,
+            range: async (start: number, end: number) => {
+              requests.push([table, start, end]);
+              return { data: data.slice(start, end + 1), error: null };
+            },
+          };
+          return builder;
+        },
+      } as unknown as SupabaseClient;
+      const results = [];
+      for (const offset of [0, 2, 4]) {
+        results.push(...await searchChatHistory(client, 'Orchid', { limit: 2, offset }));
+      }
+      expect(results.map(r => r.messageId || r.conversationId)).toEqual([
+        'messages0', 'messages1', 'messages2', 'conversations0', 'conversations1',
+      ]);
+      expect(requests).toEqual([
+        ['messages', 0, 1], ['messages', 2, 3], ['conversations', 0, 0], ['conversations', 1, 2],
+      ]);
+    });
+
     it('falls back to client-side query if RPC fails or is missing', async () => {
       const mockRpc = vi.fn().mockResolvedValue({
         data: null,
@@ -82,38 +144,18 @@ describe('conversationSearch', () => {
       const mockSupabase = {
         rpc: mockRpc,
         from: vi.fn().mockImplementation((table: string) => {
-          if (table === 'conversations') {
-            return {
-              select: vi.fn().mockReturnValue({
-                ilike: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    range: vi.fn().mockResolvedValue({
-                      data: [
-                        {
-                          id: 'conv-999',
-                          title: 'Fallback Conversation Test',
-                          created_at: '2026-11-07T00:00:00Z',
-                        },
-                      ],
-                      error: null,
-                    }),
-                  }),
-                }),
-              }),
-            };
-          }
-          return {
-            select: vi.fn().mockReturnValue({
-              ilike: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  range: vi.fn().mockResolvedValue({
-                    data: [],
-                    error: null,
-                  }),
-                }),
-              }),
+          const builder = {
+            select: () => builder,
+            ilike: () => builder,
+            order: () => builder,
+            range: async () => ({
+              data: table === 'conversations' ? [
+                { id: 'conv-999', title: 'Fallback Conversation Test', created_at: '2026-11-07T00:00:00Z' },
+              ] : [],
+              error: null,
             }),
           };
+          return builder;
         }),
       } as unknown as SupabaseClient;
 

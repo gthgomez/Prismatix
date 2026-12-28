@@ -40,6 +40,22 @@ describe('Wave A — Error messaging and retry-after preservation', () => {
     expect(msg).toContain('45 seconds');
   });
 
+  it('distinguishes the provider allowance, execution budget and provider backoff', () => {
+    const provider = describeStreamError(new RouterApiError(402, 'provider_quota_exhausted', 'budget_exhausted'));
+    expect(provider).toMatch(/Provider quota/);
+    expect(provider).toMatch(/balance.*allowance/);
+    expect(describeStreamError(new Error('execution_budget_exhausted'))).toMatch(/execution budget/i);
+    const rate = new RouterApiError(429, 'provider_rate_limited', 'provider_rate_limited', { retryAfterSeconds: 31 });
+    expect(describeStreamError(rate)).toMatch(/provider.*31 seconds/i);
+  });
+
+  it('never passes an unknown server error body through to the conversation', () => {
+    const text = 'Internal stack trace with sensitive fixture data';
+    const msg = describeStreamError(new RouterApiError(400, 'http_400', text.repeat(500)));
+    expect(msg).not.toContain(text);
+    expect(msg).toMatch(/400/);
+  });
+
   it('provides actionable guidance when no provider is available (503)', () => {
     const err = new RouterApiError(503, 'no_available_provider', 'No provider configured');
     const msg = describeStreamError(err);

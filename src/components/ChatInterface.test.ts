@@ -41,7 +41,7 @@ describe('ChatInterface debate mode helpers', () => {
       mode: 'debate',
       debateProfile: 'video_ui',
     });
-    expect(getDebatePayload('auto')).toEqual({});
+    expect(getDebatePayload('auto')).toEqual({ mode: 'auto' });
   });
 
   it('shows debate badges only when debate metadata exists', () => {

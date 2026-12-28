@@ -117,7 +117,7 @@ describe('smartFetch debate support', () => {
     expect(result?.reportedModel).toBe('gemini-4.2-flash');
   });
 
-  it('sends the shared Compare identity without changing the requested execution mode', async () => {
+  it('binds both Compare requests and prevents extra automatic debate calls', async () => {
     const compareId = '33333333-3333-4333-8333-333333333333';
     const response = new Response(makeStream(''), { status: 200, headers: { 'X-Router-Model': 'gemini-3.8-flash' } });
     const fetchMock = vi.fn().mockResolvedValue(response);
@@ -128,7 +128,8 @@ describe('smartFetch debate support', () => {
     const init = fetchMock.mock.calls[0]![1] as RequestInit;
     const body = JSON.parse(String(init.body));
     expect(body.comparisonGroupId).toBe(compareId);
-    expect(body.mode).toBeUndefined();
+    expect(body.mode).toBe('off');
+    expect(body.debateProfile).toBe('off');
   });
 
   it('sends an exact account serving route and the selected routing profile unchanged', async () => {
@@ -253,7 +254,7 @@ describe('smartFetch debate support', () => {
     expect(await readStream(result!.stream)).toBe(sse);
   });
 
-  it('omits debate request fields and metadata when debate is not enabled', async () => {
+  it('explicitly opts out and omits response metadata when debate is not enabled', async () => {
     const response = new Response(makeStream('data: {"type":"meta"}\n\n'), {
       status: 200,
       headers: {
@@ -269,8 +270,8 @@ describe('smartFetch debate support', () => {
     expect(firstCall).toBeDefined();
     const init = firstCall![1] as RequestInit;
     const body = JSON.parse(String(init.body));
-    expect(body.mode).toBeUndefined();
-    expect(body.debateProfile).toBeUndefined();
+    expect(body.mode).toBe('off');
+    expect(body.debateProfile).toBe('off');
     expect(result?.debateActive).toBeUndefined();
     expect(result?.debateProfile).toBeUndefined();
     expect(result?.debateTrigger).toBeUndefined();

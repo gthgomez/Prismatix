@@ -2,7 +2,7 @@
 // Compact model selector pill for ChatInputComposer with rich popover for
 // auto-routing, favorites, provider filtering, and direct provider settings link.
 
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GeminiFlashThinkingLevel, RouterModel } from '../types';
 import {
@@ -20,7 +20,11 @@ import { useModelCatalogFilter } from '../hooks/useModelCatalogFilter';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import type { DebateSelection } from '../debateMode';
 import { supportsFlashThinking, type ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
-import { filterAccountRoutes, isPinnedRoute, routeRates } from './accountRouteDisplay';
+import { filterAccountRoutes, isPinnedRoute, routeIdentity, routeRates } from './accountRouteDisplay';
+import '../styles/ComposerModelPicker.css';
+
+const ROUTES_PER_PAGE = 24;
+const inactiveCatalog = { enabledProviders: new Set<ProviderId>(), hiddenModels: [], favoriteModels: [] };
 
 export interface ComposerModelPickerProps {
   currentModel: RouterModel;
@@ -57,11 +61,15 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   const routes = accountRoutes ?? [];
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  // Until the user browses, open on the page containing their selected route.
+  const [requestedPage, setRequestedPage] = useState<number | null>(null);
   const [popoverCoords, setPopoverCoords] = useState<{ bottom: number; left: number; width: number } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDialogElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<number | null>(null);
 
   const dialogId = useId();
 
@@ -81,15 +89,33 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       : 'all';
 
   const query = searchQuery.trim().toLowerCase();
-  const matchingRoutes = filterAccountRoutes(routes, query, hiddenModels)
-    .filter((route) => effectiveProviderFilter === 'all' || effectiveProviderFilter === route.provider)
-    .sort((a, b) => Number(isPinnedRoute(b, favoriteModels)) - Number(isPinnedRoute(a, favoriteModels)));
+  const matchingRoutes = useMemo(() => {
+    if (!isOpen || !accountRoutes?.length) return [];
+    // Filter the full account before paging. Stable partition keeps the original
+    // order within each group and checks pinned aliases only once per route.
+    const pinned: ServingRoute[] = [];
+    const other: ServingRoute[] = [];
+    for (const route of filterAccountRoutes(accountRoutes, query, hiddenModels)) {
+      if (effectiveProviderFilter !== 'all' && route.provider !== effectiveProviderFilter) continue;
+      (isPinnedRoute(route, favoriteModels) ? pinned : other).push(route);
+    }
+    return pinned.concat(other);
+  }, [isOpen, accountRoutes, query, hiddenModels, effectiveProviderFilter, favoriteModels]);
+  const selectedIndex = manualModelOverride && requestedPage === null
+    ? matchingRoutes.findIndex(route => route.id === manualModelOverride)
+    : -1;
+  const pageCount = Math.ceil(matchingRoutes.length / ROUTES_PER_PAGE);
+  const routePage = Math.max(0, Math.min(pageCount - 1, requestedPage ?? Math.floor(selectedIndex / ROUTES_PER_PAGE)));
+  const start = routePage * ROUTES_PER_PAGE;
+  const visibleRoutes = matchingRoutes.slice(start, start + ROUTES_PER_PAGE);
+  // The automatic router remains a single option after all matching routes.
+  const optionCount = matchingRoutes.length + (query ? 0 : 1);
 
   const {
     filteredModels,
     pinnedModels,
     groupedModels,
-  } = useModelCatalogFilter({
+  } = useModelCatalogFilter(!isOpen || accountCatalog ? inactiveCatalog : {
     enabledProviders,
     hiddenModels,
     favoriteModels,
@@ -101,11 +127,12 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
   const updatePosition = () => {
     if (!triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
-    setPopoverCoords({
+    const next = {
       bottom: window.innerHeight - rect.top + 8,
       left: Math.max(12, Math.min(rect.left, window.innerWidth - 392)),
       width: Math.min(380, window.innerWidth - 24),
-    });
+    };
+    setPopoverCoords(prev => prev?.bottom === next.bottom && prev.left === next.left && prev.width === next.width ? prev : next);
   };
 
   const handleOpen = () => {
@@ -115,11 +142,13 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
       inputRef?.current?.blur();
     }
     updatePosition();
+    setRequestedPage(null);
     setIsOpen(true);
   };
 
   const handleClose = () => {
     popoverRef.current?.close();
+    pendingFocus.current = null;
     setIsOpen(false);
     setSearchQuery('');
     triggerRef.current?.focus({ preventScroll: true });
@@ -158,7 +187,43 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
     return () => dialog.close();
   }, [isOpen]);
 
-  const activeRoute = routes.find((route) => route.id === manualModelOverride);
+  useLayoutEffect(() => { setRequestedPage(0); }, [effectiveProviderFilter]);
+
+  const changeSearch = (value: string) => {
+    setSearchQuery(value);
+    setRequestedPage(0);
+  };
+
+  const focusOption = (index: number) => {
+    const page = index === matchingRoutes.length ? routePage : Math.floor(index / ROUTES_PER_PAGE);
+    if (page === routePage) {
+      listRef.current?.querySelector<HTMLButtonElement>(`[aria-posinset="${index + 1}"]`)?.focus();
+    } else {
+      pendingFocus.current = index;
+      setRequestedPage(page);
+    }
+  };
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || !accountCatalog) return;
+    list.scrollTop = 0;
+    if (pendingFocus.current !== null) {
+      list.querySelector<HTMLButtonElement>(`[aria-posinset="${pendingFocus.current + 1}"]`)?.focus();
+      pendingFocus.current = null;
+    }
+  }, [isOpen, accountCatalog, routePage, query, effectiveProviderFilter]);
+
+  useEffect(() => {
+    if (isOpen && selectedIndex >= 0) {
+      listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [isOpen, selectedIndex]);
+
+  const activeRoute = useMemo(() => manualModelOverride
+    ? accountRoutes?.find(route => route.id === manualModelOverride)
+    : undefined, [accountRoutes, manualModelOverride]);
+  const unavailable = accountCatalog && manualModelOverride && !activeRoute;
   const activeEntry = getCatalogEntry(activeRoute?.canonicalId ?? manualModelOverride ?? currentModel);
   const activeModelId = manualModelOverride ?? currentModel;
   const isGeminiFlashModel = accountCatalog
@@ -266,6 +331,15 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         const index = options.indexOf(event.target as HTMLButtonElement);
         if (index === -1 && event.target !== searchInputRef.current) return;
         event.preventDefault();
+        if (accountCatalog && matchingRoutes.length) {
+          const down = event.key === 'ArrowDown';
+          const position = Number(options[index]?.getAttribute('aria-posinset')) - 1;
+          const next = index === -1
+            ? (down ? start : optionCount - 1)
+            : (position + (down ? 1 : -1) + optionCount) % optionCount;
+          focusOption(next);
+          return;
+        }
         const next = event.key === 'ArrowDown' ? index + 1 : index <= 0 ? options.length - 1 : index - 1;
         options[next % options.length]?.focus();
       }}
@@ -291,7 +365,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             className='composer-model-search-input'
             placeholder='Search models'
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => changeSearch(e.target.value)}
             aria-label='Search models'
             autoComplete='off'
           />
@@ -299,7 +373,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
             <button
               type='button'
               className='composer-model-search-clear'
-              onClick={() => { setSearchQuery(''); searchInputRef.current?.focus(); }}
+              onClick={() => { changeSearch(''); searchInputRef.current?.focus(); }}
               aria-label='Clear search'
             >
               ×
@@ -325,17 +399,43 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
         ))}
       </div>
 
+      {pageCount > 1 && (
+        <div className='composer-route-pages' role='group' aria-label='Model result pages'>
+          <button type='button' aria-label='Previous model page' disabled={routePage === 0}
+            aria-controls={`${dialogId}-options`} onClick={() => focusOption(start - ROUTES_PER_PAGE)}>
+            <span aria-hidden='true'>‹</span>
+          </button>
+          <span role='status' aria-atomic='true'>
+            {start + 1}–{start + visibleRoutes.length} of {matchingRoutes.length.toLocaleString()} routes
+          </span>
+          <button type='button' aria-label='Next model page' disabled={routePage === pageCount - 1}
+            aria-controls={`${dialogId}-options`} onClick={() => focusOption(start + ROUTES_PER_PAGE)}>
+            <span aria-hidden='true'>›</span>
+          </button>
+        </div>
+      )}
+
       <div
+        ref={listRef}
+        id={`${dialogId}-options`}
         className='composer-model-scroll-area'
         role='listbox'
         aria-label='Available models'
       >
+        {unavailable && (
+          <div className='composer-model-empty' role='status'>
+            {manualModelOverride} is unavailable for this request. Choose a compatible route or refresh models. No replacement was selected.
+          </div>
+        )}
         {matchingRoutes.length > 0 && (
           <div className='composer-model-section'>
-            <div className='composer-model-section-title'>Verified account routes</div>
+            <div className='composer-model-section-title'>
+              Verified account routes{pageCount === 1 && ` (${matchingRoutes.length})`}
+            </div>
             <div className='composer-model-list'>
-              {matchingRoutes.map((route) => (
+              {visibleRoutes.map((route, index) => (
                 <button key={route.id} type='button' role='option' aria-selected={manualModelOverride === route.id}
+                  aria-posinset={start + index + 1} aria-setsize={optionCount}
                   className='composer-model-item-btn composer-account-route'
                   onClick={() => { onModelSelect(route.id); handleClose(); }}>
                   <div className='composer-model-details'>
@@ -343,7 +443,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                       <span className='composer-model-name'>{route.name}</span>
                       {isPinnedRoute(route, favoriteModels) && <span aria-label='Pinned' role='img'>★</span>}
                     </div>
-                    <span className='composer-model-desc'>{route.id} · {route.protocol}</span>
+                    <span className='composer-model-desc'>{routeIdentity(route)}</span>
                     <span className='composer-model-rate'>{routeRates(route)}</span>
                   </div>
                 </button>
@@ -359,6 +459,8 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
               type='button'
               role='option'
               aria-selected={!manualModelOverride}
+              aria-posinset={accountCatalog ? optionCount : undefined}
+              aria-setsize={accountCatalog ? optionCount : undefined}
               className={`composer-model-item-btn composer-auto-route-card ${
                 !manualModelOverride ? 'is-selected' : ''
               }`}
@@ -374,7 +476,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
                   <span className='composer-model-auto-badge'>Auto</span>
                 </div>
                 <span className='composer-model-desc'>
-                  Selects an eligible model from your connections
+                  Selects an eligible route when you send. Any enabled provider may bill for usage.
                 </span>
               </div>
             </button>
@@ -396,7 +498,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           <div className='composer-model-empty' role='status'>
             {query ? 'No connected routes match your search.' : routes.length
               ? 'No visible models. Search by name or change your provider filter.'
-              : 'Connect a provider in settings to choose a model.'}
+              : 'No compatible routes. Check provider access and pricing in settings.'}
           </div>
         )}
         {!accountCatalog && (filteredModels.length === 0 ? (
@@ -450,7 +552,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           aria-controls={isOpen ? dialogId : undefined}
           title={
             manualModelOverride
-              ? `Model locked to ${activeRoute?.name ?? activeEntry.name} (Click to switch)`
+              ? unavailable ? `Unavailable route: ${manualModelOverride}` : `Model locked to ${activeRoute?.name ?? activeEntry.name} (Click to switch)`
               : accountCatalog ? 'Automatic routing selects a model when you send.'
               : `Automatic routing active (Currently ${activeEntry.name})`
           }
@@ -461,7 +563,7 @@ export const ComposerModelPicker: React.FC<ComposerModelPickerProps> = ({
           </span>
           <span className='composer-pill-label'>
             {debateSelection && debateSelection !== 'off' && (debateSelection === 'auto' ? 'Auto debate · ' : 'Debate · ')}
-            {manualModelOverride ? activeRoute?.name ?? activeEntry.shortName : 'Auto Router'}
+            {unavailable ? 'Route unavailable' : manualModelOverride ? activeRoute?.name ?? activeEntry.shortName : 'Auto Router'}
           </span>
 
           <span className={`composer-pill-badge ${manualModelOverride ? 'manual' : 'auto'}`}>

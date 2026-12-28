@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { ReactNode } from 'react';
-import { act } from 'react-dom/test-utils';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { RouteExplanationList } from './RouteExplanationList';
 import { buildRouteExplanationRows } from '../modelDisplay';
@@ -81,7 +81,7 @@ describe('RouteExplanationList (why Auto picked this)', () => {
     act(() => root.unmount());
   });
 
-  it('shows the fail-closed price warning when the price is unknown', () => {
+  it('does not infer a zero charge or a blocked send from missing historical pricing', () => {
     const container = document.createElement('div');
     const unknownMsg = {
       routeInfo: {
@@ -98,13 +98,15 @@ describe('RouteExplanationList (why Auto picked this)', () => {
     } as Pick<Message, 'routeInfo' | 'cost'>;
     const { rows, priceWarning } = buildRouteExplanationRows(unknownMsg);
     expect(priceWarning).toContain('unknown');
-    expect(priceWarning).toContain('fail-closed');
+    expect(priceWarning).toContain('Check the provider account for the actual charge');
+    expect(rows.some(row => row.label === 'Est. cost basis')).toBe(false);
 
     const root = renderInto(
       container,
       <RouteExplanationList rows={rows} priceWarning={priceWarning} />,
     );
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Auto blocked');
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(priceWarning);
+    expect(container.textContent).not.toMatch(/Auto blocked|\$0/);
 
     act(() => root.unmount());
   });

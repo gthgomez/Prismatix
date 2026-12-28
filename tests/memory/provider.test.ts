@@ -11,6 +11,7 @@ const qualified = {
     routes: [{
       id: 'openrouter:anthropic/haiku', provider: 'openrouter', upstreamId: 'anthropic/haiku',
       canonicalId: 'haiku', developer: 'anthropic', protocol: 'chat_completions', contextWindow: 100000,
+      supportsImages: false, supportsReasoning: false, supportsTools: false,
       maxOutputTokens: 4096, tariff: { version: 'fixture', source: 'fixture', billing: 'prepaid_credits', inputPerMillion: 1, outputPerMillion: 2 },
     }],
   },

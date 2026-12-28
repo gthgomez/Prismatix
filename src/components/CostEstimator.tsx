@@ -132,7 +132,6 @@ export const CostEstimator: React.FC<CostEstimatorProps> = ({
       style={compactViewportHeight !== null && compactViewportHeight !== undefined
         ? ({ '--compact-cost-viewport-height': `${compactViewportHeight}px` } as React.CSSProperties)
         : undefined}
-      aria-live='polite'
       onFocusCapture={onInteractionStart}
       onBlurCapture={(event) => {
         const nextTarget = event.relatedTarget;
@@ -171,7 +170,7 @@ export const CostEstimator: React.FC<CostEstimatorProps> = ({
         </>
       ) : settledBreakdownUnavailable && !showEstimatedRows ? (
         <>
-          <p className='cost-estimator-unknown-pricing' role='status'>
+          <p className='cost-estimator-unknown-pricing'>
             A client token breakdown is unavailable for this turn. The confirmed total is
             shown; component costs and usage are unavailable and are not displayed as zero.
           </p>
@@ -204,12 +203,12 @@ export const CostEstimator: React.FC<CostEstimatorProps> = ({
       )}
 
       {!isStreaming && breakdownSource === 'estimated' && (
-        <p className='cost-estimator-reconcile-note' role='status'>
+        <p className='cost-estimator-reconcile-note'>
           Settlement is pending. Line items are client estimates, not confirmed charges.
         </p>
       )}
       {serverFinalApplied && showEstimatedRows && (
-        <p className='cost-estimator-reconcile-note' role='status'>
+        <p className='cost-estimator-reconcile-note'>
           Component rows are client estimates; the total is the confirmed receipt.
         </p>
       )}

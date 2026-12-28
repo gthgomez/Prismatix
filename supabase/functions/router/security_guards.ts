@@ -49,6 +49,8 @@ export interface NormalizedRouterRequest {
   spendCapUsd?: number;
   /** PX08 shared identity for the two Compare executions. */
   comparisonGroupId?: string;
+  /** Prohibits any additional model stages, even without comparison persistence. */
+  singleCallOnly?: boolean;
 }
 
 export type GuardResult<T> =
@@ -93,6 +95,9 @@ export function normalizeRouterRequestBody(input: unknown): GuardResult<Normaliz
   }
 
   let comparisonGroupId: string | undefined;
+  if (input.singleCallOnly !== undefined && typeof input.singleCallOnly !== 'boolean') {
+    return reject(400, 'Bad Request: singleCallOnly must be boolean');
+  }
   if (input.comparisonGroupId !== undefined) {
     if (!isUuid(input.comparisonGroupId)) {
       return reject(400, 'Bad Request: comparisonGroupId must be a valid UUID');
@@ -204,6 +209,7 @@ export function normalizeRouterRequestBody(input: unknown): GuardResult<Normaliz
       routingProfile,
       spendCapUsd,
       comparisonGroupId,
+      ...(input.singleCallOnly === true ? { singleCallOnly: true } : {}),
     },
   };
 }

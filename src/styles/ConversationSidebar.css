@@ -58,7 +58,8 @@
 .conversation-item-button:hover .conversation-item-title, .conversation-item-button:focus-visible .conversation-item-title { white-space: normal; overflow-wrap: anywhere; }
 .conversation-sidebar[data-density='comfortable'] .conversation-item-button { flex-direction: column; align-items: stretch; gap: 0.25rem; min-height: 60px; padding-block: 0.65rem; }
 .conversation-sidebar[data-density='comfortable'] .conversation-item-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
-.conversation-sidebar[data-density='comfortable'] .conversation-item-button:is(:hover,:focus-visible) .conversation-item-title { -webkit-line-clamp: unset; }
+.conversation-sidebar[data-density='comfortable'] .conversation-item-button:is(:hover,:focus-visible) .conversation-item-title,
+.conversation-sidebar[data-density='comfortable'] .conversation-item.has-menu .conversation-item-title { -webkit-line-clamp: unset; }
 .conversation-actions-trigger { display: flex; align-items: center; justify-content: center; width: 28px; min-height: 32px; padding: 0; margin-right: 4px; color: var(--color-text-muted); background: transparent; border: 0; border-radius: var(--radius-sm); cursor: pointer; }
 .conversation-actions-trigger:hover, .conversation-actions-trigger[aria-expanded='true'] { color: var(--color-text); background: var(--color-surface-elevated); }
 .conversation-actions-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -249,7 +250,22 @@
 .conversation-sidebar .conversation-history-scroll { padding: 2px 6px 12px; }
 .conversation-tags { color: var(--color-text-dim); font-size: 0.75rem; }
 .conversation-tags span { margin-left: 4px; }
-.conversation-sidebar .conversation-inline-tag-editor input { min-width: 0; }
+.conversation-sidebar .conversation-inline-tag-editor input {
+  min-width: 0;
+  width: 100%;
+  min-height: 44px;
+  font-size: 1rem !important;
+}
+.conversation-sidebar .conversation-inline-tag-editor input:focus-visible {
+  outline: 2px solid var(--color-focus);
+}
+.conversation-write-error {
+  grid-column: 1 / -1;
+  padding: 0.4rem 0.5rem;
+  font-size: 0.875rem;
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+}
 .conversation-item.has-menu .conversation-item-title { white-space: normal; overflow-wrap: anywhere; }
 .conversation-sidebar :is(button, select, summary, [role="separator"]):focus-visible {
   outline: 2px solid var(--color-focus);
@@ -399,5 +415,17 @@
   .conversation-sidebar.open .conversation-history-scroll {
     flex: 0 0 auto;
     overflow: visible;
+  }
+}
+
+/* Touch users cannot hover to distinguish titles with a shared prefix. */
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .conversation-sidebar .conversation-item-button { align-items: start; }
+  .conversation-sidebar .conversation-item-title,
+  .conversation-sidebar[data-density='comfortable'] .conversation-item-title {
+    display: block;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    -webkit-line-clamp: unset;
   }
 }

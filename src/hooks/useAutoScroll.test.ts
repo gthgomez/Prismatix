@@ -107,6 +107,19 @@ describe('useAutoScroll', () => {
     hook.cleanup();
   });
 
+  it('honors reduced motion when jumping to the end of a long conversation', () => {
+    const hook = setupHook();
+    const scrollTo = vi.fn();
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(prefers-reduced-motion: reduce)' }));
+    try {
+      act(() => hook.result.scrollToBottom({ scrollTo, scrollHeight: 50000 } as unknown as HTMLElement));
+      expect(scrollTo).toHaveBeenCalledWith({ top: 50000, behavior: 'instant' });
+    } finally {
+      vi.unstubAllGlobals();
+      hook.cleanup();
+    }
+  });
+
   it('scrollToBottom scrolls container to bottom and resets state', () => {
     const hook = setupHook();
 

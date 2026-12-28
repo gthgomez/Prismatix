@@ -1,7 +1,6 @@
 // src/components/ProviderSettings.tsx
 // Provider plug-ins modal: connect BYOK keys, toggle providers on/off, and pick
-// the default BYOK gateway. The legacy server-key-only OpenCode path is shown
-// as disabled and is never reported as ready.
+// a preferred gateway. Catalog preferences never confer account access.
 
 import '../styles/ProviderSettings.css';
 import React, { useEffect, useId, useRef, useState } from 'react';
@@ -12,10 +11,14 @@ import { MODEL_ORDER, formatModelPriceLabel, getCatalogEntry } from '../modelCat
 import { isHistoricModel } from '../../supabase/functions/_shared/model_lifecycle';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import { hasOpenRouterRoute, providerForModel } from '../providerRegistry';
+import type { ProviderState } from '../types';
+import { hasRejectedKey, providerIssueTitle, wellFormedProviderKey, PROVIDER_KEY_FORMAT } from './providerRecovery';
+import { providerFunding, routeFunding } from './providerFunding';
 
 interface ProviderSettingsProps {
   plugins: ProviderPlugins;
   preferences: ModelPickerPreferencesHook;
+  initialProviderId?: ProviderId;
   onClose: () => void;
 }
 
@@ -25,7 +28,35 @@ function inconclusiveVerificationMessage(provider: ProviderId): string {
     : 'Verification was inconclusive.';
 }
 
-export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, preferences, onClose }) => {
+const sections = ['Needs attention', 'Enabled', 'Available'] as const;
+function sectionIndex(provider: ProviderState): number {
+  if (!provider.hasKey) return 2;
+  if (hasRejectedKey(provider) || !provider.enabled || provider.userEnabled === false) return 0;
+  return 1;
+}
+
+function inventoryNote(provider: ProviderState, count: number, outdated: boolean): string {
+  if (!provider.hasKey) return '';
+  if (provider.id === 'brave') return hasRejectedKey(provider) ? 'Replace the key to restore search.' : '';
+  if (hasRejectedKey(provider)) return 'Replace the key below to restore access. Chat is blocked on this connection.';
+  if (provider.status === 'restricted' || provider.inventoryStatus === 'restricted') {
+    return provider.id === 'opencode_go'
+      ? 'Check your Go allowance and plan access before refreshing models.'
+      : 'Check API access and key permissions, then refresh models.';
+  }
+  if (provider.status === 'unavailable' || provider.inventoryStatus === 'unavailable') {
+    return 'Inventory is unavailable. Refresh models when online.';
+  }
+  if (provider.id === 'commandcode') return 'No verified account tariff is available in Prismatix.';
+  if (outdated) return 'Inventory or pricing needs review. Refresh models before using affected routes.';
+  if (count > 0) return provider.availableModelCount !== undefined
+    ? `${count} of ${provider.availableModelCount} models ready for chat.`
+    : `${count} ${count === 1 ? 'model' : 'models'} listed for chat.`;
+  if (provider.inventoryStatus === 'verified') return 'No eligible routes. Refresh models to check access and pricing.';
+  return 'No verified model inventory is available yet.';
+}
+
+export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, preferences, initialProviderId, onClose }) => {
   const { providers, defaultProvider, loading, error, refresh } = plugins;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [filter, setFilter] = useState('all');
@@ -34,6 +65,10 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedModelsProvider, setExpandedModelsProvider] = useState<string | null>(null);
   const [showHistoricByProvider, setShowHistoricByProvider] = useState<Record<string, boolean>>({});
+  const [noticeProvider, setNoticeProvider] = useState<string | null>(null);
+  const [invalidDraft, setInvalidDraft] = useState<ProviderId | null>(null);
+  const [repairTarget] = useState(initialProviderId);
+  const focusedTarget = useRef(false);
   const titleId = useId();
   const panelRef = useRef<HTMLDialogElement>(null);
 
@@ -64,13 +99,31 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
     const trigger = document.activeElement;
     if (!dialog) return;
     dialog.showModal();
+    // Rotation and the on-screen keyboard can shrink a modal without
+    // triggering another focus event. Keep the current field in reach.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !dialog.contains(active)
+        || active.closest('.provider-settings-header')) return;
+      const field = active.getBoundingClientRect();
+      const bounds = dialog.getBoundingClientRect();
+      const top = dialog.querySelector('.provider-settings-header')?.getBoundingClientRect().bottom ?? bounds.top;
+      if (field.top < top || field.bottom > bounds.bottom) {
+        active.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+    });
+    observer?.observe(dialog);
     return () => {
+      observer?.disconnect();
+      focusedTarget.current = false;
       dialog.close();
       if (trigger instanceof HTMLElement && trigger !== document.body && trigger.isConnected) {
         trigger.focus();
       }
       if (document.activeElement === document.body) {
-        const fallback = trigger?.closest('.arctic-routing-panel')
+        const fallback = trigger?.closest('.first-run-card, .provider-setup-state, .provider-readiness-banner')
+          ? document.querySelector<HTMLElement>('textarea.chat-input')
+          : trigger?.closest('.arctic-routing-panel')
           ? document.querySelector<HTMLElement>('.arctic-routing-toggle')
           : document.querySelector<HTMLElement>('.user-button');
         fallback?.focus();
@@ -78,12 +131,29 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
     };
   }, []);
 
+  useEffect(() => {
+    if (!repairTarget || loading || focusedTarget.current) return;
+    const card = panelRef.current?.querySelector<HTMLElement>(`[data-provider="${repairTarget}"]`);
+    if (!card) return;
+    focusedTarget.current = true;
+    const rejected = providers.some((p) => p.id === repairTarget && hasRejectedKey(p));
+    const control = (!rejected ? card.querySelector<HTMLElement>('.provider-switch:not(:checked):enabled') : null)
+      ?? card.querySelector<HTMLElement>('.provider-key-input');
+    control?.focus({ preventScroll: true });
+    card.scrollIntoView?.({ block: 'nearest' });
+    control?.scrollIntoView?.({ block: 'nearest' });
+  }, [repairTarget, loading, providers]);
+
   const run = async (key: string, fn: () => Promise<boolean>): Promise<boolean> => {
     setBusy(key);
+    setNoticeProvider(key.split(':')[1] ?? null);
+    setInvalidDraft(null);
     setNotice(null);
     try {
       const ok = await fn();
-      if (!ok) setNotice('That action failed. Check your key and try again.');
+      if (!ok) setNotice(key.startsWith('refresh:')
+        ? 'Could not refresh models. Showing the last known inventory. Wait a moment before retrying.'
+        : 'Could not confirm that change. Reload provider settings to check the result.');
       return ok;
     } catch {
       setNotice('That action could not be completed. Try again.');
@@ -96,17 +166,22 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
   const connect = (id: ProviderId) =>
     run(`connect:${id}`, async () => {
       const value = (drafts[id] ?? '').trim();
-      if (!value) return false;
+      if (!wellFormedProviderKey(value)) return false;
       const validation = await plugins.validateKey(id, value);
       if (validation.stale) return false;
       if (validation.status === 'invalid_revoked') {
-        setNotice('The provider rejected this key. Check the key and try again.');
+        setInvalidDraft(id);
+        setNotice('Key rejected. Check the replacement and try again. Nothing was saved.');
         return true;
       }
       const result = await plugins.setKey(id, value, validation);
       if (result.saved) {
         setNotice(result.verified
           ? `Key saved and verified. ${result.qualifiedModelCount === 1 ? '1 model is' : `${result.qualifiedModelCount} models are`} ready.`
+          : result.inventoryStatus === 'invalid_revoked'
+            ? 'Key saved, but rejected during model discovery. Replace the key to continue.'
+          : id === 'brave'
+            ? 'Search key saved. Search usage may count against your Brave quota.'
           : result.inventoryStatus === 'restricted'
             ? 'Key saved, but provider access is restricted. Review the provider account.'
             : result.inventoryStatus === 'unavailable'
@@ -122,15 +197,21 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
 
   // Keep drafts and preferences outside the filtered list so narrowing the list
   // cannot discard edits. Only search public provider names, never key values.
-  const visibleProviders = providers.filter((provider) =>
+  const visibleProviders = providers.filter((provider) => isProviderId(provider.id) &&
     (filter === 'all' || (filter === 'saved' ? provider.hasKey : !provider.hasKey)) &&
     provider.label.toLowerCase().includes(query.trim().toLowerCase())
+  ).sort((a, b) => sectionIndex(a) - sectionIndex(b)
+    || Number(b.id === repairTarget) - Number(a.id === repairTarget)
+    || Number(b.id === 'openrouter') - Number(a.id === 'openrouter'));
+  const noticeElement = notice && (
+    <div className='provider-settings-notice' role='status' id={`${titleId}-notice`}>{notice}</div>
   );
 
   return createPortal(
     <dialog
       className='provider-settings'
       aria-labelledby={titleId}
+      aria-modal='true'
       ref={panelRef}
       onKeyDown={(event) => {
         if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -154,19 +235,32 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
     >
       <div className='provider-settings-header'>
         <h2 id={titleId}>Provider plug-ins</h2>
+        <span id={`${titleId}-escape`} hidden>Press Escape to close this dialog.</span>
         <button
           type='button'
           className='provider-settings-close'
           onClick={onClose}
           aria-label='Close provider plug-ins'
+          aria-describedby={`${titleId}-escape`}
         >
           Close
         </button>
       </div>
 
       <p className='provider-settings-intro'>
-        Auto Router uses eligible models from enabled connections. Your provider may charge for usage.
+        Auto Router can use any eligible connection. A default breaks ties. Choose a specific model to control which account pays.
       </p>
+      {plugins.autoPaused && (
+        <div className='provider-settings-note provider-auto-paused' role='status'>
+          <p>Auto Router is paused. Choose a specific model or resume to allow other enabled providers to bill for usage.</p>
+          {plugins.autoPauseReason === 'storage' && (
+            <p>Browser storage is unavailable. You may need to confirm this choice again after reloading.</p>
+          )}
+          <button type='button' className='provider-settings-close' onClick={plugins.resumeAuto}>
+            Resume Auto Router
+          </button>
+        </div>
+      )}
 
       {providers.length > 1 && (
         <div className='provider-filters' role='group' aria-label='Find a provider'>
@@ -192,33 +286,45 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
           </button>
         </div>
       )}
-      {loading && <div className='provider-settings-note'>Loading providers…</div>}
+      {!loading && !error && providers.length === 0 && (
+        <div className='provider-settings-note' role='status'>
+          No connections listed.{' '}
+          <button type='button' className='provider-settings-close' onClick={() => void refresh()}>Reload providers</button>
+        </div>
+      )}
+      {loading && <div className='provider-settings-note' role='status'>Loading providers…</div>}
       {error && (
         <div className='provider-settings-error' role='alert'>
-          Provider settings could not be loaded.
+          {error === 'refresh_throttled' ? 'Please wait 30 seconds before refreshing models again.' : 'Provider settings could not be loaded.'}
           <button type='button' className='provider-settings-close' onClick={() => void refresh()}>
             Retry
           </button>
         </div>
       )}
-      {notice && <div className='provider-settings-notice' role='status'>{notice}</div>}
+      {!visibleProviders.some((provider) => provider.id === noticeProvider) && noticeElement}
 
       <div className='provider-settings-list'>
-        {visibleProviders.sort((a, b) => {
-          const rank = (id: string) => id === 'openrouter' ? 0 : id === 'opencode' ? 2 : 1;
-          return rank(a.id) - rank(b.id);
-        }).map((provider) => {
-          if (!isProviderId(provider.id)) return null;
+        {visibleProviders.map((provider, index) => {
+          const section = sectionIndex(provider);
+          const previous = visibleProviders[index - 1];
           const plugin = getProviderPlugin(provider.id);
           const isServerManaged = plugin.keyKind === 'server';
           const canToggle = !isServerManaged && provider.hasKey;
           const userEnabled = provider.userEnabled ?? provider.enabled;
           const draft = drafts[provider.id] ?? '';
           const providerRoutes = plugins.routes.filter((route) => route.provider === provider.id);
-          const modelCount = provider.availableModelCount ?? providerRoutes.length;
+          const note = inventoryNote(provider, providerRoutes.length, plugins.outdatedProviders?.has(provider.id) ?? false);
+          const invalid = invalidDraft === provider.id;
+          const malformedDraft = draft.length > 0 && !wellFormedProviderKey(draft);
+          const refreshedAt = provider.lastSuccessfulRefresh && Date.parse(provider.lastSuccessfulRefresh);
+          const noteId = `${titleId}-${provider.id}`;
 
           return (
-            <div key={provider.id} className='provider-card' role='group' aria-label={provider.label}>
+            <React.Fragment key={provider.id}>
+              {(!previous || sectionIndex(previous) !== section) && (
+                <h3 className='provider-section-title'>{sections[section]}</h3>
+              )}
+            <div data-provider={provider.id} className='provider-card' role='group' aria-label={provider.label}>
               <div className='provider-card-head'>
                 <div className='provider-card-title'>
                   <span className='provider-card-label'>{provider.label}</span>
@@ -241,13 +347,14 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       checked={userEnabled}
                       disabled={!canToggle || busy !== null}
                       aria-label={`Enable ${provider.label}`}
+                      aria-describedby={noteId}
                       onChange={(e) =>
                         void run(`toggle:${provider.id}`, () =>
                           plugins.setEnabled(provider.id, e.target.checked),
                         )
                       }
                     />
-                    <span>{userEnabled ? 'On' : 'Off'}</span>
+                    <span>{!userEnabled ? 'Off' : provider.enabled ? 'On' : 'Use when ready'}</span>
                   </label>
                 )}
               </div>
@@ -258,81 +365,54 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                 </div>
               ) : (
                 <>
-                  <div
-                    className={`provider-state-line ${
-                      !provider.hasKey
-                        ? 'needs-setup'
-                        : provider.status === 'invalid_revoked'
-                        ? 'is-error'
-                        : provider.status === 'unavailable'
-                        ? 'is-warning'
-                        : provider.enabled
-                        ? 'is-on'
-                        : 'is-off'
-                    }`}
-                    aria-live='polite'
-                  >
-                    {!provider.hasKey
-                      ? 'Not configured'
-                      : provider.status === 'invalid_revoked'
-                      ? 'Invalid / Revoked'
-                      : provider.status === 'unavailable'
-                      ? 'Unavailable'
-                      : provider.enabled
-                      ? plugins.verifiedProviders?.has(provider.id) ? 'Enabled and verified' : 'Enabled · key unverified'
-                      : userEnabled
-                        ? provider.inventoryStatus === 'verified' ? 'Enabled · no ready models' : 'Enabled · verification required'
-                        : 'Disabled'}
-
+                  <div className={`provider-state-line ${hasRejectedKey(provider) ? 'is-error' : provider.enabled ? 'is-on' : 'is-off'}`} aria-live='polite'>
+                    {!provider.hasKey ? 'Not configured'
+                      : section === 0 ? providerIssueTitle(provider)
+                      : plugins.verifiedProviders?.has(provider.id) ? 'Key verified this session' : 'Saved key · not checked this session'}
                   </div>
-                  <div className='provider-card-note' aria-live='polite'>
-                    {provider.id === 'brave'
-                      ? 'Connecting or testing a key runs one search and may use your Brave quota.'
-                      : provider.inventoryStatus === 'verified'
-                      ? `${provider.qualifiedModelCount ?? providerRoutes.length} of ${modelCount} ${modelCount === 1 ? 'model' : 'models'} ready for chat.`
-                      : provider.inventoryStatus === 'restricted'
-                        ? 'Provider access is restricted. Review this key or provider account.'
-                        : provider.inventoryStatus === 'unavailable'
-                          ? 'Model inventory is temporarily unavailable. Retry refresh to update it.'
-                          : provider.inventoryStatus === 'invalid_revoked'
-                            ? 'This key was rejected. Update it to restore its model inventory.'
-                            : provider.inventoryStatus === 'unverified'
-                              ? 'Verify this key to load available models.'
-                              : providerRoutes.length > 0
-                                ? 'Test the connection to check the listed models.'
-                                : 'No verified model inventory is available yet.'}
-                    {provider.lastSuccessfulRefresh && (
-                      <span> Last refreshed {new Date(provider.lastSuccessfulRefresh).toLocaleString()}.</span>
+                  <div className='provider-card-note' id={noteId}>
+                    {note && <span>{note} </span>}
+                    <span className='provider-funding'>{providerFunding(provider.id)}</span>
+                    {typeof refreshedAt === 'number' && Number.isFinite(refreshedAt) && (
+                      <time dateTime={provider.lastSuccessfulRefresh ?? undefined}>
+                        Last successful refresh {new Date(refreshedAt).toLocaleString()}.
+                      </time>
                     )}
                   </div>
                   {providerRoutes.length > 0 && (
                     <ul className='provider-card-note provider-route-list' aria-label={`${provider.label} account models`} tabIndex={0}>
                       {providerRoutes.map((route) => (
-                        <li key={route.id}>{route.name} · {route.upstreamId}</li>
+                        <li key={route.id}>{route.name} · {route.upstreamId} · {routeFunding(route)}</li>
                       ))}
                     </ul>
                   )}
+                  {provider.id === noticeProvider && noticeElement}
+                  {malformedDraft && <span className='provider-card-note' id={`${noteId}-format`}>{PROVIDER_KEY_FORMAT}</span>}
                   <div className='provider-key-row'>
                     <input
                       type='password'
                       className='provider-key-input'
                       aria-label={plugin.keyLabel}
+                      aria-invalid={invalid || malformedDraft}
+                      aria-describedby={[`${noteId}`, invalid && `${titleId}-notice`, malformedDraft && `${noteId}-format`].filter(Boolean).join(' ')}
                       placeholder={
                         provider.hasKey
-                          ? `Saved ••••${provider.keyLast4 ?? ''}`
+                          ? 'Saved ••••'
                           : plugin.keyPlaceholder
                       }
                       disabled={busy !== null}
                       value={draft}
-                      onChange={(e) =>
-                        setDrafts((prev) => ({ ...prev, [provider.id]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        if (noticeProvider === provider.id) setNotice(null);
+                        if (invalid) setInvalidDraft(null);
+                        setDrafts((prev) => ({ ...prev, [provider.id]: e.target.value }));
+                      }}
                       autoComplete='off'
                     />
                     <button
                       type='button'
                       className='provider-key-save'
-                      disabled={busy !== null || draft.trim() === ''}
+                      disabled={busy !== null || malformedDraft || draft.trim() === ''}
                       onClick={() => void connect(provider.id)}
                     >
                       {busy === `connect:${provider.id}` ? 'Checking…' : provider.hasKey ? 'Update' : 'Connect'}
@@ -341,12 +421,13 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       <button
                         type='button'
                         className='provider-key-test'
-                        disabled={busy !== null || (provider.id === 'brave' && !userEnabled && draft.trim().length < 8)}
+                        disabled={busy !== null || malformedDraft || (provider.id === 'brave' && !userEnabled && draft.trim().length < 8)}
                         aria-label={`Test connection for ${provider.label}`}
                         onClick={() =>
                           void run(`test:${provider.id}`, async () => {
                             const res = await plugins.validateKey(provider.id, draft.trim() || undefined);
                             if (res.stale) return false;
+                            if (draft.trim() && res.status === 'invalid_revoked') setInvalidDraft(provider.id);
                             setNotice(
                               `${provider.label}: ${
                                 res.status === 'enabled'
@@ -363,7 +444,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                         {busy === `test:${provider.id}` ? 'Testing…' : 'Test'}
                       </button>
                     )}
-                    {provider.hasKey && (
+                    {provider.hasKey && provider.id !== 'brave' && (
                       <button
                         type='button'
                         className='provider-key-test'
@@ -389,7 +470,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                 </>
               )}
 
-              {plugin.offeredByDefault && (
+              {plugin.offeredByDefault && provider.enabled && (
                 <button
                   type='button'
                   className='provider-set-default'
@@ -426,7 +507,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       }
                     >
                       <span className='provider-models-toggle-title'>
-                        Model preferences ({activeCount} visible / {allProviderModels.length} in catalog)
+                        Model preferences{provider.enabled ? ` (${activeCount} visible / ${allProviderModels.length} in catalog)` : ''}
                       </span>
                       <span className='provider-models-toggle-chevron' aria-hidden='true'>
                         {isExpanded ? '▴' : '▾'}
@@ -503,6 +584,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                 );
               })()}
             </div>
+            </React.Fragment>
           );
         })}
       </div>

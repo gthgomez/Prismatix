@@ -1,6 +1,13 @@
 import type { MutableRefObject } from 'react';
 import { useCallback, useRef, useState } from 'react';
 
+// CSS scroll-behavior cannot override a script that explicitly asks to animate.
+export function scrollBehavior(): ScrollBehavior {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ? 'instant'
+    : 'smooth';
+}
+
 export interface UseAutoScrollResult {
   shouldStickToBottomRef: MutableRefObject<boolean>;
   showScrollButton: boolean;
@@ -37,7 +44,7 @@ export function useAutoScroll(thresholdPx = 32, buttonThresholdPx = 80): UseAuto
     if (container) {
       container.scrollTo({
         top: container.scrollHeight,
-        behavior: smooth ? 'smooth' : 'auto',
+        behavior: smooth ? scrollBehavior() : 'instant',
       });
     }
   }, []);

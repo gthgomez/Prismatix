@@ -10,6 +10,11 @@ import type { User } from '@supabase/supabase-js';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
+vi.mock('../services/projectService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/projectService')>(),
+  listProjects: vi.fn(async () => []),
+}));
+
 vi.mock('../lib/supabase', () => ({
   supabase: {
     // SpendTracker polls auth on mount; a no-session result makes it no-op.
@@ -102,7 +107,8 @@ describe('ChatInterface in-flight conversation load invalidation', () => {
     act(() => root!.render(<ChatInterface user={USER_B} onSignOut={onSignOut} />));
     await flush();
     expect(container.textContent).not.toContain('Account A private transcript');
-    expect(container.textContent).toContain('Failed to load conversation history.');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Could not open this chat. Retry or start a new chat.');
+    expect(container.querySelector<HTMLButtonElement>('.send-button')?.disabled).toBe(true);
   });
 
   it('does not apply an in-flight load after New Chat clears the conversation', async () => {

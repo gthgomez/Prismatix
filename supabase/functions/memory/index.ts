@@ -3,6 +3,7 @@ import { assertEntitled, loadAccessGrant } from '../_shared/access_policy.ts';
 import { executeMemoryTool, memoryRpc, type MemoryRpcClient } from '../_shared/memory_contract.ts';
 import { keepAlive, readEnv, runtime } from './runtime.ts';
 import { runMemoryJobs } from './worker.ts';
+
 interface MemoryClient extends MemoryRpcClient {
   auth: {
     getUser(token: string): PromiseLike<{ data: { user: { id: string } | null }; error: unknown }>;
@@ -14,6 +15,18 @@ export interface MemoryDeps {
   background?: (task: Promise<unknown>) => void;
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// A correction inserts a distinct, permanent manual fact. Do not acknowledge
+// a stale or partial response even if the transport reported success.
+function confirmsCorrection(value: unknown, originalId: string, text: string): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.id === 'string' && uuid.test(row.id) &&
+    row.id.toLowerCase() !== originalId.toLowerCase() &&
+    row.state === 'active' && row.kind === 'fact' && row.basis === 'manual' &&
+    row.text === text && row.expires_at === null && Array.isArray(row.sources);
+}
+
 async function readBody(req: Request): Promise<Record<string, unknown>> {
   const reader = req.body?.getReader();
   if (!reader) throw new Error('invalid_memory_request');
@@ -129,6 +142,23 @@ export async function handleMemoryRequest(req: Request, deps: MemoryDeps = {}): 
         ) return json({ error: e.message }, 400);
         throw e;
       }
+    }
+    if (action === 'correct') {
+      // Only this RPC guarantees an atomic correction. Never fall back to
+      // memory_control on databases that have not yet applied the migration.
+      const text = (body.text as string).trim();
+      const { data: replacement, error } = await client.rpc('memory_correct', {
+        p_subject_id: subject,
+        p_item_id: body.id,
+        p_text: text,
+      });
+      if (error?.code === 'PT409' && error.message === 'memory_conflict') {
+        return json({ error: 'memory_conflict' }, 409);
+      }
+      if (error || !confirmsCorrection(replacement, body.id as string, text)) {
+        return json({ error: 'memory_storage_unavailable' }, 503);
+      }
+      return json(replacement);
     }
     const result = await memoryRpc(client, 'memory_control', {
       p_subject_id: subject,

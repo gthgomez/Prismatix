@@ -7,6 +7,7 @@ import { SUPABASE_URL, SUPABASE_ANON_KEY } from './backendConfig';
 import './styles/Theme.css';
 import './styles/mobile.css';
 import { registerServiceWorker } from './services/pwaService';
+import { applyTheme, readTheme } from './theme';
 
 type StartupRecoveryWindow = Window & { __prismatixStartupReady?: () => void };
 
@@ -22,7 +23,11 @@ try {
   // Storage may be unavailable in private browsing; startup remains usable.
 }
 
-registerServiceWorker();
+// Public routes and the sign-in fallback render before the authenticated shell.
+applyTheme(readTheme());
+// Vite serves CSS imports as JavaScript during development. The offline
+// worker validates built asset types and must never control those modules.
+if (import.meta.env.PROD) registerServiceWorker();
 
 function isPublicResumeRoute(): boolean {
   return window.location.pathname === '/demo' || window.location.pathname === '/about';

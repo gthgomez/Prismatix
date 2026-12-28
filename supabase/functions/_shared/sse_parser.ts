@@ -21,6 +21,10 @@ export interface SseParser {
 }
 
 export function createSseParser(): SseParser {
+  // Bound both incomplete lines and multiline frames, independent of how
+  // the transport chunks the bytes. Ordinary token frames are a few KiB.
+  const maxEventChars = 1 << 20;
+  let eventChars = 0;
   const decoder = new TextDecoder();
   let buffer = '';
   let dataLines: string[] = [];
@@ -44,9 +48,12 @@ export function createSseParser(): SseParser {
   };
   const processLine = (line: string, out: SseEvent[]) => {
     if (line === '') {
+      eventChars = 0;
       dispatch(out);
       return;
     }
+    eventChars += line.length + 1;
+    if (eventChars > maxEventChars) throw new Error('SSE event too large');
     if (line.startsWith(':')) {
       out.push({ data: '', comment: true });
       return;
@@ -74,6 +81,7 @@ export function createSseParser(): SseParser {
       buffer = buffer.slice(idx + match[0].length);
       processLine(line, out);
     }
+    if (eventChars + buffer.length > maxEventChars) throw new Error('SSE event too large');
   };
   return {
     push(chunk) {
@@ -84,6 +92,7 @@ export function createSseParser(): SseParser {
     },
     flush() {
       const out: SseEvent[] = [];
+      feed(decoder.decode(), out);
       if (buffer.length > 0) {
         // A trailing CR was withheld because it could be the first half of a
         // CRLF pair; at end-of-stream it is a complete line terminator.

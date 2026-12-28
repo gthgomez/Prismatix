@@ -1,3 +1,10 @@
+:root[data-switching-theme],
+:root[data-switching-theme] *,
+:root[data-switching-theme] *::before,
+:root[data-switching-theme] *::after {
+  transition: none !important;
+}
+
 :root {
   --color-bg: #f7faff;
   --color-surface: #ffffff;

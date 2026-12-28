@@ -16,7 +16,7 @@ export interface FinanceEntry {
   pricingVersion?: string;
   provider?: string;
   conversationId?: string;
-  costStatus?: 'settled' | 'estimated' | 'pending' | 'unknown';
+  costStatus?: 'settled' | 'estimated' | 'estimated_legacy' | 'pending' | 'unknown';
   /**
    * Provenance of promptTokens/completionTokens. `unavailable` means the
    * total is settled but the breakdown is unknown — the token fields are
@@ -30,6 +30,7 @@ export interface FinanceEntry {
 
 export interface FinanceStore {
   history: FinanceEntry[];
+  cachedAt?: string;
   totals: {
     week: number;
     month: number;
@@ -66,28 +67,33 @@ function safeParse(input: string | null): FinanceStore {
   try {
     const parsed = JSON.parse(input) as FinanceStore;
     if (!Array.isArray(parsed.history) || !parsed.totals) return EMPTY_STORE;
-    return parsed;
+    // Old or damaged local data is advisory. Do not let malformed rows
+    // crash the panel or turn an omitted cost status into a settlement.
+    const history = parsed.history.filter((entry) => entry && typeof entry.date === 'string'
+      && Number.isFinite(Date.parse(entry.date)) && typeof entry.model === 'string'
+      && Number.isFinite(entry.cost) && entry.cost >= 0);
+    return { ...parsed, history };
   } catch {
     return EMPTY_STORE;
   }
 }
 
-function computeTotals(history: FinanceEntry[]): { week: number; month: number } {
-  const now = new Date();
-  const weekAgo = new Date(now);
-  weekAgo.setDate(now.getDate() - 7);
-  const monthAgo = new Date(now);
-  monthAgo.setDate(now.getDate() - 30);
+export function rangeStartUtc(range: DateRangeFilter, now = new Date()): string | undefined {
+  if (range === 'all') return undefined;
+  const days = range === 'today' ? 1 : range === '7d' ? 7 : 30;
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - days + 1)).toISOString();
+}
 
+function computeTotals(history: FinanceEntry[]): { week: number; month: number } {
+  const weekStart = Date.parse(rangeStartUtc('7d')!);
+  const monthStart = Date.parse(rangeStartUtc('30d')!);
   let week = 0;
   let month = 0;
-
   for (const entry of history) {
-    const at = new Date(entry.date);
-    if (at >= weekAgo) week += entry.cost;
-    if (at >= monthAgo) month += entry.cost;
+    const at = Date.parse(entry.date);
+    if (at >= weekStart) week += entry.cost;
+    if (at >= monthStart) month += entry.cost;
   }
-
   return { week: roundUsd(week), month: roundUsd(month) };
 }
 
@@ -101,51 +107,31 @@ export function getFinanceStore(userId?: string): FinanceStore {
 
 export function getDailyTotal(date = currentDate(), userId?: string): number {
   const store = getFinanceStore(userId);
-  return roundUsd(store.history.filter((item) => item.date === date).reduce((sum, item) => sum + item.cost, 0));
+  return roundUsd(store.history.filter((item) => new Date(item.date).toISOString().startsWith(date)).reduce((sum, item) => sum + item.cost, 0));
 }
 
-export function recordCost(entry: {
-  model: string;
-  cost: number;
-  pricingVersion?: string;
-  date?: string;
-  provider?: string;
-  conversationId?: string;
-  costStatus?: 'settled' | 'estimated' | 'pending' | 'unknown';
-  breakdownSource?: 'confirmed' | 'estimated' | 'unavailable';
-  promptTokens?: number;
-  completionTokens?: number;
-  executionId?: string;
-}, userId?: string): FinanceStore {
+export function recordCost(entry: Omit<FinanceEntry, 'date'> & { date?: string }, userId?: string): FinanceStore {
   const store = getFinanceStore(userId);
-
-  // Idempotency guard: prevent duplicate recording if executionId already exists
-  if (entry.executionId && store.history.some((h) => h.executionId === entry.executionId)) {
-    return store;
-  }
-
-  const nextHistory = [
-    ...store.history,
-    {
-      date: entry.date || currentDate(),
-      model: entry.model,
-      cost: roundUsd(Math.max(0, entry.cost)),
-      pricingVersion: entry.pricingVersion,
-      provider: entry.provider,
-      conversationId: entry.conversationId,
-      costStatus: entry.costStatus,
-      breakdownSource: entry.breakdownSource,
-      // An unavailable breakdown carries no token facts. Omitting them keeps
-      // consumers from summing a zero placeholder as real usage.
-      promptTokens: entry.breakdownSource === 'unavailable' ? undefined : entry.promptTokens,
-      completionTokens: entry.breakdownSource === 'unavailable' ? undefined : entry.completionTokens,
-      executionId: entry.executionId,
-    },
-  ];
-
+  if (!Number.isFinite(entry.cost)) return store;
+  const prior = entry.executionId ? store.history.find((row) => row.executionId === entry.executionId) : undefined;
+  // An authoritative settlement supersedes its pending estimate. Retries and
+  // later provisional events cannot replace an already settled receipt.
+  if (prior && (prior.costStatus === 'settled' || entry.costStatus !== 'settled')) return store;
+  const receipt: FinanceEntry = {
+    ...entry,
+    date: prior?.date || entry.date || currentDate(),
+    cost: roundUsd(Math.max(0, entry.cost)),
+    // An unavailable breakdown carries no token facts.
+    promptTokens: entry.breakdownSource === 'unavailable' ? undefined : entry.promptTokens,
+    completionTokens: entry.breakdownSource === 'unavailable' ? undefined : entry.completionTokens,
+  };
+  const history = prior
+    ? store.history.map((row) => row === prior ? receipt : row)
+    : [...store.history, receipt].slice(-500);
   const nextStore: FinanceStore = {
-    history: nextHistory.slice(-500),
-    totals: computeTotals(nextHistory),
+    history,
+    cachedAt: new Date().toISOString(),
+    totals: computeTotals(history),
   };
 
   try {
@@ -166,8 +152,9 @@ export function getSpendStats(date = currentDate()): SpendStats {
       .reduce((sum, entry) => sum + entry.cost, 0),
   );
 
-  const thisWeek = roundUsd(store.totals.week);
-  const thisMonth = roundUsd(store.totals.month);
+  const totals = computeTotals(history);
+  const thisWeek = totals.week;
+  const thisMonth = totals.month;
   const allTime = roundUsd(history.reduce((sum, entry) => sum + entry.cost, 0));
   const lastEntry = history[history.length - 1];
 
@@ -186,31 +173,27 @@ export function getSpendStats(date = currentDate()): SpendStats {
  * only; server admission and budget enforcement remain owned by the router.
  */
 export async function fetchServerDailyTotal(userId?: string): Promise<number> {
-  const advisoryTotal = () => getDailyTotal(undefined, userId);
-  try {
-    const { data: { session }, error } = await supabase.auth.getSession();
-    if (error || !session?.access_token || !CONFIG.SUPABASE_URL || (userId && session.user?.id !== userId)) {
-      return advisoryTotal();
-    }
-
-    const endpoint = `${String(CONFIG.SUPABASE_URL).replace(/\/$/, '')}/functions/v1/spend_stats`;
-    const response = await fetch(endpoint, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${session.access_token}`,
-        ...(CONFIG.SUPABASE_ANON_KEY ? { apikey: CONFIG.SUPABASE_ANON_KEY } : {}),
-      },
-    });
-
-    if (!response.ok) return advisoryTotal();
-
-    const data = await response.json() as { today?: unknown };
-    return typeof data.today === 'number' && Number.isFinite(data.today) && data.today >= 0
-      ? roundUsd(data.today)
-      : advisoryTotal();
-  } catch {
-    return advisoryTotal();
+  const { data: { session }, error } = await supabase.auth.getSession();
+  if (error || !session?.access_token || !CONFIG.SUPABASE_URL || !userId || session.user?.id !== userId) {
+    throw new Error('Cannot verify spend for this account.');
   }
+
+  const endpoint = `${String(CONFIG.SUPABASE_URL).replace(/\/$/, '')}/functions/v1/spend_stats`;
+  const response = await fetch(endpoint, {
+    method: 'GET',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8_000),
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      ...(CONFIG.SUPABASE_ANON_KEY ? { apikey: CONFIG.SUPABASE_ANON_KEY } : {}),
+    },
+  });
+  if (!response.ok) throw new Error('Cannot verify daily spend.');
+  const data = await response.json() as { today?: unknown };
+  if (typeof data.today !== 'number' || !Number.isFinite(data.today) || data.today < 0) {
+    throw new Error('Daily spend was not reported.');
+  }
+  return roundUsd(data.today);
 }
 
 /**
@@ -220,52 +203,63 @@ export async function fetchServerDailyTotal(userId?: string): Promise<number> {
  */
 export async function fetchAuthoritativeCostLogs(
   client: SupabaseClient,
-  options: { limit?: number; since?: string } = {},
+  options: { limit?: number; since?: string; userId?: string } = {},
 ): Promise<FinanceEntry[]> {
-  try {
+  const rows: FinanceEntry[] = [];
+  const seen = new Set<string>();
+  let expected: number | undefined;
+  do {
     let query = client
       .from('cost_logs')
-      .select('id, created_at, conversation_id, model, provider, total_cost, cost_status, breakdown_source, input_tokens, output_tokens, pricing_version')
+      .select('id, created_at, conversation_id, model, provider, total_cost, cost_status, breakdown_source, input_tokens, output_tokens, pricing_version', { count: 'exact' })
       .order('created_at', { ascending: false });
-
-    if (options.limit) {
+    if (options.since) query = query.gte('created_at', options.since);
+    if (options.userId) {
+      // RLS also scopes the query. Pin the requested user across pages so a
+      // session change can never concatenate two accounts in the same export.
+      query = query.eq('user_id', options.userId).order('id', { ascending: false })
+        .range(rows.length, Math.min(rows.length + 499, (options.limit ?? Infinity) - 1));
+    } else if (options.limit) {
       query = query.limit(options.limit);
     }
-    if (options.since) {
-      query = query.gte('created_at', options.since);
+    const { data, error, count } = await query;
+    if (error || !Array.isArray(data)) throw new Error(error?.message || 'Could not load server cost records.');
+    if (options.userId) {
+      if (count === null || !Number.isSafeInteger(count) || count < 0) throw new Error('Ledger size unknown.');
+      const total = Math.min(count, options.limit ?? Infinity);
+      if ((expected !== undefined && expected !== total) || (rows.length < total && !data.length)) {
+        throw new Error('The ledger changed during export.');
+      }
+      expected = total;
     }
-
-    const { data, error } = await query;
-    if (error || !Array.isArray(data)) {
-      throw new Error(error?.message || 'Could not load server cost records.');
-    }
-
-    return data.map((row) => {
+    for (const row of data) {
+      if (!row.id || seen.has(row.id) || !Number.isFinite(Date.parse(row.created_at))) throw new Error('Invalid ledger row.');
+      seen.add(row.id);
+      const amount = typeof row.total_cost === 'number' || (typeof row.total_cost === 'string' && row.total_cost.trim())
+        ? Number(row.total_cost) : NaN;
+      if (!Number.isFinite(amount) || amount < 0) throw new Error('Invalid ledger amount.');
       const breakdownSource = row.breakdown_source === 'confirmed' || row.breakdown_source === 'unavailable'
-        ? row.breakdown_source
-        : 'estimated';
-      const hasConfirmedBreakdown = breakdownSource !== 'unavailable';
-      return {
-        date: String(row.created_at || currentDate()),
+        ? row.breakdown_source : 'estimated';
+      const tokens = (value: unknown): number | undefined =>
+        breakdownSource !== 'unavailable' && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+          ? value : undefined;
+      rows.push({
+        date: String(row.created_at),
         model: String(row.model || 'Unreported model'),
-        cost: roundUsd(Number(row.total_cost || 0)),
+        cost: roundUsd(amount),
         pricingVersion: row.pricing_version ? String(row.pricing_version) : undefined,
         provider: row.provider ? String(row.provider) : undefined,
         conversationId: row.conversation_id ? String(row.conversation_id) : undefined,
-        costStatus: (row.cost_status as FinanceEntry['costStatus']) || 'settled',
+        costStatus: ['settled', 'pending', 'estimated_legacy', 'estimated'].includes(row.cost_status) ? row.cost_status : 'unknown',
         breakdownSource,
-        promptTokens: hasConfirmedBreakdown && row.input_tokens !== null && row.input_tokens !== undefined
-          ? Number(row.input_tokens)
-          : undefined,
-        completionTokens: hasConfirmedBreakdown && row.output_tokens !== null && row.output_tokens !== undefined
-          ? Number(row.output_tokens)
-          : undefined,
-        executionId: row.id ? String(row.id) : undefined,
-      };
-    });
-  } catch (err) {
-    throw err instanceof Error ? err : new Error('Could not load server cost records.');
-  }
+        promptTokens: tokens(row.input_tokens),
+        completionTokens: tokens(row.output_tokens),
+        executionId: row.id,
+      });
+    }
+  } while (expected !== undefined && rows.length < expected);
+  if (expected !== undefined && rows.length !== expected) throw new Error('Incomplete ledger.');
+  return rows;
 }
 
 export function exportSpendToCsv(history: FinanceEntry[]): string {
@@ -282,18 +276,20 @@ export function exportSpendToCsv(history: FinanceEntry[]): string {
   ];
 
   const escapeCsv = (val: string): string => {
-    if (val.includes(',') || val.includes('"') || val.includes('\n')) {
+    // Quote delimiters and neutralize formula-like text in spreadsheet readers.
+    if (/^\s*[=+@-]|^[\t\r\n]/.test(val)) val = "'" + val;
+    if (/[,"\r\n]/.test(val)) {
       return `"${val.replace(/"/g, '""')}"`;
     }
     return val;
   };
 
   const rows = history.map((e) => [
-    e.date,
+    escapeCsv(e.date),
     escapeCsv(e.conversationId || 'N/A'),
     escapeCsv(e.model),
-    escapeCsv(e.provider || 'default'),
-    escapeCsv(e.costStatus || 'settled'),
+    escapeCsv(e.provider || 'Unreported provider'),
+    escapeCsv(e.costStatus || 'unknown'),
     escapeCsv(e.breakdownSource || 'estimated'),
     e.promptTokens !== undefined ? String(e.promptTokens) : '',
     e.completionTokens !== undefined ? String(e.completionTokens) : '',
@@ -314,6 +310,8 @@ export interface GroupedSpendResult {
   totalCost: number;
   settledCost: number;
   estimatedCost: number;
+  pendingCost: number;
+  unknownCost: number;
   promptTokens: number;
   completionTokens: number;
 }
@@ -323,23 +321,11 @@ export function filterAndGroupSpend(
   dateRange: DateRangeFilter = 'all',
   groupBy: GroupByFilter = 'model',
 ): GroupedSpendResult[] {
-  const now = Date.now();
-  const todayStr = new Date().toISOString().slice(0, 10);
-
+  const since = rangeStartUtc(dateRange);
+  const start = since ? Date.parse(since) : -Infinity;
   const filtered = history.filter((entry) => {
-    if (dateRange === 'all') return true;
-    if (dateRange === 'today') return entry.date.startsWith(todayStr);
-
-    const entryTime = new Date(entry.date).getTime();
-    if (Number.isNaN(entryTime)) return true;
-
-    if (dateRange === '7d') {
-      return now - entryTime <= 7 * 86400000;
-    }
-    if (dateRange === '30d') {
-      return now - entryTime <= 30 * 86400000;
-    }
-    return true;
+    const time = Date.parse(entry.date);
+    return Number.isFinite(time) && time >= start && time <= Date.now();
   });
 
   const map = new Map<string, GroupedSpendResult>();
@@ -349,9 +335,9 @@ export function filterAndGroupSpend(
     if (groupBy === 'model') {
       key = entry.model;
     } else if (groupBy === 'provider') {
-      key = entry.provider || 'default';
+      key = entry.provider || 'Unreported provider';
     } else if (groupBy === 'conversation') {
-      key = entry.conversationId ? entry.conversationId.slice(0, 8) : 'unassigned';
+      key = entry.conversationId || 'Unassigned';
     }
 
     const current = map.get(key) || {
@@ -360,16 +346,22 @@ export function filterAndGroupSpend(
       totalCost: 0,
       settledCost: 0,
       estimatedCost: 0,
+      pendingCost: 0,
+      unknownCost: 0,
       promptTokens: 0,
       completionTokens: 0,
     };
 
     current.count += 1;
     current.totalCost = roundUsd(current.totalCost + entry.cost);
-    if (entry.costStatus === 'settled' || !entry.costStatus) {
+    if (entry.costStatus === 'settled') {
       current.settledCost = roundUsd(current.settledCost + entry.cost);
-    } else {
+    } else if (entry.costStatus === 'pending') {
+      current.pendingCost = roundUsd(current.pendingCost + entry.cost);
+    } else if (entry.costStatus === 'estimated' || entry.costStatus === 'estimated_legacy') {
       current.estimatedCost = roundUsd(current.estimatedCost + entry.cost);
+    } else {
+      current.unknownCost = roundUsd(current.unknownCost + entry.cost);
     }
     current.promptTokens += entry.promptTokens || 0;
     current.completionTokens += entry.completionTokens || 0;

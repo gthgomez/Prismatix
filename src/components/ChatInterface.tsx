@@ -38,6 +38,8 @@ import '../styles/ChatWorkspace.css';
 // Shown when the user submits while provider readiness is still resolving.
 // It is intentionally transient: it clears as soon as the check completes and
 // never re-dispatches the preserved draft on the user's behalf.
+const BUDGET_RETRY_MESSAGE = 'Daily budget check did not finish. Your draft is still here. Retry the check before sending.';
+const ROUTE_RETRY_MESSAGE = 'Routing or pricing changed. Review your provider and send again. Your draft is preserved.';
 const PROVIDER_CHECKING_SEND_MESSAGE = 'Provider setup is still being checked. Please wait before sending.';
 
 interface CapabilityPillar {
@@ -115,12 +117,10 @@ import {
   removeResponseRecovery,
 } from '../services/responseRecovery';
 import type { AttachmentRef } from '../../supabase/functions/_shared/conversation_attachments';
-import { useAutoScroll } from '../hooks/useAutoScroll';
+import { scrollBehavior, useAutoScroll } from '../hooks/useAutoScroll';
 import { readRouterStream } from '../hooks/useStreamHandler';
 import {
-  calculateDebatePreFlightCost,
   calculateFinalCost,
-  calculatePreFlightCost,
   estimateTokenCount,
   type UsageEstimate,
 } from '../costEngine';
@@ -142,9 +142,17 @@ import type {
 import { assistantModelPillDisplay, reportedModelName } from '../modelDisplay';
 import { MODEL_ORDER, getCatalogEntry, isKnownModel } from '../modelCatalog';
 import { useProviderPlugins, type ProviderPlugins } from '../hooks/useProviderPlugins';
+import { PROVIDER_PLUGINS, type ProviderId } from '../providerRegistry';
 import { useModelPickerPreferences } from '../hooks/useModelPickerPreferences';
 import { ProviderSettings } from './ProviderSettings';
+import { providerNeedingRepair, providerIssue, providerIssueTitle, hasRejectedKey } from './providerRecovery';
+import { draftQuery, withTextAttachments } from '../turnQuery';
+import { estimateComparisonCost, estimateIdentifierCost } from './turnEstimate';
+import { filterAccountRoutes } from './accountRouteDisplay';
+import { routeFunding } from './providerFunding';
+import { formatUsd } from '../utils/costFormat';
 import { MemorySettings } from './MemorySettings';
+import { wantsMemoryTools } from '../../supabase/functions/_shared/memory_contract';
 import { FirstRunSetupCard } from './FirstRunSetupCard';
 import { reconcileFirstRunOutcome, type FirstRunOutcome } from './firstRunOutcome';
 import { runCompareLeg, waitForCompareMemory } from '../services/compareAdmission';
@@ -186,6 +194,7 @@ import {
 } from '../services/userPreferencesService';
 import { listProjects, formatProjectContextPrompt, type Project } from '../services/projectService';
 import {
+  exportDisplayedMessages,
   fetchAllExportableConversations,
   type ExportableConversation,
   type ExportProgress,
@@ -213,7 +222,9 @@ const DAILY_BUDGET_LIMIT_USD = 2.0;
 // Backend-first rollout: enable only after PX08 is applied in the target Supabase project.
 const PX08_COMPARE_DURABILITY_ENABLED = import.meta.env.VITE_PX08_COMPARE_DURABILITY === 'true';
 const VIDEO_NAME_PATTERN = /\.(mp4|mov|avi|mkv|webm|m4v)$/i;
-const spendCapSelectValue = (value: number | null) => value === null ? 'none' : value.toFixed(2);
+const presetCaps = [0, 0.01, 0.05, 0.10, 0.25];
+const spendCapSelectValue = (value: number | null) =>
+  value === null ? 'none' : presetCaps.includes(value) ? value.toFixed(2) : String(value);
 
 const PROMPT_STARTERS: PromptStarter[] = [
   {
@@ -243,7 +254,8 @@ function shouldTreatAsVideoAttachment(file: FileUploadPayload): boolean {
 export function describeStreamError(error: unknown): string {
   if (error && typeof error === 'object' && 'name' in error && error.name === 'RouterApiError') {
     const apiErr = error as { status?: number; code?: string; message?: string; retryAfterSeconds?: number };
-    const retryNote = apiErr.retryAfterSeconds ? ` Please wait ${apiErr.retryAfterSeconds} seconds before trying again.` : '';
+    const retryNote = apiErr.retryAfterSeconds && Number.isFinite(apiErr.retryAfterSeconds) && apiErr.retryAfterSeconds > 0
+      ? ` Please wait ${Math.ceil(apiErr.retryAfterSeconds)} seconds before trying again.` : '';
     switch (apiErr.code) {
       case 'not_entitled':
         return 'Your account doesn\u2019t have access to this feature yet. If you just signed up, sign out and back in once \u2014 if it still fails, contact support.';
@@ -257,6 +269,19 @@ export function describeStreamError(error: unknown): string {
       case 'monthly_limit_exceeded':
       case 'daily_spend_limit_exceeded':
         return `Usage allowance reached for this period.${retryNote} Check spend settings or wait for quota reset.`;
+      case 'provider_quota_exhausted':
+        return `Provider quota reached. Check the provider’s credit balance or wait for the allowance to reset.${retryNote}`;
+      case 'execution_budget_exhausted':
+        return `This turn reached its execution budget. Review any charges before trying a smaller request.${retryNote}`;
+      case 'provider_rate_limited':
+        return `The provider is limiting requests.${retryNote || ' Wait for the rate limit to reset before trying again.'}`;
+      case 'provider_key_invalid':
+        return 'The provider rejected the saved API key. Update it in Provider Settings and verify it before retrying.';
+      case 'provider_access_restricted':
+      case 'route_unavailable':
+        return 'This model is unavailable to the current account. Check access in Provider Settings or select another model.';
+      case 'request_key_conflict':
+        return 'This turn conflicts with a previous request. Check the conversation before starting a new send.';
       case 'request_cost_limit_exceeded':
         return `Request cost exceeds your configured spend cap.${retryNote} Lower prompt size, increase spend cap, or select an economy model.`;
       case 'rate_limited':
@@ -275,6 +300,12 @@ export function describeStreamError(error: unknown): string {
         return 'The saved provider credential could not be retrieved. Your prompt is preserved; try again later or review Provider Settings.';
       case 'provider_disabled':
         return 'The provider required for this model is currently disabled in your Provider Settings.';
+      case 'debate_unavailable':
+        return 'Debate needs a supported request and eligible reviewers. Check Provider Settings or choose Chat. No model request was made.';
+      case 'smd_unavailable':
+        return 'This review is unavailable for this connection or request. No model request was made.';
+      case 'review_incomplete':
+        return 'Review stopped without a replacement request. Earlier stages may still be charged. Check spending before sending again.';
       case 'unknown_pricing':
       case 'pricing_unknown':
         return 'Pricing for this model is unknown \u2014 send was blocked for cost safety. Please select a calibrated model.';
@@ -307,13 +338,20 @@ export function describeStreamError(error: unknown): string {
         if (apiErr.status && apiErr.status >= 500) {
           return `The router or provider encountered a temporary error (${apiErr.status}). Please try again.`;
         }
-        return apiErr.message || `Error (${apiErr.code})`;
+        return `The router could not process this request${apiErr.status ? ` (${apiErr.status})` : ''}. Check your draft and selected model.`;
     }
   }
 
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const code = raw.replace(/^Error:\s*/i, '').trim();
   switch (code) {
+    case 'provider_quota_exhausted':
+    case 'execution_budget_exhausted':
+    case 'provider_rate_limited':
+    case 'provider_key_invalid':
+    case 'provider_access_restricted':
+    case 'route_unavailable':
+      return describeStreamError({ name: 'RouterApiError', code });
     case 'not_entitled':
       return 'Your account doesn\u2019t have access to this feature yet. If you just signed up, sign out and back in once \u2014 if it still fails, contact support.';
     case 'entitlement_unavailable':
@@ -332,8 +370,18 @@ export function describeStreamError(error: unknown): string {
       return 'One or more videos are still processing. Please wait and try again.';
     case 'stream_interrupted':
       return 'The connection closed prematurely before the response completed. Partial output preserved.';
+    case 'attachment_upload_failed':
+      return 'Image upload failed. Your message was not sent. Retry the upload or remove the image.';
+    case 'routing_changed':
+      return ROUTE_RETRY_MESSAGE;
+    case 'context_budget_changed':
+      return 'The added context changes your cost or budget. Your message was not sent. Review the request and spending limit.';
+    case 'No active session. Please sign in.':
+    case 'Session expired. Please sign in again.':
+      return 'Session expired. Sign in again with the same account to recover this draft.';
     default:
-      return raw ? `Error: ${raw}` : 'Unknown error occurred';
+      if (code.startsWith('Request is too large (')) return 'The prompt is too large. Shorten it or remove a file before sending.';
+      return 'The request could not be completed. Check your connection and review the conversation before retrying.';
   }
 }
 
@@ -363,28 +411,19 @@ function servingRouteFor(model: string | null | undefined, routes: ProviderPlugi
   return model ? routes.find((route) => route.id === model) : undefined;
 }
 
-function estimateIdentifierCost(model: string | null, contextText: string, imageCount: number, routes: ProviderPlugins['routes']) {
-  const promptTokens = estimateTokenCount(contextText) + Math.max(0, imageCount) * 1600;
-  const projectedOutputTokens = Math.max(64, Math.ceil(promptTokens * 0.35));
-  const inputImages = imageCount > 0;
-  const candidates = (model ? routes.filter((route) => route.id === model) : routes)
-    .filter((route) => (!inputImages || route.supportsImages) && promptTokens + projectedOutputTokens <= route.contextWindow);
-  const price = (route: ProviderPlugins['routes'][number]) =>
-    (promptTokens * route.tariff.inputPerMillion + projectedOutputTokens * route.tariff.outputPerMillion) / 1_000_000
-    + (route.tariff.requestUsd ?? 0);
-  const leastCost = candidates.reduce<ProviderPlugins['routes'][number] | undefined>(
-    (best, route) => !best || price(route) < price(best) ? route : best, undefined,
-  );
-  return {
-    promptTokens,
-    projectedOutputTokens,
-    estimatedUsd: leastCost ? price(leastCost) : 0,
-    pricingVersion: leastCost?.tariff.version,
-    hasUnknownRate: !leastCost,
-  };
+function missingReplayFile(files: FileUploadPayload[]) {
+  return files.some(file => file.isImage
+    ? !file.imageData
+    : file.kind === 'video'
+      ? !file.videoAssetId || file.status !== 'ready'
+      : typeof file.content !== 'string' || !file.content.length);
 }
 
+const REATTACH_MESSAGE = 'This chat only has a reference to a file. Copy the prompt and reattach the original file before sending.';
+
 interface FailedTurnDraft {
+  retrySettings?: string;
+  historyChange?: boolean;
   rawInput: string;
   queryText: string;
   attachments: FileUploadPayload[];
@@ -411,7 +450,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const [messages, setMessages] = useState<Message[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isSendPending, setIsSendPending] = useState(false);
-  const sendLockRef = useRef<{ userId?: string; accountGeneration: number; conversationId: string | null } | null>(null);
+  const sendLockRef = useRef<{
+    userId?: string;
+    accountGeneration: number;
+    conversationId: string | null;
+    approvedUsd: number;
+    dailyTotalUsd: number;
+    expiresAt: number;
+  } | null>(null);
   const [isWaitingFirstToken, setIsWaitingFirstToken] = useState(false);
   const [currentModel, setCurrentModel] = useState<RouterModel>('gemini-3.8-flash');
 
@@ -447,11 +493,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const [debateSelection, setDebateSelection] = useState<DebateSelection>('off');
   const [sendValidationError, setSendValidationError] = useState<string | null>(null);
   const [expandedMetadataIdx, setExpandedMetadataIdx] = useState<number | null>(null);
-  const [showProviderSettings, setShowProviderSettings] = useState(false);
+  const [showProviderSettings, setShowProviderSettings] = useState<'general' | 'repair' | null>(null);
   const [firstRunOutcome, setFirstRunOutcome] = useState<FirstRunOutcome | null>(null);
   const [rejectedRoute, setRejectedRoute] = useState<{
     mode: 'chat' | 'compare' | 'debate';
     manualModel: string | null;
+    provider?: ProviderId;
   } | null>(null);
   const activeUserIdRef = useRef(user?.id);
   const accountGenerationRef = useRef(0);
@@ -461,6 +508,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   // Provider plug-ins (PX12): which providers are on for this user.
   const providerPlugins = useProviderPlugins(user?.id);
   const enabledProviders = providerPlugins.enabledProviders;
+  const blockedProvider = !providerPlugins.loading && !providerPlugins.error && !providerPlugins.isConfigured
+    ? providerNeedingRepair(providerPlugins.providers)
+    : undefined;
+  const blockedProviderMessage = blockedProvider ? providerIssue(blockedProvider) : undefined;
   const providerVerified = providerPlugins.isVerified && !(firstRunOutcome && !firstRunOutcome.verified);
   const openRouterProvider = providerPlugins.providers.find((provider) => provider.id === 'openrouter');
   const providerChecksNeedAttention = providerPlugins.verificationStatus === 'invalid'
@@ -487,6 +538,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const modelPreferences = useModelPickerPreferences(user?.id);
 
   const [draftAttachments, setDraftAttachments] = useState<FileUploadPayload[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const composerSnapshot = useRef({ input, draftAttachments });
+  useLayoutEffect(() => {
+    composerSnapshot.current = { input, draftAttachments };
+  }, [input, draftAttachments]);
   useLayoutEffect(() => {
     const { userId, conversationId } = draftScope.current;
     if (input.trim()) draftTexts.current.set(conversationId, input);
@@ -506,6 +562,18 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const promoteComposerDraft = (conversationId: string) => {
+    // A follow-up may already be in the composer when response headers arrive.
+    // Transfer that text to this thread instead of leaving a copy in New Chat.
+    const nextText = composerSnapshot.current.input;
+    if (draftScope.current.conversationId === null) {
+      draftTexts.current.delete(null);
+      draftFiles.current.delete(null);
+      if (nextText.trim()) draftTexts.current.set(conversationId, nextText);
+      if (user?.id) {
+        writeTabDraft(composerDraftKey(user.id, null), '');
+        writeTabDraft(composerDraftKey(user.id, conversationId), nextText);
+      }
+    }
     draftScope.current = { userId: user?.id, conversationId };
     newConversationIdRef.current = null;
   };
@@ -559,7 +627,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   // PR 2: F09 Projects & F10 Export state
   const [projects, setProjects] = useState<Project[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState(false);
+  const projectRequest = useRef(0);
+  const [historyProjectId, setHistoryProjectId] = useState<string | null>(null);
+  const [conversationProjectId, setConversationProjectId] = useState<string | null>(null);
+  const [projectSave, setProjectSave] = useState<{
+    conversationId: string;
+    projectId: string;
+    retrying: boolean;
+  } | null>(null);
   const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
@@ -608,11 +684,28 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const providerVerificationRequiresAction = providerPlugins.verificationLoading
     || Boolean(firstRunOutcome && !firstRunOutcome.verified)
     || routeRecoveryApplies;
-  const providerCanAttemptRouterSend = !providerPlugins.loading
+  const autoPaused = Boolean(providerPlugins.autoPaused && !comparisonMode && !manualModelOverride);
+  const providerCanAttemptRouterSend = isOnline && !autoPaused && !providerPlugins.loading
     && !providerPlugins.error
     && providerPlugins.isConfigured
     && enabledProviders.size > 0
     && !providerVerificationRequiresAction;
+  // Pausing automatic billing must leave explicit route selection available.
+  const providerSetupBlocked = isOnline && messages.length === 0 && !providerCanAttemptRouterSend && !autoPaused;
+
+  useEffect(() => {
+    // Only a successful check of this particular credential can clear its rejection.
+    const provider = rejectedRoute?.provider;
+    if (provider && providerPlugins.verifiedProviders?.has(provider) &&
+        providerPlugins.routes.some(route => route.provider === provider)) setRejectedRoute(null);
+  }, [providerPlugins.routes, providerPlugins.verifiedProviders, rejectedRoute]);
+
+  // An Enter press while blocked must not leave a stale error after a repair.
+  const previousReady = useRef(providerCanAttemptRouterSend);
+  useEffect(() => {
+    if (!previousReady.current && providerCanAttemptRouterSend) setSendValidationError(null);
+    previousReady.current = providerCanAttemptRouterSend;
+  }, [providerCanAttemptRouterSend]);
 
   const selectWorkspaceMode = useCallback((mode: 'chat' | 'compare' | 'debate') => {
     setComparisonEnabled(mode === 'compare');
@@ -655,9 +748,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   // Shared quality requirement: action notice banner (rename/delete)
   const [actionNotice, setActionNotice] = useState<{ message: string; type: 'error' | 'success'; grounding?: boolean } | null>(null);
+  const onFileNotice = useCallback((message: string) => setActionNotice({ message, type: 'error' }), []);
   const clearGroundingNotice = () => setActionNotice((notice) => notice?.grounding ? null : notice);
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  // Browsing a different workspace must never send its instructions or files
+  // with a conversation that is already open.
+  const activeProjectId = selectedConversationId ? conversationProjectId : historyProjectId;
+  const workspaceUnavailable = Boolean(activeProjectId && (workspaceError || !projects.some(project => project.id === activeProjectId)));
   const [contextExcludedCount, setContextExcludedCount] = useState(0);
   const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
@@ -684,6 +782,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const chatMessagesRef = useRef<HTMLElement | null>(null);
+  const openedHistory = useRef<Message[] | null>(null);
+  const pendingHistoryAnchor = useRef<{
+    node: Element;
+    offset: number;
+    conversationId: string;
+    sequence: number;
+  } | null>(null);
   const {
     shouldStickToBottomRef,
     showScrollButton,
@@ -705,7 +810,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   const handleScrollToBottom = useCallback(() => {
     resetAutoScroll();
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: scrollBehavior() });
   }, [resetAutoScroll]);
   const waitingFirstTokenRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -748,7 +853,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setEarlierMessagesError(null);
     setConversations([]);
     setProjects([]);
-    setActiveProjectId(null);
+    projectRequest.current++;
+    setWorkspaceError(false);
+    setHistoryProjectId(null);
+    setConversationProjectId(null);
+    setProjectSave(null);
+    setIsProjectModalOpen(false);
+    setEditingProject(null);
     const prefs = getLocalPreferences(user?.id);
     setRoutingProfile(prefs.routingProfile);
     setMaxSpendCap(prefs.maxSpendCap);
@@ -791,6 +902,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setDuplicateNotice(null);
     setActionNotice(null);
     setBudgetConfirm(null);
+    setShowProviderSettings(null);
+    setShowMemorySettings(false);
+    setShowUserMenu(false);
+    setIsShortcutsOpen(false);
+    setIsGlobalSearchOpen(false);
+    setGlobalQuery('');
     setIsStreaming(false);
     setIsWaitingFirstToken(false);
     setShowCostEstimator(false);
@@ -806,9 +923,36 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setContextExcludedCount(0);
   }, [user?.id]);
 
-  // Scroll only when a new message bubble is created, and only if user is near bottom.
-  useEffect(() => {
+  // React may commit a large page after the next frame. Keep an existing
+  // keyed message in view, including when the last page removes the button.
+  useLayoutEffect(() => {
+    const anchor = pendingHistoryAnchor.current;
+    if (!anchor) return;
+    pendingHistoryAnchor.current = null;
+    const container = chatMessagesRef.current;
+    if (!container || !container.contains(anchor.node) ||
+      anchor.sequence !== conversationLoadSeqRef.current ||
+      anchor.conversationId !== selectedConversationIdRef.current) return;
+    const offset = anchor.node.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    const top = container.scrollTop + offset - anchor.offset;
+    if (container.scrollTo) container.scrollTo({ top, behavior: 'instant' });
+    else container.scrollTop = top;
+    updateStickyScrollState(container);
+  }, [messages, updateStickyScrollState]);
+
+  // Position a loaded thread before paint. A pending smooth scroll on a long
+  // thread can take over after the user has already scrolled back to the top.
+  useLayoutEffect(() => {
     if (messages.length === 0) return;
+    if (openedHistory.current === messages) {
+      openedHistory.current = null;
+      const viewport = chatMessagesRef.current;
+      if (viewport) {
+        viewport.scrollTop = viewport.scrollHeight;
+        updateStickyScrollState(viewport);
+      }
+      return;
+    }
     if (!shouldStickToBottomRef.current) return;
     if (isStreaming) {
       messagesEndRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'end' });
@@ -817,12 +961,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const lastMessage = messageRefs.current[messages.length - 1];
     if (lastMessage) {
       if (typeof lastMessage.scrollIntoView === 'function') {
-        lastMessage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        lastMessage.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
       }
       return;
     }
-    messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
-  }, [messages.length, isStreaming, shouldStickToBottomRef]);
+    messagesEndRef.current?.scrollIntoView?.({ behavior: scrollBehavior() });
+  }, [messages.length, isStreaming, shouldStickToBottomRef, updateStickyScrollState]);
 
   // The responsive cost summary participates in message flow. When it first
   // appears, keep the transcript pinned to its end so the summary and its
@@ -872,7 +1016,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   // Keep attachment preview visible when user is already at bottom.
   useEffect(() => {
     if (!shouldStickToBottomRef.current) return;
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: scrollBehavior() });
   }, [draftAttachments.length]);
 
   const [isDraggingGlobal, setIsDraggingGlobal] = useState(false);
@@ -920,12 +1064,31 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     };
   }, []);
 
-  // Close dropdowns & metadata popovers on outside click
+  const dismissAccountMenu = useCallback(() => {
+    setShowUserMenu(false);
+    userMenuRef.current?.querySelector<HTMLButtonElement>('.user-button')?.focus();
+  }, []);
+
+  // An outside tap dismisses the menu. Consume both the focus change and
+  // the click so a control underneath cannot start a new chat or send.
+  useEffect(() => {
+    if (!showUserMenu) return;
+    const outside = (event: Event) => {
+      if (userMenuRef.current?.contains(event.target as Node)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.type === 'click') dismissAccountMenu();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('click', outside, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('click', outside, true);
+    };
+  }, [showUserMenu, dismissAccountMenu]);
+
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
-        setShowUserMenu(false);
-      }
       const target = e.target as HTMLElement;
       if (expandedMetadataIdx !== null && !target.closest('.message-metadata-container')) {
         setExpandedMetadataIdx(null);
@@ -1003,7 +1166,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }));
       }
     } catch (error) {
-      console.error('[ChatInterface] Video upload failed:', error);
       updateDraftAttachment((current) => ({
         ...current,
         status: 'failed',
@@ -1014,8 +1176,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   const handleFileSelect = (file: FileUploadPayload) => {
     const normalizedFile = normalizeAttachmentKind(file);
-    const kindLabel = normalizedFile.kind || (normalizedFile.isImage ? 'image' : 'text');
-    console.log('[ChatInterface] File added:', normalizedFile.name, kindLabel);
     if (sendValidationError) {
       setSendValidationError(null);
     }
@@ -1027,7 +1187,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const handleMultipleFiles = (files: FileUploadPayload[]) => {
-    console.log('[ChatInterface] Multiple files added:', files.length);
     if (sendValidationError) {
       setSendValidationError(null);
     }
@@ -1042,16 +1201,19 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const removeAttachment = (index: number) => {
+    setSendValidationError(null);
     setDraftAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
   // Clear all attachments
   const clearAllAttachments = () => {
+    setSendValidationError(null);
     setDraftAttachments([]);
   };
 
   // Handle model selection
   const handleModelSelect = (model: string) => {
+    setSendValidationError(null);
     setManualModelOverride(model);
     const route = providerPlugins.routes.find((candidate) => candidate.id === model);
     setCurrentModel((route?.canonicalId ?? model) as RouterModel);
@@ -1059,6 +1221,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   // Clear manual override (let router decide)
   const clearModelOverride = () => {
+    setSendValidationError(null);
     setManualModelOverride(null);
   };
 
@@ -1248,6 +1411,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         ...(item.debateParticipants && item.debateParticipants.length > 0
           ? { debateParticipants: item.debateParticipants, debateActive: true }
           : {}),
+        ...(item.debateDegraded ? { debateDegraded: true, debateDegradedReason: item.debateDegradedReason } : {}),
         ...(item.debateProfile ? { debateProfile: item.debateProfile as any } : {}),
         ...(item.debateTrigger ? { debateTrigger: item.debateTrigger as any } : {}),
         ...(item.debateExecutionMode ? { debateExecutionMode: item.debateExecutionMode } : {}),
@@ -1274,13 +1438,30 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     return mapped;
   };
 
-  const refreshConversations = useCallback(async (projectId?: string | null) => {
+  const historyFilter = useRef(historyProjectId);
+  useLayoutEffect(() => { historyFilter.current = historyProjectId; }, [historyProjectId]);
+
+  const refreshProjects = useCallback(async () => {
+    const sequence = ++projectRequest.current;
+    try {
+      const list = await listProjects(supabase);
+      if (sequence !== projectRequest.current) return;
+      setProjects(list);
+      setWorkspaceError(false);
+    } catch {
+      // Keep the sidebar usable without silently dropping scoped instructions.
+      if (sequence === projectRequest.current) setWorkspaceError(true);
+    }
+  }, []);
+
+  const refreshConversations = useCallback(async () => {
     const requestSeq = ++conversationsRefreshSeqRef.current;
+    void refreshProjects();
     setIsLoadingMoreConversations(false);
     setLoadMoreConversationsError(null);
     setConversationsLoading(true);
     setConversationsError(null);
-    const targetProjectId = projectId !== undefined ? projectId : activeProjectId;
+    const targetProjectId = historyFilter.current;
     try {
       const list = await listConversations(supabase, {
         limit: 50,
@@ -1289,11 +1470,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       if (requestSeq !== conversationsRefreshSeqRef.current) return;
       setConversations(list);
       setHasMoreConversations(list.length === 50);
-      void listProjects(supabase).then((projects) => {
-        if (requestSeq === conversationsRefreshSeqRef.current) setProjects(projects);
-      }).catch((error) => {
-        console.warn('[ChatInterface] Failed to list workspaces:', error);
-      });
     } catch (error) {
       if (requestSeq !== conversationsRefreshSeqRef.current) return;
       console.warn('[ChatInterface] Failed to list conversations:', error);
@@ -1305,7 +1481,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     } finally {
       if (requestSeq === conversationsRefreshSeqRef.current) setConversationsLoading(false);
     }
-  }, [activeProjectId]);
+  }, [refreshProjects]);
+
+  // Keep assignment independent from the model request. A rejected or empty
+  // write can be retried without submitting the prompt or incurring a charge.
+  const saveProjectMembership = async (conversationId: string, projectId: string, retrying = false) => {
+    const generation = accountGenerationRef.current;
+    const selection = conversationLoadSeqRef.current;
+    if (retrying) setProjectSave({ conversationId, projectId, retrying });
+    const confirmed = await assignConversationProject(supabase, conversationId, projectId).catch(() => false);
+    if (accountGenerationRef.current !== generation) return;
+    if (confirmed) void refreshConversations();
+    if (selection !== conversationLoadSeqRef.current || selectedConversationIdRef.current !== conversationId) return;
+    setProjectSave(confirmed ? null : { conversationId, projectId, retrying: false });
+  };
 
   const handleLoadMoreConversations = async () => {
     if (isLoadingMoreConversations || !hasMoreConversations || conversations.length === 0) return;
@@ -1318,7 +1507,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     try {
       const nextBatch = await listConversations(supabase, {
         limit: 50,
-        projectId: activeProjectId ?? undefined,
+        projectId: historyProjectId ?? undefined,
         before: { lastActivityAt: last.lastActivityAt, id: last.id },
       });
       if (requestSeq !== conversationsRefreshSeqRef.current) return;
@@ -1341,6 +1530,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     if (sendLockRef.current && (!reloadOwnedTurn || conversationId !== selectedConversationIdRef.current)) return;
     const loadSeq = ++conversationLoadSeqRef.current;
     if (selectedConversationIdRef.current !== conversationId) {
+      setProjectSave(null);
+      setConversationProjectId(null);
       clearGroundingNotice();
       switchComposerDraft(conversationId);
       messagesRef.current = [];
@@ -1376,26 +1567,28 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       ) {
         return;
       }
+      openedHistory.current = mapped.length ? mapped : null;
       setMessages(mapped);
       setHasEarlierMessages(loaded.length === 200);
 
       // Restore project membership on conversation open (F09)
       const convSummary = conversations.find((c) => c.id === conversationId);
-      const projId = convSummary?.projectId !== undefined
+      // Empty rows can mean that a formerly visible conversation was deleted
+      // or is no longer accessible. A cached sidebar entry is insufficient.
+      const projId = loaded.length > 0 && convSummary?.projectId !== undefined
         ? convSummary.projectId
         : await getConversationProjectId(supabase, conversationId);
       if (loadSeq !== conversationLoadSeqRef.current || selectedConversationIdRef.current !== conversationId) return;
-      setActiveProjectId(projId ?? null);
+      setConversationProjectId(projId ?? null);
       conversationReadyRef.current = true;
-    } catch (error) {
+    } catch {
       if (
         loadSeq !== conversationLoadSeqRef.current ||
         selectedConversationIdRef.current !== conversationId
       ) {
         return;
       }
-      console.warn('[ChatInterface] Failed to load conversation:', error);
-      setConversationLoadError('Failed to load conversation history.');
+      setConversationLoadError('Could not open this chat. Retry or start a new chat.');
     } finally {
       if (loadSeq === conversationLoadSeqRef.current) setConversationLoading(false);
     }
@@ -1419,9 +1612,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setIsLoadingEarlierMessages(true);
     setEarlierMessagesError(null);
 
-    const container = chatMessagesRef.current;
-    const prevScrollHeight = container ? container.scrollHeight : 0;
-    const prevScrollTop = container ? container.scrollTop : 0;
     const loadSeq = conversationLoadSeqRef.current;
 
     try {
@@ -1446,6 +1636,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         return;
       }
 
+      const container = chatMessagesRef.current;
+      const node = container?.querySelector('.message');
+      if (container && node) {
+        pendingHistoryAnchor.current = {
+          node,
+          offset: node.getBoundingClientRect().top - container.getBoundingClientRect().top,
+          conversationId: currentConvId,
+          sequence: loadSeq,
+        };
+      }
+      setExpandedMetadataIdx(null);
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id).filter(Boolean));
         const seenCompareGroups = new Set(prev.map((m) => m.compareGroupId).filter((id): id is string => Boolean(id)));
@@ -1457,12 +1658,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
       setHasEarlierMessages(earlier.length === 50);
 
-      // Stable scroll restoration
-      requestAnimationFrame(() => {
-        if (container) {
-          container.scrollTop = container.scrollHeight - prevScrollHeight + prevScrollTop;
-        }
-      });
     } catch (err) {
       if (loadSeq === conversationLoadSeqRef.current) setEarlierMessagesError('Failed to load earlier messages.');
     } finally {
@@ -1474,34 +1669,71 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     queryText: string,
     history: Message[],
     attachments: FileUploadPayload[],
-    model: RouterModel,
-    servingRoute?: ProviderPlugins['routes'][number],
+    exactRoute: string | null,
+    includesProject = false,
   ) => {
-    const historyText = history.map((message) => `${message.role}: ${extractTextContent(message.content)}`).join('\n');
-    const prompt = `${historyText}\nuser: ${queryText}`;
+    const historyText = selectContextHistory(history).history.map(message => `${message.role}: ${message.content}`);
+    const project = activeProjectId ? projects.find(item => item.id === activeProjectId) : null;
+    const projectText = includesProject ? '' : formatProjectContextPrompt(project);
+    const request = withTextAttachments(projectText ? `${projectText}\n\n${queryText}` : queryText, attachments);
+    const prompt = [...historyText, `user: ${request}`].join('\n');
     const imageCount = attachments.filter((file) => file.isImage).length;
-    const estimate = servingRoute || providerPlugins.routes.length > 0
-      ? estimateIdentifierCost(servingRoute?.id ?? null, prompt, imageCount, providerPlugins.routes)
-      : debateSelection !== 'off' && debateSelection !== 'auto'
-        ? calculateDebatePreFlightCost(debateSelection, model, prompt, imageCount)
-        : calculatePreFlightCost(model, prompt, imageCount);
-    if (!comparisonMode) return estimate;
-    const a = estimateIdentifierCost(comparisonModelA, prompt, imageCount, providerPlugins.routes);
-    const b = estimateIdentifierCost(comparisonModelB, prompt, imageCount, providerPlugins.routes);
-    return { ...estimate, estimatedUsd: a.estimatedUsd + b.estimatedUsd };
-  }, [comparisonMode, comparisonModelA, comparisonModelB, debateSelection, providerPlugins.routes]);
+    return comparisonMode
+      ? estimateComparisonCost(comparisonModelA, comparisonModelB, prompt, imageCount, providerPlugins.routes)
+      : estimateIdentifierCost(exactRoute, prompt, imageCount, providerPlugins.routes);
+  }, [activeProjectId, projects, comparisonMode, comparisonModelA, comparisonModelB, providerPlugins.routes]);
 
-  const approvePaidTurn = useCallback(async (estimateUsd: number, run: () => Promise<void>) => {
+  // Snapshot the choices the user is approving. An asynchronous budget check
+  // or confirmation must never authorize a different route, price or account.
+  const retrySettings = JSON.stringify([
+    workspaceMode, comparisonMode ? [comparisonModelA, comparisonModelB] : manualModelOverride,
+    debateSelection, routingProfile, geminiFlashThinkingLevel, researchMode, webSearchEnabled,
+    activeProjectId, maxSpendCap,
+  ]);
+  const retrySettingsChanged = Boolean(failedTurnDraft?.retrySettings && failedTurnDraft.retrySettings !== retrySettings);
+  const projectContext = React.useMemo(() => formatProjectContextPrompt(
+    activeProjectId ? projects.find(item => item.id === activeProjectId) : null,
+  ), [activeProjectId, projects]);
+  const admission = React.useMemo(() => ({
+    ready: providerCanAttemptRouterSend, workspaceUnavailable, routes: providerPlugins.routes, manualModelOverride,
+    comparisonMode, comparisonModelA, comparisonModelB, maxSpendCap, routingProfile,
+    debateSelection, researchMode, webSearchEnabled, retrySettings, projectContext,
+  }), [providerCanAttemptRouterSend, workspaceUnavailable, providerPlugins.routes, manualModelOverride, comparisonMode,
+    comparisonModelA, comparisonModelB, maxSpendCap, routingProfile, debateSelection, researchMode,
+    webSearchEnabled, retrySettings, projectContext]);
+  const activeAdmission = useRef(admission);
+  useLayoutEffect(() => { activeAdmission.current = admission; }, [admission]);
+
+  const approvePaidTurn = useCallback(async (
+    estimate: ReturnType<typeof estimateIdentifierCost>, run: () => Promise<void>,
+  ) => {
     if (sendLockRef.current || !conversationReadyRef.current) return;
+    if (admission.workspaceUnavailable) return;
+    if (!admission.ready) {
+      setSendValidationError('Sending is paused. Check your connection and provider settings before retrying.');
+      return;
+    }
+    const { estimatedUsd: estimateUsd } = estimate;
+    if (maxSpendCap === 0) {
+      setSendValidationError('Sending is paused by your $0.00 spend cap. Choose a different per-turn cap in Routing to continue.');
+      return;
+    }
+    if (estimate.hasUnknownRate || !Number.isFinite(estimateUsd) || estimateUsd < 0) {
+      setSendValidationError('No compatible route with current pricing. Review the model, attachments and provider settings.');
+      return;
+    }
     if (maxSpendCap !== null && estimateUsd > maxSpendCap) {
       setSendValidationError(
-        `Estimated ${comparisonMode ? 'combined ' : ''}cost of $${estimateUsd.toFixed(4)} exceeds your configured spend cap of $${maxSpendCap.toFixed(2)}. Adjust your spend cap or choose different models.`,
+        `Estimated ${comparisonMode ? 'combined ' : ''}cost of ${formatUsd(estimateUsd)} exceeds your configured spend cap of ${formatUsd(maxSpendCap)}. Adjust your spend cap or choose different models.`,
       );
       return;
     }
 
     const lock = {
       userId: user?.id,
+      approvedUsd: estimateUsd,
+      dailyTotalUsd: NaN,
+      expiresAt: estimate.expiresAt,
       accountGeneration: accountGenerationRef.current,
       conversationId: selectedConversationIdRef.current,
     };
@@ -1521,6 +1753,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const execute = async () => {
       try {
         if (!ownsTurn()) return;
+        if (activeAdmission.current !== admission || Date.now() >= estimate.expiresAt) {
+          setSendValidationError(ROUTE_RETRY_MESSAGE);
+          return;
+        }
         setIsSendPending(false);
         await run();
       } finally {
@@ -1539,7 +1775,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       ]);
     } catch {
       if (ownsTurn()) {
-        setSendValidationError('Daily budget check did not finish. Your draft is still here; retry the check before sending.');
+        setSendValidationError(BUDGET_RETRY_MESSAGE);
       }
       release();
       return;
@@ -1551,9 +1787,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       return;
     }
 
+    lock.dailyTotalUsd = dailyTotalUsd;
     const decision = evaluateBudget({ estimateUsd, dailyTotalUsd, dailyLimitUsd: DAILY_BUDGET_LIMIT_USD });
     if (decision.blocked) {
       setSendValidationError(decision.reason ?? 'Daily budget limit reached.');
+      release();
+      return;
+    }
+    if (activeAdmission.current !== admission || Date.now() >= estimate.expiresAt) {
+      setSendValidationError(ROUTE_RETRY_MESSAGE);
       release();
       return;
     }
@@ -1563,12 +1805,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       return;
     }
     await execute();
-  }, [comparisonMode, maxSpendCap, user?.id]);
+  }, [admission, comparisonMode, maxSpendCap, user?.id]);
 
   const handleRestoreDraft = () => {
     if (!failedTurnDraft || isStreaming || sendLockRef.current) return;
-    if (input.trim() && input !== failedTurnDraft.rawInput) {
-      setActionNotice({ type: 'error', message: 'Copy the recovered text or clear the current draft before restoring it.' });
+    if ((input.trim() && input !== failedTurnDraft.rawInput) ||
+        draftAttachments.some(file => !failedTurnDraft.attachments.includes(file))) {
+      setActionNotice({ type: 'error', message: 'Copy the recovered text or clear your current draft and attachments before restoring it.' });
       return;
     }
     setInput(failedTurnDraft.rawInput);
@@ -1578,7 +1821,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       inputRef.current.focus();
     }
     // A recovered tab draft has no corresponding in-memory error bubble.
-    if (!failedTurnDraft.restoredFromStorage && failedTurnDraft.conversationId === selectedConversationIdRef.current) setMessages((prev) => {
+    if (!failedTurnDraft.restoredFromStorage && !failedTurnDraft.historyChange && failedTurnDraft.conversationId === selectedConversationIdRef.current) setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.role === 'assistant' && typeof last.content === 'string' && last.content.startsWith('⚠️')) {
         return prev.slice(0, -1);
@@ -1602,18 +1845,19 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const handleRetryTurn = async () => {
-    if (!failedTurnDraft || failedTurnDraft.restoredFromStorage || isStreaming || sendLockRef.current) return;
+    if (!failedTurnDraft || failedTurnDraft.restoredFromStorage || failedTurnDraft.historyChange ||
+        retrySettingsChanged || isStreaming || sendLockRef.current) return;
     if (failedTurnDraft.conversationId !== selectedConversationIdRef.current) return;
     if (providerPlugins.loading || providerPlugins.error || !providerPlugins.isConfigured || enabledProviders.size === 0 || providerVerificationRequiresAction) {
       setSendValidationError(providerPlugins.error
         ? 'Provider setup could not be checked. Retry the check or open Provider Settings.'
         : providerPlugins.loading
           ? 'Provider setup is still being checked. Please wait before retrying.'
-          : providerVerificationRequiresAction
+          : blockedProviderMessage ?? (providerVerificationRequiresAction
             ? routeRecoveryApplies
               ? 'The router rejected this route. Verify or update its provider before retrying.'
               : 'A recent provider check needs attention. Verify or update the provider before retrying.'
-            : 'No enabled provider with a saved key is available. Your draft is preserved.');
+            : 'No enabled provider with a saved key is available. Your draft is preserved.'));
       return;
     }
     const { rawInput, queryText, attachments, overrideModel, optimisticMessageId, optimisticMessageContent } = failedTurnDraft;
@@ -1623,9 +1867,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     const historyBeforeUser = optimisticIndex >= 0
       ? messages.slice(0, optimisticIndex)
       : messages.filter((message, index) => !(index === messages.length - 1 && message.role === 'assistant' && typeof message.content === 'string' && message.content.startsWith('⚠️')));
-    const estimate = estimatePaidTurn(queryText, historyBeforeUser, attachments, estimateCatalogModel(overrideModel ?? manualModelOverride, providerPlugins.routes, currentModel), servingRouteFor(overrideModel ?? manualModelOverride, providerPlugins.routes));
+    const estimate = estimatePaidTurn(queryText, historyBeforeUser, attachments, overrideModel ?? manualModelOverride);
 
-    await approvePaidTurn(estimate.estimatedUsd, async () => {
+    await approvePaidTurn(estimate, async () => {
       setFailedTurnDraft(null);
       setShowDraftCopyFallback(false);
       setMessages((previous) => {
@@ -1643,8 +1887,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }];
       });
       activeDraftRef.current = { rawInput, queryText, attachments, overrideModel, optimisticMessageId, optimisticMessageContent };
-      setInput('');
-      setDraftAttachments([]);
+      if (input === rawInput && draftAttachments.length === attachments.length &&
+          draftAttachments.every((file, index) => file === attachments[index])) {
+        composerSnapshot.current = { input: '', draftAttachments: [] };
+        setInput('');
+        setDraftAttachments([]);
+      }
       await executeTurn({
         queryText,
         attachmentsToProcess: attachments,
@@ -1668,7 +1916,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       setTimeout(() => {
         const el = document.getElementById(`message-${targetMsgId}`);
         if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
           el.classList.add('search-match-flash');
           setTimeout(() => el.classList.remove('search-match-flash'), 2500);
         }
@@ -1677,31 +1925,37 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const handleRenameConversation = async (conversationId: string, title: string) => {
+    const generation = accountGenerationRef.current;
     setActionNotice(null);
     try {
       await renameConversation(supabase, conversationId, title);
-      await refreshConversations();
-    } catch (error) {
-      console.error('[ChatInterface] Failed to rename conversation:', error);
+      if (generation !== accountGenerationRef.current) return false;
+      setConversations(previous => previous.map(item => item.id === conversationId ? { ...item, title } : item));
+      return true;
+    } catch {
       setActionNotice({ message: 'Failed to rename chat. Please try again.', type: 'error' });
+      return false;
     }
   };
 
   const handleDeleteConversation = async (conversationId: string) => {
-    if (isStreaming || sendLockRef.current) return;
+    if (isStreaming || sendLockRef.current) return false;
+    const generation = accountGenerationRef.current;
     setActionNotice(null);
     try {
       const cleanup = await deleteConversation(supabase, conversationId);
-      await refreshConversations();
+      if (generation !== accountGenerationRef.current) return false;
+      setConversations(previous => previous.filter(item => item.id !== conversationId));
       if (selectedConversationIdRef.current === conversationId) {
         handleNewChat();
       }
       if (cleanup?.cleanupIncomplete) {
         setActionNotice({ message: 'Chat deleted. Some attachments could not be cleaned up.', type: 'error' });
       }
-    } catch (error) {
-      console.error('[ChatInterface] Failed to delete conversation:', error);
+      return true;
+    } catch {
       setActionNotice({ message: 'Failed to delete chat. Please try again.', type: 'error' });
+      return false;
     }
   };
 
@@ -1719,6 +1973,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setIsLoadingEarlierMessages(false);
     setHasEarlierMessages(false);
     setEarlierMessagesError(null);
+    setProjectSave(null);
+    setConversationProjectId(null);
     const newChatFiles = draftScope.current.conversationId === null ? draftAttachments : draftFiles.current.get(null);
     if (!newChatFiles?.some((file) => file.kind === 'video')) newConversationIdRef.current = null;
     switchComposerDraft(null);
@@ -1733,8 +1989,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   };
 
   const handleArchiveConversation = async (id: string, archived: boolean) => {
+    setActionNotice(null);
     try {
-      await archiveConversation(supabase, id, archived);
+      if (!await archiveConversation(supabase, id, archived)) throw new Error('Unconfirmed archive');
       setConversations((prev) =>
         prev.map((c) => (c.id === id ? { ...c, archived } : c))
       );
@@ -1742,22 +1999,25 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         type: 'success',
         message: archived ? 'Conversation archived' : 'Conversation unarchived',
       });
-    } catch (err: any) {
-      console.error('[ChatInterface] Archive failed:', err);
-      setActionNotice({ type: 'error', message: 'Failed to update archive status.' });
+      return true;
+    } catch {
+      setActionNotice({ type: 'error', message: 'Could not update archive status. Try again.' });
+      return false;
     }
   };
 
   const handleSetConversationTags = async (id: string, tags: string[]) => {
+    setActionNotice(null);
     try {
-      await setConversationTags(supabase, id, tags);
+      if (!await setConversationTags(supabase, id, tags)) throw new Error('Unconfirmed changes');
       setConversations((prev) =>
         prev.map((c) => (c.id === id ? { ...c, tags } : c))
       );
       setActionNotice({ type: 'success', message: 'Tags updated' });
-    } catch (err: any) {
-      console.error('[ChatInterface] Set tags failed:', err);
-      setActionNotice({ type: 'error', message: 'Failed to update tags.' });
+      return true;
+    } catch {
+      setActionNotice({ type: 'error', message: 'Could not save tags. Try again.' });
+      return false;
     }
   };
 
@@ -1802,7 +2062,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   }, [refreshConversations]);
 
   const handleInsertPromptTemplate = (promptText: string) => {
-    setInput(promptText);
+    setInput(current => current.trim() ? `${current}\n\n${promptText}` : promptText);
     setIsPromptLibraryOpen(false);
     inputRef.current?.focus();
   };
@@ -1857,16 +2117,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const handleImageGenerated = useCallback(
     (result: ImageGenerationResult) => {
       const isMock = result.isMock ?? Boolean(result.imageUrl?.startsWith('data:image/svg+xml'));
-      const finalCost = isMock ? 0 : (result.costUsd || 0);
+      const settled = result.costStatus === 'settled' && Number.isFinite(result.costUsd) && result.costUsd >= 0;
       const newMsg: Message = {
         role: 'assistant',
         content: result.revisedPrompt || result.prompt,
         timestamp: Date.now(),
         model: isMock ? undefined : result.modelId as RouterModel,
-        cost: {
-          status: isMock ? 'unmetered' : (result.costStatus === 'settled' ? 'settled' : 'unmetered'),
-          finalUsd: finalCost,
-        },
+        cost: isMock || result.costStatus === 'unmetered'
+          ? { status: 'unmetered' }
+          : settled ? { status: 'settled', finalUsd: result.costUsd } : { status: 'unknown' },
         metadata: {
           type: 'image_generation',
           imageGeneration: result,
@@ -1944,7 +2203,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         setMaxSpendCap(prefs.maxSpendCap);
       }
       if (prefs.defaultProjectId && !selectedConversationIdRef.current && !userInteractedPrefsRef.current.defaultProjectId) {
-        setActiveProjectId(prefs.defaultProjectId);
+        setHistoryProjectId(prefs.defaultProjectId);
       }
       setHydratedPreferencesOwner(userId);
     });
@@ -1958,19 +2217,19 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     if (dirty.routingProfile) updates.routingProfile = routingProfile;
     if (dirty.webSearchEnabled) updates.webSearchEnabled = webSearchEnabled;
     if (dirty.maxSpendCap) updates.maxSpendCap = maxSpendCap;
-    if (dirty.defaultProjectId) updates.defaultProjectId = activeProjectId;
+    if (dirty.defaultProjectId) updates.defaultProjectId = historyProjectId;
     if (!Object.keys(updates).length) return;
     const timer = window.setTimeout(() => {
       void saveServerPreferences(supabase, updates, userId);
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [user?.id, hydratedPreferencesOwner, routingProfile, webSearchEnabled, maxSpendCap, activeProjectId]);
+  }, [user?.id, hydratedPreferencesOwner, routingProfile, webSearchEnabled, maxSpendCap, historyProjectId]);
 
   // Refresh history whenever the authenticated account or server-side project filter changes.
   useEffect(() => {
     if (!user?.id) return;
-    void refreshConversations(activeProjectId);
-  }, [user?.id, activeProjectId, refreshConversations]);
+    void refreshConversations();
+  }, [user?.id, historyProjectId, refreshConversations]);
 
   // Per-account selection: restore on sign-in/account change, isolated by user.
   useEffect(() => {
@@ -2011,6 +2270,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     promptTokenEstimate: passedPromptTokenEstimate,
     regenerateTargetMessageId,
     optimisticMessageId,
+    originalHistory,
   }: {
     queryText: string;
     attachmentsToProcess: FileUploadPayload[];
@@ -2019,6 +2279,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     promptTokenEstimate?: number;
     regenerateTargetMessageId?: string;
     optimisticMessageId?: string;
+    originalHistory?: Message[];
   }) => {
     const requestAccountGeneration = accountGenerationRef.current;
     const requestUserId = user?.id;
@@ -2082,31 +2343,23 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     executionIdRef.current = undefined;
     setStreamOutcome(null);
 
+    // History edits and regenerations are provisional until a response
+    // succeeds. A failure must not erase later turns or a newer draft.
+    let committed = false;
+    let failureReason = 'The replacement did not complete.';
     const restoreComposerSafely = () => {
       if (!requestStillCurrent()) return;
-      if (queryText) {
-        setInput((current) => {
-          // Only restore if user hasn't typed a newer distinct draft
-          if (!current.trim() || current === queryText) {
-            return queryText;
-          }
-          return current;
-        });
-      }
-      if (attachmentsToProcess.length > 0) {
-        setDraftAttachments((current) => {
-          // Only restore if user hasn't added new draft attachments
-          if (current.length === 0) {
-            return attachmentsToProcess;
-          }
-          return current;
-        });
-      }
+      // Never silently attach a failed request's files to a different prompt.
+      const current = composerSnapshot.current;
+      const original = activeDraftRef.current?.rawInput ?? queryText;
+      if ((current.input.trim() && current.input !== original) || current.draftAttachments.length) return;
+      setInput(draft => draft.trim() ? draft : original);
+      if (attachmentsToProcess.length) setDraftAttachments(attachmentsToProcess);
     };
 
     try {
-      // PX07: upload every draft image, preserving its ORIGINAL ordinal. A
-      // failed upload stays an unavailable entry so later ordinals do not shift.
+      // Preserve original ordinals. Never dispatch a paid request after an
+      // attachment was rejected, even when the image bytes are still in memory.
       const uploadResults = await Promise.allSettled(
         attachmentsToProcess.map((file) =>
           file.isImage && file.imageData && user
@@ -2115,6 +2368,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         ),
       );
       if (!requestStillCurrent()) return;
+      abortController.signal.throwIfAborted();
+      if (attachmentsToProcess.some((file, index) => {
+        const result = uploadResults[index];
+        return file.isImage && (!result || result.status === 'rejected' || !result.value);
+      })) throw new Error('attachment_upload_failed');
       const attachmentRefs: AttachmentRef[] = [];
       let firstImageStorageRef: string | undefined;
       attachmentsToProcess.forEach((file, ordinal) => {
@@ -2235,6 +2493,25 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       }
 
       abortController.signal.throwIfAborted();
+      const approval = sendLockRef.current;
+      if (!approval || activeAdmission.current !== admission || Date.now() >= approval.expiresAt) {
+        throw new Error('routing_changed');
+      }
+      // Reprice project excerpts even when web search and research are off.
+      if (webSearchEnabled || researchMode || activeProjectId) {
+        const quote = estimatePaidTurn(queryWithContext, historyMessages, attachmentsToProcess,
+          overrideModel ?? manualModelOverride, true);
+        const finalBudget = evaluateBudget({
+          estimateUsd: quote.estimatedUsd,
+          dailyTotalUsd: approval.dailyTotalUsd,
+          dailyLimitUsd: DAILY_BUDGET_LIMIT_USD,
+        });
+        if (quote.hasUnknownRate || finalBudget.blocked ||
+            (maxSpendCap !== null && quote.estimatedUsd > maxSpendCap) ||
+            (finalBudget.requiresConfirm && quote.estimatedUsd > approval.approvedUsd)) {
+          throw new Error('context_budget_changed');
+        }
+      }
       if (groundingWarnings.length) {
         setActionNotice({ type: 'error', grounding: true, message: groundingWarnings.join(' ') });
       }
@@ -2300,7 +2577,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                   routingProfile,
                   maxSpendCap === null ? undefined : maxSpendCap / 2,
                   signal,
-                  requestScope,
+                  { ...requestScope, attachmentRefs, singleCallOnly: true },
                   (content) => checkpoint.update(content),
                 );
               }, signal, seconds => showProgress(side,
@@ -2365,6 +2642,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                   : requestedModel,
             content: value?.content || (stopped ? 'Generation stopped before a response arrived.'
               : result.status === 'rejected' ? describeStreamError(result.reason) : 'No response was received.'),
+            hasResponse: Boolean(value?.content),
             cost,
             costStatus,
             status,
@@ -2374,6 +2652,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         };
         const modelA = childResult(resA, comparisonModelA);
         const modelB = childResult(resB, comparisonModelB);
+        committed = modelA.status === 'completed' || modelB.status === 'completed';
         const { executionId: executionIdA, content: contentA } = modelA;
         const { executionId: executionIdB, content: contentB } = modelB;
         let comparisonResultsData: CompareResult = { modelA, modelB };
@@ -2406,6 +2685,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           if (!requestStillCurrent()) return;
         }
 
+        setStreamOutcome({
+          status: 'comparison',
+          completedResponses: [modelA, modelB].filter(model => model.status === 'completed').length,
+          saveUnconfirmed: !comparisonSaved || [comparisonResultsData.modelA, comparisonResultsData.modelB]
+            .some(side => side.content && !side.transcriptSaved),
+          settledUsd: modelA.costStatus === 'settled' && modelB.costStatus === 'settled'
+            && modelA.cost !== undefined && modelB.cost !== undefined
+            ? modelA.cost + modelB.cost : undefined,
+        });
         setMessages((prev) => {
           const updated = [...prev];
           const last = updated[updated.length - 1];
@@ -2428,7 +2716,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           selectedConversationIdRef.current = sendConversationId;
           setSelectedConversationId(sendConversationId);
           writeSelectedConversation(user?.id ?? null, sendConversationId);
-          if (activeProjectId) void assignConversationProject(supabase, sendConversationId, activeProjectId);
+          setConversationProjectId(activeProjectId);
+          if (activeProjectId) void saveProjectMembership(sendConversationId, activeProjectId);
         }
 
         if (pendingDraftKey && comparisonResultsData.modelA.transcriptSaved && comparisonResultsData.modelB.transcriptSaved) writeTabDraft(pendingDraftKey, '');
@@ -2500,9 +2789,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         selectedConversationIdRef.current = sendConversationId;
         setSelectedConversationId(sendConversationId);
         writeSelectedConversation(user?.id ?? null, sendConversationId);
-        if (activeProjectId) {
-          void assignConversationProject(supabase, sendConversationId, activeProjectId);
-        }
+        setConversationProjectId(activeProjectId);
+        if (activeProjectId) void saveProjectMembership(sendConversationId, activeProjectId);
       }
 
       if (model && !manualModelOverride && !overrideModel) {
@@ -2609,7 +2897,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         debateParticipants,
         receipt,
         terminationStatus,
-        error: streamError,
       } = streamResult;
 
       if (requestUserId && receipt?.transcript?.saved === true) {
@@ -2622,10 +2909,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       // PX06: an abort mid-stream makes readRouterStream resolve with the
       // partial content; surface the cancellation instead of a completion.
       if (abortController.signal.aborted || terminationStatus === 'cancelled') {
+        failureReason = 'Generation cancelled';
         if (!assistantContent || waitingFirstTokenRef.current) {
           restoreComposerSafely();
         }
-        setStreamOutcome({ status: 'cancelled', executionId });
+        setStreamOutcome({
+          status: 'cancelled', executionId,
+          saveUnconfirmed: Boolean(assistantContent) && receipt?.transcript?.saved !== true,
+        });
         if (assistantContent && receipt?.transcript?.saved !== true && streamUpdateApplies(requestAccountGeneration)) {
           setMessages((prev) => prev.map((message, index) => index === prev.length - 1
             ? { ...message, transcriptSaved: false } : message));
@@ -2666,10 +2957,12 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         const errorMsg =
           terminationStatus === 'interrupted'
             ? 'Connection closed prematurely before the response completed.'
-            : (streamError ? String(streamError) : 'Stream encountered an error during transmission.');
+            : 'Response interrupted during transmission. Check the conversation and any charges before retrying.';
+        failureReason = errorMsg;
 
         setStreamOutcome({
           status: terminationStatus,
+          saveUnconfirmed: Boolean(assistantContent) && receipt?.transcript?.saved !== true,
           executionId: receipt?.executionId ?? executionId,
           settlementState: receipt?.settlement?.state,
           receiptStatus: receipt?.status,
@@ -2755,8 +3048,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       // PX06: surface the terminal receipt (execution id + settlement state + status + outcome).
       setStreamOutcome({
         status: 'receipt',
+        saveUnconfirmed: Boolean(assistantContent) && receipt?.transcript?.saved !== true,
         executionId: receipt?.executionId ?? executionId,
         settlementState: receipt?.settlement.state,
+        settledUsd: receipt?.settlement.state === 'settled' ? receipt.settlement.committedUsd : undefined,
         receiptStatus: receipt?.status,
         terminalOutcome: receipt?.terminalOutcome ?? null,
       });
@@ -2859,6 +3154,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         });
       }
       scheduleCostEstimatorHide(3000);
+      committed = true;
       if (receipt?.transcript?.saved === true) {
         if (pendingDraftKey) writeTabDraft(pendingDraftKey, '');
         if (failedTurnDraft?.rawInput === submittedText && (failedTurnDraft.conversationId === originalConversationId || failedTurnDraft.restoredFromStorage)) {
@@ -2885,6 +3181,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }
         scheduleCostEstimatorHide(1500);
       } else if (abortController.signal.aborted) {
+        failureReason = 'Generation cancelled';
         // PX06: a user Stop is a cancellation, not an error. Surface it and the
         // execution identity (the server finalizes the execution `cancelled`).
         if (waitingFirstTokenRef.current) {
@@ -2892,7 +3189,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         }
         setStreamOutcome({ status: 'cancelled', executionId: executionIdRef.current });
         scheduleCostEstimatorHide(1500);
-        setFailedTurnDraft({
+        if (!originalHistory) setFailedTurnDraft({
+          retrySettings,
           rawInput: activeDraftRef.current?.rawInput ?? queryText,
           queryText,
           attachments: attachmentsToProcess,
@@ -2903,21 +3201,28 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           optimisticMessageContent: activeDraftRef.current?.optimisticMessageContent,
         });
       } else {
-        console.error('Stream error:', error);
         const errorDesc = describeStreamError(error);
+        failureReason = errorDesc;
         const routerCode = error && typeof error === 'object' && 'code' in error
           ? String((error as { code?: unknown }).code)
           : '';
-        const routeUnavailable = ['provider_key_required', 'provider_key_unavailable', 'no_available_provider', 'provider_unavailable', 'provider_disabled'].includes(routerCode);
+        const accountRejected = ['provider_key_invalid', 'provider_access_restricted', 'route_unavailable'].includes(routerCode);
+        const routeUnavailable = accountRejected || ['provider_key_required', 'provider_key_unavailable', 'no_available_provider', 'provider_unavailable', 'provider_disabled'].includes(routerCode);
         setShowCostEstimator(false);
         setStreamOutcome({
           status: 'error',
           executionId: executionIdRef.current,
           error: errorDesc,
         });
-        if (routeUnavailable) {
+        if (error instanceof Error && error.message === 'attachment_upload_failed') {
+          if (optimisticMessageId) setMessages(previous => previous.filter(message => message.id !== optimisticMessageId));
+        } else if (routeUnavailable) {
           providerPlugins.invalidateVerification();
-          setRejectedRoute(requestRoute);
+          const failedProvider = error && typeof error === 'object' && 'provider' in error ? error.provider : undefined;
+          const provider = providerPlugins.providers.find(item => item.id === failedProvider)?.id
+            ?? servingRouteFor(overrideModel ?? manualModelOverride, providerPlugins.routes)?.provider;
+          setRejectedRoute({ ...requestRoute, provider });
+          if (accountRejected) void providerPlugins.refresh();
           if (optimisticMessageId) {
             setMessages((prev) => prev.filter((message) => message.id !== optimisticMessageId));
           }
@@ -2931,7 +3236,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         scheduleCostEstimatorHide(1500);
 
         // F02: Preserve user prompt and attachments safely in session memory
-        setFailedTurnDraft({
+        if (!originalHistory) setFailedTurnDraft({
+          retrySettings,
           rawInput: activeDraftRef.current?.rawInput ?? queryText,
           queryText,
           attachments: attachmentsToProcess,
@@ -2947,6 +3253,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       }
     } finally {
       if (requestStillCurrent()) {
+        if (originalHistory && !committed) {
+          setMessages(originalHistory);
+          setFailedTurnDraft({
+            historyChange: true,
+            error: failureReason,
+            rawInput: queryText,
+            queryText,
+            attachments: attachmentsToProcess,
+            conversationId: selectedConversationIdRef.current,
+          });
+        }
         activeDraftRef.current = null;
         if (abortControllerRef.current === abortController) abortControllerRef.current = null;
         if (activeStreamRef.current?.accountGeneration === requestAccountGeneration) activeStreamRef.current = null;
@@ -2960,7 +3277,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const handleSend = async () => {
     // Allow send if there's text OR attachments
     const hasContent = input.trim() || draftAttachments.length > 0;
-    if (!hasContent || isStreaming || sendLockRef.current || !conversationReadyRef.current) return;
+    if (!hasContent || isStreaming || readingFiles || sendLockRef.current || !conversationReadyRef.current) return;
     if (!comparisonMode && manualModelOverride && !servingRouteFor(manualModelOverride, providerPlugins.routes)) {
       setSendValidationError('This model route is unavailable. Choose another route or switch to Auto.');
       return;
@@ -2975,12 +3292,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       setSendValidationError('Attachments are still processing. Please wait for completion before sending.');
       return;
     }
+    if (!isOnline) {
+      setSendValidationError('You’re offline. Reconnect and retry. Your draft stays here.');
+      return;
+    }
+    if (autoPaused) {
+      setSendValidationError('Auto Router is paused. Choose a model or review your default provider before sending.');
+      return;
+    }
     if (!providerCanAttemptRouterSend) {
       setSendValidationError(providerPlugins.error
         ? 'Provider setup could not be checked. Retry the check or open Provider Settings.'
         : providerPlugins.loading
           ? PROVIDER_CHECKING_SEND_MESSAGE
-          : providerVerificationRequiresAction
+          : blockedProviderMessage ?? (providerVerificationRequiresAction
             ? routeRecoveryApplies
               ? 'The router recently rejected this route. Verify or update its provider before retrying.'
               : providerPlugins.verificationStatus === 'invalid' || providerPlugins.providers.some((provider) => provider.status === 'invalid_revoked')
@@ -2990,7 +3315,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                 : 'A recent provider check or router request could not confirm this key. Verify or update it before sending.'
             : !providerPlugins.isConfigured
               ? 'No enabled provider with a saved key is available. Open Provider Settings to connect or enable a provider.'
-              : 'No enabled provider is available for this route. Open Provider Settings to review your providers.');
+              : 'No enabled provider is available for this route. Open Provider Settings to review your providers.'));
       return;
     }
     if (debateSelection === 'video_ui' && !hasReadyVideo) {
@@ -3000,34 +3325,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setSendValidationError(null);
     resetAutoScroll();
 
-    // Build query text
-    const hasImages = draftAttachments.some((f) => f.isImage);
-    const hasTextFiles = draftAttachments.some((f) => !f.isImage && f.kind !== 'video');
-
-    let queryText = input.trim();
-
-    // If no text but has attachments, use default prompts
-    if (!queryText) {
-      const hasVideos = draftAttachments.some((f) => f.kind === 'video');
-      if (hasImages && hasTextFiles && hasVideos) {
-        queryText = 'Analyze these videos, files, and images.';
-      } else if (hasVideos && hasImages) {
-        queryText = 'Analyze this video and related images.';
-      } else if (hasVideos && hasTextFiles) {
-        queryText = 'Analyze this video with the attached text files.';
-      } else if (hasVideos) {
-        queryText = draftAttachments.length === 1 ? 'Analyze this video.' : 'Analyze these videos.';
-      } else if (hasImages && hasTextFiles) {
-        queryText = 'Analyze these files and images.';
-      } else if (hasImages) {
-        queryText = draftAttachments.length === 1 ? 'Analyze this image.' : 'Analyze these images.';
-      } else if (hasTextFiles) {
-        queryText = 'Process these files.';
-      }
-    }
-
-    const estimate = estimatePaidTurn(queryText, messages, draftAttachments, estimateCatalogModel(manualModelOverride, providerPlugins.routes, currentModel), servingRouteFor(manualModelOverride, providerPlugins.routes));
-    await approvePaidTurn(estimate.estimatedUsd, async () => {
+    const queryText = draftQuery(input, draftAttachments);
+    const estimate = estimatePaidTurn(queryText, messages, draftAttachments, manualModelOverride);
+    await approvePaidTurn(estimate, async () => {
       // Build display content for user message
       const attachmentSummary = draftAttachments.length > 0
         ? `[${draftAttachments.length} file${draftAttachments.length > 1 ? 's' : ''} attached]`
@@ -3061,6 +3361,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       };
 
       // Clear inputs
+      composerSnapshot.current = { input: '', draftAttachments: [] };
       setInput('');
       const attachmentsToProcess = [...draftAttachments];
       setDraftAttachments([]);
@@ -3080,11 +3381,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const handleVerifyProviders = async () => {
     const requestUserId = user?.id;
     const resolvingFirstRun = Boolean(firstRunOutcome && !firstRunOutcome.verified);
-    const verified = await providerPlugins.verifyEnabledProviders(resolvingFirstRun ? 'openrouter' : undefined);
+    const verified = await providerPlugins.verifyEnabledProviders(resolvingFirstRun ? 'openrouter' : rejectedRoute?.provider);
     if (activeUserIdRef.current !== requestUserId) return;
     // A user-driven provider check resolves the UI's route-recovery pause;
     // the router remains authoritative if this route still cannot dispatch.
-    setRejectedRoute(null);
+    if (verified) setRejectedRoute(null);
     if (resolvingFirstRun) {
       setFirstRunOutcome(verified
         ? { message: 'Provider key verified. You are ready to chat.', verified: true }
@@ -3094,14 +3395,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
   const isStreamingRef = useRef(isStreaming);
   const manualModelOverrideRef = useRef(manualModelOverride);
-  const currentModelRef = useRef(currentModel);
   const executeTurnRef = useRef(executeTurn);
   isStreamingRef.current = isStreaming;
   manualModelOverrideRef.current = manualModelOverride;
-  currentModelRef.current = currentModel;
   executeTurnRef.current = executeTurn;
 
-  const handleRegenerate = useCallback(async (index: number, modelOverride?: RouterModel) => {
+  const regenerateModels = React.useMemo(() => {
+    if (comparisonMode || debateSelection !== 'off') return [];
+    return filterAccountRoutes(providerPlugins.routes, '', modelPreferences.hiddenModels).map(route => ({
+      id: route.id,
+      label: `${route.name} · ${PROVIDER_PLUGINS[route.provider].label} · ${routeFunding(route)}`,
+    }));
+  }, [comparisonMode, debateSelection, providerPlugins.routes, modelPreferences.hiddenModels]);
+
+  const handleRegenerate = useCallback(async (index: number, modelOverride?: string) => {
     if (isStreamingRef.current || sendLockRef.current) return;
     const snapshot = messagesRef.current;
     let userIndex = -1;
@@ -3117,14 +3424,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     if (!userMessage) return;
     const userPrompt = extractTextContent(userMessage.content);
     const attachmentsToProcess = userMessage.attachments ? [...userMessage.attachments] : [];
+    if (missingReplayFile(attachmentsToProcess)) {
+      setActionNotice({ type: 'error', message: REATTACH_MESSAGE });
+      return;
+    }
     const historyBeforeUser = snapshot.slice(0, userIndex);
     const selectedOverride = manualModelOverrideRef.current;
-    const selectedModel = currentModelRef.current;
 
     const overrideModel = modelOverride ?? selectedOverride;
-    const estimate = estimatePaidTurn(userPrompt, historyBeforeUser, attachmentsToProcess, estimateCatalogModel(overrideModel, providerPlugins.routes, selectedModel), servingRouteFor(overrideModel, providerPlugins.routes));
+    const estimate = estimatePaidTurn(userPrompt, historyBeforeUser, attachmentsToProcess, overrideModel);
     const run = executeTurnRef.current;
-    await approvePaidTurn(estimate.estimatedUsd, async () => {
+    await approvePaidTurn(estimate, async () => {
       setMessages(snapshot.slice(0, userIndex + 1));
       resetAutoScroll();
       await run({
@@ -3134,9 +3444,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         overrideModel,
         promptTokenEstimate: estimate.promptTokens,
         regenerateTargetMessageId: snapshot[index]?.id,
+        originalHistory: snapshot,
       });
     });
-  }, [approvePaidTurn, estimatePaidTurn, providerPlugins.routes, resetAutoScroll]);
+  }, [approvePaidTurn, estimatePaidTurn, resetAutoScroll]);
 
   const handleEditPrompt = useCallback(async (index: number, newPrompt: string) => {
     if (isStreamingRef.current || sendLockRef.current) return;
@@ -3145,30 +3456,35 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     if (!targetUserMessage || targetUserMessage.role !== 'user') return;
 
     const attachmentsToProcess = targetUserMessage.attachments ? [...targetUserMessage.attachments] : [];
+    if (missingReplayFile(attachmentsToProcess)) {
+      setActionNotice({ type: 'error', message: REATTACH_MESSAGE });
+      return;
+    }
     const historyBeforeUser = snapshot.slice(0, index);
     const selectedOverride = manualModelOverrideRef.current;
-    const selectedModel = currentModelRef.current;
 
     const updatedUserMessage: Message = {
       ...targetUserMessage,
+      id: `optimistic-${crypto.randomUUID()}`,
       content: newPrompt,
       timestamp: Date.now(),
     };
 
-    const estimate = estimatePaidTurn(newPrompt, historyBeforeUser, attachmentsToProcess, estimateCatalogModel(selectedOverride, providerPlugins.routes, selectedModel), servingRouteFor(selectedOverride, providerPlugins.routes));
+    const estimate = estimatePaidTurn(newPrompt, historyBeforeUser, attachmentsToProcess, selectedOverride);
     const run = executeTurnRef.current;
-    await approvePaidTurn(estimate.estimatedUsd, async () => {
+    await approvePaidTurn(estimate, async () => {
       setMessages([...historyBeforeUser, updatedUserMessage]);
       resetAutoScroll();
       await run({
         queryText: newPrompt,
+        originalHistory: snapshot,
         attachmentsToProcess,
         historyMessages: historyBeforeUser,
         overrideModel: selectedOverride,
         promptTokenEstimate: estimate.promptTokens,
       });
     });
-  }, [approvePaidTurn, estimatePaidTurn, providerPlugins.routes, resetAutoScroll]);
+  }, [approvePaidTurn, estimatePaidTurn, resetAutoScroll]);
 
   const handleFeedback = useCallback((index: number, type: 'up' | 'down') => {
     setMessages((prev) => {
@@ -3294,8 +3610,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       if (e.defaultPrevented) return;
       if (showUserMenu && e.key === 'Escape') {
         e.preventDefault();
-        setShowUserMenu(false);
-        userMenuRef.current?.querySelector<HTMLButtonElement>('.user-button')?.focus();
+        dismissAccountMenu();
         return;
       }
       if (showUserMenu && (e.ctrlKey || e.metaKey || e.key === '?')) setShowUserMenu(false);
@@ -3383,7 +3698,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     return () => {
       window.removeEventListener('keydown', handleGlobalShortcuts);
     };
-  }, [showUserMenu, isShortcutsOpen, isStreaming, isGlobalSearchOpen, routingPanelOpen, sidebarOpen, pinned, closeFloating, handleSidebarToggle]);
+  }, [showUserMenu, dismissAccountMenu, isShortcutsOpen, isStreaming, isGlobalSearchOpen, routingPanelOpen, sidebarOpen, pinned, closeFloating, handleSidebarToggle]);
 
   const handleCloseShortcuts = useCallback(() => {
     setIsShortcutsOpen(false);
@@ -3456,28 +3771,52 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
   const modelConfig = getCatalogEntry(currentModel);
   const selectedServingRoute = providerPlugins.routes.find((route) => route.id === manualModelOverride);
   const lastAnswer = routingPanelOpen ? messages.slice().reverse().find(message => message.role === 'assistant') : undefined;
-  const routingDraftText = routingPanelOpen ? [
-    ...messages.map((message) => `${message.role}: ${extractTextContent(message.content)}`),
-    `user: ${input.trim() || (draftAttachments.length ? 'Analyze the attached files.' : '')}`,
-  ].filter(Boolean).join('\n') : '';
   const routingImageCount = draftAttachments.filter((file) => file.isImage).length;
-  const routingDraftEstimate = routingPanelOpen && (input.trim() || draftAttachments.length > 0)
-    ? comparisonMode
-      ? (() => {
-          const estimateA = estimateIdentifierCost(comparisonModelA, routingDraftText, routingImageCount, providerPlugins.routes);
-          const estimateB = estimateIdentifierCost(comparisonModelB, routingDraftText, routingImageCount, providerPlugins.routes);
-          return { hasUnknownRate: estimateA.hasUnknownRate || estimateB.hasUnknownRate, estimatedUsd: estimateA.estimatedUsd + estimateB.estimatedUsd, combined: true };
-        })()
-      : { ...estimateIdentifierCost(manualModelOverride, routingDraftText, routingImageCount, providerPlugins.routes), combined: false }
+  const compatibleRoutes = routingImageCount
+    ? providerPlugins.routes.filter((route) => route.supportsImages)
+    : providerPlugins.routes;
+  const comparisonChoices = comparisonMode && routingPanelOpen
+    ? filterAccountRoutes(compatibleRoutes, '', modelPreferences.hiddenModels)
+    : [];
+  const routingDraftEstimate = (routingPanelOpen || comparisonMode) && (input.trim() || draftAttachments.length > 0)
+    ? estimatePaidTurn(draftQuery(input, draftAttachments), messages, draftAttachments, manualModelOverride)
     : null;
+  const routeStatus = isStreaming ? 'Request in progress'
+    : providerPlugins.loading ? 'Checking provider setup'
+    : providerPlugins.error ? 'Provider status unavailable'
+    : blockedProvider ? providerIssueTitle(blockedProvider)
+    : !providerPlugins.isConfigured ? 'Connect a provider'
+    : autoPaused ? 'Auto Router paused'
+    : routeRecoveryApplies ? 'This route needs verification'
+    : providerVerificationRequiresAction
+      ? providerPlugins.verificationStatus === 'invalid' ? 'Saved key rejected'
+      : providerPlugins.verificationStatus === 'unavailable' ? 'Verification unavailable' : 'Verification required'
+    : providerChecksNeedAttention ? 'A provider key needs attention'
+    : !providerVerified ? 'Key saved · not checked this session'
+    : 'Provider verified · route ready';
   const routingCostLabel = routingDraftEstimate
     ? routingDraftEstimate.hasUnknownRate
       ? 'Estimate unavailable for selected model pricing'
-      : `${!manualModelOverride && !routingDraftEstimate.combined ? 'From' : 'About'} $${routingDraftEstimate.estimatedUsd.toFixed(4)}${routingDraftEstimate.combined ? ' combined for both models' : ' before sending'}`
+      : routingDraftEstimate.minimumUsd !== routingDraftEstimate.estimatedUsd
+        ? `${formatUsd(routingDraftEstimate.minimumUsd)}–${formatUsd(routingDraftEstimate.estimatedUsd)} before sending, depending on the route`
+        : `About ${formatUsd(routingDraftEstimate.estimatedUsd)}${comparisonMode ? ' combined for both models' : ' before sending'}`
     : finalMessageCost !== null
-      ? `$${finalMessageCost.toFixed(4)} for the last completed response`
+      ? `${formatUsd(finalMessageCost)} for the last completed response`
       : 'Shown after you add a draft or attachment.';
-  const composerValidationView = getComposerSendValidationView(sendValidationError);
+  const canRecheck = sendValidationError === BUDGET_RETRY_MESSAGE || sendValidationError === ROUTE_RETRY_MESSAGE;
+  const workflowCostNotice = [
+    comparisonMode
+      ? `Compare sends two requests. ${routingDraftEstimate && !routingDraftEstimate.hasUnknownRate
+        ? `About ${formatUsd(routingDraftEstimate.estimatedUsd)} combined.`
+        : 'Each model can incur a separate charge.'}`
+      : debateSelection !== 'off' ? 'Debate can make multiple paid requests. Each stage counts toward your spend cap.' : '',
+    webSearchEnabled ? 'Web search may use your Brave quota.' : '',
+    !comparisonMode && debateSelection === 'off' && wantsMemoryTools(input)
+      ? 'If memory is enabled, recall may use up to three model calls within the per-turn limit.' : '',
+  ].filter(Boolean).join(' ');
+  const composerValidationView = getComposerSendValidationView(workspaceUnavailable
+    ? 'Workspace instructions are unavailable. Retry, or choose All workspaces and start a new chat.'
+    : sendValidationError);
   // Why the composer cannot send right now, surfaced on the send control itself
   // so its disabled state is self-explanatory and never looks actionable.
   const sendBlockedReason = isStreaming
@@ -3486,11 +3825,13 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       ? 'pending'
       : conversationLoading
       ? 'history'
+      : readingFiles
+      ? 'files'
       : hasPendingVideoUploads
       ? 'video'
       : providerPlugins.loading
       ? 'provider-checking'
-      : sendValidationError || conversationLoadError
+      : workspaceUnavailable || (sendValidationError && !canRecheck) || conversationLoadError
         ? 'invalid'
         : !providerCanAttemptRouterSend
           ? 'invalid'
@@ -3503,26 +3844,15 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
     setRoutingPanelOpen(true);
   };
 
-  const currentConversationForExport: ExportableConversation | null = selectedConversationId
+  const exportSummary = isExportModalOpen ? conversations.find(c => c.id === selectedConversationId) : undefined;
+  const currentConversationForExport: ExportableConversation | null = isExportModalOpen &&
+    selectedConversationId && !conversationLoading && !conversationLoadError
     ? {
         id: selectedConversationId,
-        title: conversations.find((c) => c.id === selectedConversationId)?.title || 'Current Conversation',
-        projectId: activeProjectId,
-        projectName: projects.find((p) => p.id === activeProjectId)?.name,
-        messages: messages.map((m) => ({
-          role: m.role,
-          content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
-          model: m.model,
-          cost: typeof m.cost === 'number' ? m.cost : undefined,
-          costStatus: typeof m.cost === 'object' && m.cost && 'status' in m.cost ? String((m.cost as any).status) : undefined,
-          attachments: m.attachments?.map((a) => ({
-            name: a.name,
-            kind: a.kind,
-            size: a.size || a.sizeBytes,
-            pageCount: a.pageCount,
-            sheetCount: a.sheetCount,
-          })),
-        })),
+        title: exportSummary?.title || 'Current Conversation',
+        projectId: exportSummary?.projectId,
+        projectName: projects.find(p => p.id === exportSummary?.projectId)?.name,
+        messages: exportDisplayedMessages(messages),
       }
     : null;
 
@@ -3553,7 +3883,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                 <path d="M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-9M10 14l1-4 8-8 3 3-8 8z"/>
               </svg>
             </button>
-            <span className="px-title">{conversations.find(item => item.id === selectedConversationId)?.title || 'Prismatix'}</span>
+            <h1 className="px-title">{conversations.find(item => item.id === selectedConversationId)?.title || 'Prismatix'}</h1>
           </div>
           <div className='header-actions'>
           {showCostEstimator && !showProviderSettings && (
@@ -3591,14 +3921,6 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               <path d='M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-6 0v6' />
             </svg>
           </button>
-          {catalogSkewed && (
-            <span
-              className='catalog-skew-hint'
-              title={`Server model catalog (${getServerTariffVersion()}) differs from this client's (${CLIENT_TARIFF_VERSION}); prices and availability may not match.`}
-            >
-              catalog may be outdated
-            </span>
-          )}
           <div className='header-utility-bar header-utility-bar-leading'>
           {contextStatus && (
             <details className='context-disclosure'>
@@ -3626,13 +3948,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
 
             <div className='header-utility-bar header-utility-bar-trailing'>
             {/* User Menu */}
-            <div className='user-menu-container' ref={userMenuRef}>
+            <div className='user-menu-container' ref={userMenuRef}
+              onBlur={event => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setShowUserMenu(false);
+              }}>
               <button
                 type='button'
                 onClick={() => setShowUserMenu(!showUserMenu)}
                 className='user-button'
                 aria-label='Account menu'
                 aria-expanded={showUserMenu}
+                aria-controls={showUserMenu ? 'account-actions' : undefined}
                 title={user?.email || 'User menu'}
               >
                 <span className='user-avatar'>
@@ -3641,7 +3967,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               </button>
 
               {showUserMenu && (
-                <div className='user-dropdown'>
+                <div className='user-dropdown' id='account-actions'>
                   <div className='user-info'>
                     <span className='user-name'>{getUserDisplay()}</span>
                     <span className='user-email'>{user?.email}</span>
@@ -3661,8 +3987,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                     type='button'
                     className='dropdown-item'
                     onClick={() => {
-                      setShowProviderSettings(true);
-                      setShowUserMenu(false);
+                      dismissAccountMenu();
+                      setShowProviderSettings('general');
                     }}
                   >
                     <svg
@@ -3679,10 +4005,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                     </svg>
                     Provider plug-ins
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => { setShowUserMenu(false); setShowMemorySettings(true); }}>
+                  <button type="button" className="dropdown-item" onClick={() => { dismissAccountMenu(); setShowMemorySettings(true); }}>
                     Memory{lastRecall?.conversationId === selectedConversationId && lastRecall ? ' · ' + lastRecall.hits + ' recalled' : ''}
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => { setShowUserMenu(false); setIsShortcutsOpen(true); }}>Keyboard shortcuts</button>
+                  <button type="button" className="dropdown-item" onClick={() => { dismissAccountMenu(); setIsShortcutsOpen(true); }}>Keyboard shortcuts</button>
                   {onToggleTheme && (
                     <button type='button' className='dropdown-item' aria-pressed={theme === 'dark'} onClick={onToggleTheme}>
                       Dark theme
@@ -3708,12 +4034,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             </div>
             </div>
 
-            {showMemorySettings && <MemorySettings onClose={() => setShowMemorySettings(false)} onOpenConversation={handleSelectConversation} />}
+            {showMemorySettings && <MemorySettings key={`memory:${user?.id}`} onClose={() => setShowMemorySettings(false)} onOpenConversation={handleSelectConversation} />}
             {showProviderSettings && (
               <ProviderSettings
+                key={`providers:${user?.id}`}
+                initialProviderId={showProviderSettings === 'repair' ? rejectedRoute?.provider ?? blockedProvider?.id : undefined}
                 plugins={providerPlugins}
                 preferences={modelPreferences}
-                onClose={() => setShowProviderSettings(false)}
+                onClose={() => setShowProviderSettings(null)}
               />
             )}
           </div>
@@ -3736,7 +4064,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           isLoadingMore={isLoadingMoreConversations}
           loadMoreError={loadMoreConversationsError}
           loadError={conversationsError}
-          onRetry={() => void refreshConversations(activeProjectId)}
+          onRetry={() => void refreshConversations()}
           onLoadMore={() => void handleLoadMoreConversations()}
           onOpenSearch={(query = '') => {
             setGlobalQuery(query);
@@ -3744,15 +4072,22 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             closeFloating();
           }}
           onClose={pinned ? closeHistory : closeFloating}
-          onRename={(id, title) => void handleRenameConversation(id, title)}
+          onRename={handleRenameConversation}
           onSelect={handleSelectConversation}
           onNewChat={handleNewChat}
-          onDelete={(id) => void handleDeleteConversation(id)}
+          onDelete={handleDeleteConversation}
           projects={projects}
-          activeProjectId={activeProjectId}
+          activeProjectId={historyProjectId}
+          workspaceError={workspaceError}
+          onRetryProjects={() => void refreshProjects()}
+          onEditProject={(project) => {
+            setEditingProject(project);
+            setIsProjectModalOpen(true);
+            closeFloating();
+          }}
           onSelectProject={(projId) => {
             userInteractedPrefsRef.current.defaultProjectId = true;
-            setActiveProjectId(projId);
+            setHistoryProjectId(projId);
           }}
           onOpenNewProject={() => {
             setEditingProject(null);
@@ -3775,7 +4110,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           onSetConversationTags={handleSetConversationTags}
         />
       {chatHeader}
-      <div className={`chat-container ${messages.length === 0 ? 'is-empty' : ''} ${messages.length === 0 && !providerCanAttemptRouterSend ? 'provider-setup-blocked' : ''}`}>
+      <div className={`chat-container ${messages.length === 0 ? 'is-empty' : ''} ${providerSetupBlocked ? 'provider-setup-blocked' : ''}`}>
       <ChatBackdrop />
       {/* Header */}
 
@@ -3815,6 +4150,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       {/* Messages Area */}
       <main
         className='chat-messages'
+        data-long-history={messages.length >= 180 || undefined}
         ref={(el) => {
           chatMessagesRef.current = el;
         }}
@@ -3885,26 +4221,26 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                 ))}
               </div>
               {providerPlugins.loading ? (
-                <div className='provider-setup-state' role='status'>Checking provider setup…</div>
+                <div className='provider-setup-state checking-provider' role='status'>Checking provider setup…</div>
               ) : providerPlugins.error ? (
                 <div className='provider-setup-state error' role='alert'>
                   <strong>Could not check provider setup.</strong>
                   <span>Provider settings could not be loaded. Your draft remains available.</span>
                   <button type='button' onClick={() => void providerPlugins.refresh()}>Retry provider check</button>
-                  <button type='button' onClick={() => setShowProviderSettings(true)}>Open Provider Settings</button>
+                  <button type='button' onClick={() => setShowProviderSettings('repair')}>Open Provider Settings</button>
                 </div>
               ) : providerVerificationRequiresAction && !failedTurnDraft ? (
                 <div className={`provider-setup-state ${routeRecoveryApplies || providerPlugins.verificationStatus === 'invalid' || providerPlugins.verificationStatus === 'unavailable' ? 'error' : ''}`} role={providerVerificationRequiresAction ? 'alert' : 'status'}>
                   <strong>{routeRecoveryApplies ? 'This route needs attention' : providerPlugins.verificationLoading ? 'Checking provider key' : providerPlugins.verificationStatus === 'invalid' ? 'Provider key needs attention' : providerPlugins.verificationStatus === 'unavailable' ? 'Could not verify provider key' : 'Verify your saved provider key'}</strong>
                   <span>{routeRecoveryApplies ? 'The router rejected a previous request for this route. Verify or update its provider before retrying; other routes remain subject to router authorization.' : providerPlugins.verificationLoading ? 'A provider check is in progress. Sending is paused until it completes.' : providerPlugins.verificationStatus === 'invalid' || providerPlugins.providers.some((provider) => provider.status === 'invalid_revoked') ? 'A provider rejected this saved key. Update it in Provider Settings, then verify again.' : providerPlugins.verificationStatus === 'unavailable' || providerPlugins.providers.some((provider) => provider.status === 'unavailable') ? 'Verification was unavailable. Your draft is preserved; retry the check when the provider is reachable.' : 'A recent first-run check could not confirm this key. Verify or update it before sending.'}</span>
                   <button type='button' disabled={providerPlugins.verificationLoading} onClick={() => void handleVerifyProviders()}>{providerPlugins.verificationLoading ? 'Verifying…' : 'Verify provider keys'}</button>
-                  <button type='button' onClick={() => setShowProviderSettings(true)}>Open Provider Settings</button>
+                  <button type='button' onClick={() => setShowProviderSettings('repair')}>Open Provider Settings</button>
                 </div>
               ) : !providerPlugins.isConfigured ? (
                 <FirstRunSetupCard
                   key={user?.id ?? 'anonymous'}
                   plugins={providerPlugins}
-                  onOpenSettings={() => setShowProviderSettings(true)}
+                  onOpenSettings={() => setShowProviderSettings('repair')}
                   onSaved={(message, verified) => {
                     setFirstRunOutcome({ message, verified });
                     if (verified) inputRef.current?.focus({ preventScroll: true });
@@ -3913,7 +4249,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
               ) : (
                 <>
                   {!providerVerified && (
-                    <p className='arctic-provider-unknown-status' role='status'>{providerChecksNeedAttention ? 'One or more saved provider checks need attention. The router evaluates each route when you send.' : 'Key verification pending'}</p>
+                    <p className='arctic-provider-unknown-status' role='status'>{providerChecksNeedAttention ? 'One or more saved provider checks need attention. The router evaluates each route when you send.' : 'Key saved · not checked this session'}</p>
                   )}
                   <img className='arctic-hero-mark' src='/prismatix-arctic-mark.svg' alt='' />
                   <h2 className="empty-state-hero-title">What can I help you with?</h2>
@@ -4003,6 +4339,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                     onToggleMetadata={handleToggleMetadata}
                     registerRef={registerMessageRef}
                     onRegenerate={handleRegenerate}
+                    regenerateModels={regenerateModels}
                     onEditPrompt={handleEditPrompt}
                     onFeedback={handleFeedback}
                     onBranch={handleBranch}
@@ -4029,6 +4366,18 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                 detailsButtonRef={costEstimatorDetailsButtonRef}
                 compactViewportHeight={compactCostReveal?.viewportHeight ?? null}
               />
+              {projectSave && projectSave.conversationId === selectedConversationId && (
+                <section className='response-recovery' aria-label='Project save'>
+                  <p role='alert'>Could not confirm this chat’s project. The project still applies here. Check All workspaces if the chat is missing after reload.</p>
+                  <button
+                    type='button'
+                    disabled={projectSave.retrying}
+                    onClick={() => void saveProjectMembership(projectSave.conversationId, projectSave.projectId, true)}
+                  >
+                    {projectSave.retrying ? 'Saving project…' : 'Retry project save'}
+                  </button>
+                </section>
+              )}
               <div ref={messagesEndRef} />
             </div>
           )}
@@ -4056,6 +4405,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             <span className='draft-recovery-icon' aria-hidden='true'>⚠️</span>
             <span>{failedTurnDraft.restoredFromStorage ? 'Draft recovered. Check your chat history before sending again.' : `Send failed: ${failedTurnDraft.error || 'The request could not be completed.'}`} Draft text can survive a refresh in this tab when browser storage is available. Reattach files after refreshing.</span>
           </div>
+          {failedTurnDraft.historyChange
+            ? <span>Your original messages were kept. Restore the draft to send a new message.</span>
+            : retrySettingsChanged
+              ? <span>Settings changed. Review the workflow and cost before sending this draft again.</span>
+              : !failedTurnDraft.restoredFromStorage && <span>Retrying may incur a new charge. Check your history first.</span>}
           <div className='draft-recovery-actions'>
             <button
               type='button'
@@ -4072,7 +4426,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             >
               Copy draft
             </button>
-            {!failedTurnDraft.restoredFromStorage && failedTurnDraft.conversationId === selectedConversationId && <button
+            {!failedTurnDraft.restoredFromStorage && !failedTurnDraft.historyChange && !retrySettingsChanged &&
+                failedTurnDraft.conversationId === selectedConversationId && <button
               type='button'
               className='draft-recovery-retry-btn'
               onClick={() => void handleRetryTurn()}
@@ -4099,6 +4454,16 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         </div>
       )}
 
+      {catalogSkewed && (
+        <div
+          role='status'
+          className='catalog-skew-hint'
+          title={`Server catalog ${getServerTariffVersion()} differs from this client's ${CLIENT_TARIFF_VERSION}.`}
+        >
+          Model catalog may be outdated. Check provider prices before sending.
+        </div>
+      )}
+
       {/* Saved chats need the same provider readiness and recovery controls as New Chat. */}
       {messages.length > 0 && providerPlugins.loading && (
         <div className='provider-readiness-banner' role='status'>Checking provider setup…</div>
@@ -4107,25 +4472,35 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         <div className='provider-readiness-banner' role='alert'>
           <span>Could not check provider setup. Sending is paused and your draft is preserved.</span>
           <button type='button' onClick={() => void providerPlugins.refresh()}>Retry check</button>
-          <button type='button' onClick={() => setShowProviderSettings(true)}>Provider Settings</button>
+          <button type='button' onClick={() => setShowProviderSettings('repair')}>Provider Settings</button>
+        </div>
+      )}
+      {autoPaused && !providerPlugins.loading && !providerPlugins.error && (
+        <div className='provider-readiness-banner' role='alert'>
+          <span>{providerPlugins.autoPauseReason === 'storage'
+            ? 'Auto Router is paused because browser storage is unavailable. Choose a model or review providers to resume for this session.'
+            : 'Auto Router is paused. Review your default provider or choose a model to control which account pays.'}</span>
+          <button type='button' onClick={() => setShowProviderSettings('general')}>Review providers</button>
         </div>
       )}
       {messages.length > 0 && !providerPlugins.loading && !providerPlugins.error && !providerPlugins.isConfigured && (
         <div className='provider-readiness-banner' role='alert'>
-          <span>Connect or enable a provider to send. Your draft is preserved.</span>
-          <button type='button' onClick={() => setShowProviderSettings(true)}>Connect a provider</button>
+          <span>{blockedProviderMessage ?? 'Connect or enable a provider to send.'} Your draft is preserved.</span>
+          <button type='button' onClick={() => setShowProviderSettings('repair')}>{blockedProvider ? 'Open Provider Settings' : 'Connect a provider'}</button>
         </div>
       )}
       {messages.length > 0 && !providerPlugins.loading && !providerPlugins.error && providerPlugins.isConfigured && !providerVerified && (
-        <div className='provider-readiness-banner' role={providerVerificationRequiresAction ? 'alert' : 'status'}>
-          <span>{routeRecoveryApplies ? 'The router recently rejected this route. Verify or update its provider before retrying it.' : providerVerificationRequiresAction ? providerPlugins.verificationLoading ? 'Provider verification is in progress. Sending is paused.' : 'A recent first-run check could not confirm this key. Verify or update it before sending.' : providerChecksNeedAttention ? 'One or more provider keys need attention. The router evaluates each route when you send.' : 'Key verification pending'}</span>
+        <div className='provider-readiness-banner' role={providerVerificationRequiresAction ? 'alert' : 'status'}
+          aria-live={providerVerificationRequiresAction || providerChecksNeedAttention ? undefined : 'off'}>
+          <span>{routeRecoveryApplies ? 'The router recently rejected this route. Verify or update its provider before retrying it.' : providerVerificationRequiresAction ? providerPlugins.verificationLoading ? 'Provider verification is in progress. Sending is paused.' : 'A recent first-run check could not confirm this key. Verify or update it before sending.' : providerChecksNeedAttention ? 'One or more provider keys need attention. The router evaluates each route when you send.' : 'Key saved · not checked this session'}</span>
           {providerVerificationRequiresAction && <button type='button' disabled={providerPlugins.verificationLoading} onClick={() => void handleVerifyProviders()}>{providerPlugins.verificationLoading ? 'Verifying…' : 'Verify provider keys'}</button>}
-          <button type='button' onClick={() => setShowProviderSettings(true)}>Provider Settings</button>
+          <button type='button' onClick={() => setShowProviderSettings('repair')}>Provider Settings</button>
         </div>
       )}
 
       {/* Input Area */}
       <ChatInputComposer
+        workflowCostNotice={workflowCostNotice}
         comparisonMode={comparisonMode}
         webSearchEnabled={webSearchEnabled}
         onToggleWebSearch={() => updateRoutingPreferences({ webSearchEnabled: !webSearchEnabled })}
@@ -4149,30 +4524,35 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         onFileSelect={handleFileSelect}
         onMultipleFiles={handleMultipleFiles}
         onFilePickerReady={registerFilePicker}
+        fileScopeKey={JSON.stringify([user?.id, selectedConversationId])}
+        onFileProcessingChange={setReadingFiles}
+        onFileNotice={onFileNotice}
         manualModelOverride={manualModelOverride}
         currentModel={currentModel}
         debateSelection={debateSelection}
         enabledProviders={enabledProviders}
-        routes={providerPlugins.routes}
+        routes={compatibleRoutes}
         preferences={modelPreferences}
         geminiFlashThinkingLevel={geminiFlashThinkingLevel}
         onModelSelect={handleModelSelect}
         onClearOverride={clearModelOverride}
         onGeminiThinkingChange={setGeminiFlashThinkingLevel}
-        onOpenProviderSettings={() => setShowProviderSettings(true)}
+        onOpenProviderSettings={() => setShowProviderSettings('repair')}
         openRoutingDebateMenu={openRoutingDebateMenu}
         showPromptStarters={messages.length === 0}
         promptStarters={PROMPT_STARTERS}
         onSelectPromptStarter={(prompt) => {
-          setInput(prompt);
+          setInput(current => current.trim() ? `${current}\n\n${prompt}` : prompt);
           inputRef.current?.focus();
         }}
         streamOutcome={streamOutcome}
         contextExcludedCount={contextExcludedCount}
         duplicateNotice={duplicateNotice}
         composerValidationView={composerValidationView}
-        providerSetupBlocked={messages.length === 0 && !providerCanAttemptRouterSend}
+        onRetryWorkspace={workspaceUnavailable ? () => void refreshProjects() : undefined}
+        providerSetupBlocked={providerSetupBlocked}
         providerSetupChecking={providerPlugins.loading}
+        providerSetupIssue={blockedProvider && (hasRejectedKey(blockedProvider) || blockedProvider.userEnabled) ? blockedProviderMessage : undefined}
         providerSetupNeedsEnable={!providerPlugins.isConfigured && providerPlugins.providers.some((provider) => provider.hasKey && !(provider.userEnabled ?? provider.enabled))}
         providerSetupVerifyAvailable={messages.length === 0 && Boolean(failedTurnDraft) && providerPlugins.isConfigured && !providerPlugins.loading && !providerPlugins.error && !providerVerified}
         onVerifyProviderKeys={() => void handleVerifyProviders()}
@@ -4199,6 +4579,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       />
 
       <GlobalSearchModal
+        key={`search:${user?.id}`}
         client={supabase}
         isOpen={isGlobalSearchOpen}
         initialQuery={globalQuery}
@@ -4207,6 +4588,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
       />
 
       <ProjectModal
+        key={`project:${user?.id}`}
+        userId={user?.id}
         client={supabase}
         isOpen={isProjectModalOpen}
         initialProject={editingProject}
@@ -4215,6 +4598,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           setEditingProject(null);
         }}
         onSaved={(saved) => {
+          projectRequest.current++;
+          setWorkspaceError(false);
           setProjects((prev) => {
             const idx = prev.findIndex((p) => p.id === saved.id);
             if (idx >= 0) {
@@ -4224,28 +4609,29 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             }
             return [saved, ...prev];
           });
-          setActiveProjectId(saved.id);
+          setHistoryProjectId(saved.id);
           userInteractedPrefsRef.current.defaultProjectId = true;
         }}
       />
 
-      <ExportModal
-        isOpen={isExportModalOpen}
+      {isExportModalOpen && <ExportModal
         onClose={() => setIsExportModalOpen(false)}
         currentConversation={currentConversationForExport}
+        hasEarlierMessages={hasEarlierMessages}
         onFetchAllConversations={handleFetchAllConversations}
-      />
+      />}
 
-      <ImportModal
-        isOpen={isImportModalOpen}
+      {isImportModalOpen && <ImportModal
+        accountId={user?.id}
         onClose={() => setIsImportModalOpen(false)}
         onImportComplete={() => {
           void refreshConversations();
         }}
-      />
+      />}
 
       <PromptLibraryModal
         isOpen={isPromptLibraryOpen}
+        ownerId={user?.id}
         onClose={() => setIsPromptLibraryOpen(false)}
         activeProjectId={activeProjectId}
         onSelectPrompt={handleInsertPromptTemplate}
@@ -4264,7 +4650,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         isOpen={isDocComparisonModalOpen}
         onClose={() => setIsDocComparisonModalOpen(false)}
         onInsertPrompt={(prompt) => {
-          setInput(prompt);
+          setInput(current => current.trim() ? `${current}\n\n${prompt}` : prompt);
           inputRef.current?.focus();
         }}
       />
@@ -4277,7 +4663,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
         conversationId={selectedConversationIdRef.current || undefined}
         client={supabase}
         providerPlugins={providerPlugins}
-        onOpenProviderSettings={() => setShowProviderSettings(true)}
+        onOpenProviderSettings={() => setShowProviderSettings('repair')}
       />
 
       <ArtifactViewerModal
@@ -4325,9 +4711,9 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
           <h2>Routing details</h2>
           <button type='button' className='arctic-routing-close' onClick={() => { setRoutingPanelOpen(false); routingToggleRef.current?.focus(); }} aria-label='Close routing details'>×</button>
         </div>
-        <div className={`arctic-route-status ${isStreaming ? 'running' : providerPlugins.loading || providerPlugins.verificationLoading ? 'checking' : providerPlugins.error || !providerPlugins.isConfigured || providerVerificationRequiresAction || !providerVerified ? 'setup' : 'ready'}`} role='status'>
-          <span className='arctic-status-icon' aria-hidden='true'>{isStreaming ? '◌' : providerPlugins.loading || providerPlugins.verificationLoading ? '…' : providerPlugins.error || !providerPlugins.isConfigured || providerVerificationRequiresAction || !providerVerified ? '!' : '✓'}</span>
-          <span><small>Route status</small><strong>{isStreaming ? 'Request in progress' : providerPlugins.loading ? 'Checking provider setup' : providerPlugins.error ? 'Provider status unavailable' : !providerPlugins.isConfigured ? providerPlugins.verificationStatus === 'invalid' || providerPlugins.providers.some((provider) => provider.status === 'invalid_revoked') ? 'Saved key rejected' : 'Connect a provider' : routeRecoveryApplies ? 'This route needs verification' : providerVerificationRequiresAction ? providerPlugins.verificationStatus === 'invalid' || providerPlugins.providers.some((provider) => provider.status === 'invalid_revoked') ? 'Saved key rejected' : providerPlugins.verificationStatus === 'unavailable' || providerPlugins.providers.some((provider) => provider.status === 'unavailable') ? 'Verification unavailable' : 'Verification required' : providerChecksNeedAttention ? 'A provider key needs attention' : !providerVerified ? 'Key saved · not checked this session' : 'Provider verified · route ready'}</strong></span>
+        <div className={`arctic-route-status ${isStreaming ? 'running' : providerPlugins.loading || providerPlugins.verificationLoading ? 'checking' : providerPlugins.error || !providerPlugins.isConfigured || providerVerificationRequiresAction || autoPaused || !providerVerified ? 'setup' : 'ready'}`} role='status'>
+          <span className='arctic-status-icon' aria-hidden='true'>{isStreaming ? '◌' : providerPlugins.loading || providerPlugins.verificationLoading ? '…' : providerPlugins.error || !providerPlugins.isConfigured || providerVerificationRequiresAction || autoPaused || !providerVerified ? '!' : '✓'}</span>
+          <span><small>Route status</small><strong>{routeStatus}</strong></span>
         </div>
         <section className='arctic-route-field'>
           <h3>Selected model</h3>
@@ -4359,11 +4745,17 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
                       : providerChecksNeedAttention
                         ? 'Some saved provider checks need attention. The router determines which provider can handle each request.'
                         : 'The saved key has not been checked this session. The router authorizes each request.'
-                  : 'Connect an AI provider before sending a request.'}</p>
+                  : blockedProviderMessage ?? 'Connect an AI provider before sending a request.'}</p>
         </section>
         <section className='arctic-route-field'>
           <h3>{!routingDraftEstimate && finalMessageCost !== null ? 'Last response cost' : 'Estimated cost'}</h3>
           <p>{routingCostLabel}</p>
+          {routingDraftEstimate && <small>Projection for the draft, recent messages and files. Final cost depends on usage, added context and provider billing.</small>}
+          {workspaceMode === 'compare' && comparisonChoices.filter(route => route.id === comparisonModelA || route.id === comparisonModelB)
+            .map(route => <small key={route.id}>{route.name} · {routeFunding(route)}</small>)}
+          {workspaceMode === 'chat' && !selectedServingRoute && providerPlugins.routes.length > 0 &&
+            <small>Auto can use {Array.from(new Set(providerPlugins.routes.map(route => `${PROVIDER_PLUGINS[route.provider].label} (${routeFunding(route)})`))).join(', ')}.</small>}
+          {selectedServingRoute && workspaceMode === 'chat' && <small>{routeFunding(selectedServingRoute)}</small>}
           {workspaceMode === 'debate' && <small>Debate may use multiple calls. The draft estimate does not include every round.</small>}
         </section>
         <label className="px-mode">Workflow
@@ -4377,16 +4769,16 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             <label htmlFor='arctic-model-a'>Model A</label>
             <select id='arctic-model-a' value={comparisonModelA} onChange={(event) => setComparisonModelA(event.target.value)}>
               <option value='' disabled>Choose a route</option>
-              {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
+              {comparisonChoices.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
             </select>
             <label htmlFor='arctic-model-b'>Model B</label>
             <select id='arctic-model-b' value={comparisonModelB} onChange={(event) => setComparisonModelB(event.target.value)}>
               <option value='' disabled>Choose a route</option>
-              {providerPlugins.routes.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
+              {comparisonChoices.map((route) => <option key={route.id} value={route.id}>{route.name} ({route.id})</option>)}
             </select>
           </div>}
           {!comparisonMode && <button type='button' onClick={() => { setRoutingPanelOpen(false); document.querySelector<HTMLButtonElement>('.composer-model-pill')?.click(); }}>Choose a model</button>}
-          <button type='button' onClick={() => { setShowProviderSettings(true); setRoutingPanelOpen(false); }}>Provider settings</button>
+          <button type='button' onClick={() => { setShowProviderSettings('repair'); setRoutingPanelOpen(false); }}>Provider settings</button>
           <button type='button' onClick={() => { setShowMemorySettings(true); setRoutingPanelOpen(false); }}>Memory settings</button>
           <button type='button' onClick={() => { setIsShortcutsOpen(true); setRoutingPanelOpen(false); }}>Keyboard shortcuts</button>
           {canInstallPwa && <button type='button' onClick={() => { setRoutingPanelOpen(false); void handleInstallPwa(); }}>Install Prismatix</button>}
@@ -4410,6 +4802,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({ user, onSignOut, t
             onChange={(event) => updateRoutingPreferences({ maxSpendCap: event.target.value === 'none' ? null : Number(event.target.value) })}
           >
             <option value='none'>No cap</option>
+            <option value='0.00'>$0.00 (pause sends)</option>
+            {maxSpendCap !== null && !presetCaps.includes(maxSpendCap) && (
+              <option value={String(maxSpendCap)}>${maxSpendCap}</option>
+            )}
             <option value='0.01'>$0.01</option>
             <option value='0.05'>$0.05</option>
             <option value='0.10'>$0.10</option>

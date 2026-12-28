@@ -38,19 +38,22 @@ export interface ConversationSidebarProps {
   onRetry?: () => void;
   onOpenSearch?: (query: string) => void;
   onClose?: () => void;
-  onRename?: (conversationId: string, title: string) => void;
+  onRename?: (conversationId: string, title: string) => void | Promise<boolean>;
   onSelect: (conversationId: string) => void;
   onNewChat: () => void;
-  onDelete: (conversationId: string) => void;
+  onDelete: (conversationId: string) => void | Promise<boolean>;
   projects?: Project[];
   activeProjectId?: string | null;
   onSelectProject?: (projectId: string | null) => void;
   onOpenNewProject?: () => void;
+  onEditProject?: (project: Project) => void;
+  workspaceError?: boolean;
+  onRetryProjects?: () => void;
   onOpenExport?: () => void;
   onOpenImport?: () => void;
   onOpenPromptLibrary?: () => void;
-  onArchiveConversation?: (conversationId: string, archived: boolean) => void;
-  onSetConversationTags?: (conversationId: string, tags: string[]) => void;
+  onArchiveConversation?: (conversationId: string, archived: boolean) => Promise<boolean>;
+  onSetConversationTags?: (conversationId: string, tags: string[]) => Promise<boolean>;
   onBulkArchive?: (conversationIds: string[], archived: boolean) => void;
 }
 
@@ -84,6 +87,9 @@ function ChatHistory({
   activeProjectId = null,
   onSelectProject,
   onOpenNewProject,
+  onEditProject,
+  workspaceError,
+  onRetryProjects,
   onOpenExport,
   onOpenImport,
   onOpenPromptLibrary,
@@ -92,6 +98,7 @@ function ChatHistory({
   onBulkArchive: _onBulkArchive,
 }: ConversationSidebarProps) {
   const [query, setQuery] = useState('');
+  const selectedProject = projects.find(project => project.id === activeProjectId);
   const [statusFilter, setStatusFilter] = useState<'active' | 'archived' | 'all'>('active');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [menuId, setMenuId] = useState<string | null>(null);
@@ -99,6 +106,9 @@ function ChatHistory({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTagsId, setEditingTagsId] = useState<string | null>(null);
   const [tagInputText, setTagInputText] = useState('');
+  const [writing, setWriting] = useState<string | null>(null);
+  const [writeError, setWriteError] = useState<{ id: string; message: string } | null>(null);
+  const tagInput = useRef<HTMLInputElement>(null);
   const [editDraft, setEditDraft] = useState('');
   const editSession = useRef<{ id: string; original: string } | null>(null);
   const [showPreferences, setShowPreferences] = useState(false);
@@ -194,7 +204,19 @@ function ChatHistory({
     });
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = async (id: string) => {
+    if (writing) return;
+    setWriteError(null);
+    const request = onDelete(id);
+    if (request) {
+      setWriting(id);
+      const success = await request;
+      setWriting(null);
+      if (!success) {
+        setWriteError({ id, message: 'Could not delete chat. Try again.' });
+        return;
+      }
+    }
     setPinnedIds((prev) => {
       if (!prev.includes(id)) return prev;
       const next = prev.filter((p) => p !== id);
@@ -206,7 +228,6 @@ function ChatHistory({
       }
       return next;
     });
-    onDelete(id);
   };
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
@@ -252,6 +273,33 @@ function ChatHistory({
     setConfirmDeleteId(null);
   };
 
+  const submitMenuChange = async (conversation: ConversationSummary, kind: 'archive' | 'tags') => {
+    if (writing || disabled) return;
+    const { id } = conversation;
+    const menu = menuRef.current;
+    const tags = Array.from(new Set(tagInputText.split(',').map(t => t.trim().replace(/^#/, '').trim()).filter(Boolean)));
+    setWriting(id);
+    setWriteError(null);
+    const success = kind === 'tags'
+      ? await onSetConversationTags?.(id, tags)
+      : await onArchiveConversation?.(id, !conversation.archived);
+    setWriting(null);
+    // A response may arrive after dismissal, or after a different menu opened.
+    if (!success) {
+      setWriteError({ id, message: kind === 'tags' ? 'Could not save tags. Try again.' : 'Could not update archive status. Try again.' });
+      if (kind === 'tags' && menu === menuRef.current) tagInput.current?.focus();
+      return;
+    }
+    if (menu !== menuRef.current) return;
+    setEditingTagsId(null);
+    dismissMenu(true);
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body && drawerRef.current?.classList.contains('open')) {
+        (actionButtons.current.get(id) ?? optionsRef.current)?.focus();
+      }
+    });
+  };
+
   useEffect(() => {
     setConfirmDeleteId(null);
   }, [menuId]);
@@ -295,13 +343,26 @@ function ChatHistory({
     // Preserve the pointer-down origin while width changes during the drag.
   }, [resizeStart, preferenceScope]);
 
-  const finishRename = (save: boolean) => {
+  const finishRename = async (save: boolean) => {
     const session = editSession.current;
-    if (!session) return;
+    if (!session || writing) return;
     editSession.current = null;
-    setEditingId(null);
     const title = editDraft.trim();
-    if (save && !disabled && title && title !== session.original) onRename?.(session.id, title);
+    setWriteError(null);
+    if (save && !disabled && title && title !== session.original) {
+      const result = onRename?.(session.id, title);
+      if (result) {
+        setWriting(session.id);
+        const saved = await result;
+        setWriting(null);
+        if (!saved) {
+          setWriteError({ id: session.id, message: 'Could not rename chat. Try again.' });
+          editSession.current = session;
+          return;
+        }
+      }
+    }
+    setEditingId(null);
     queueMicrotask(() => titleButtons.current.get(session.id)?.focus());
   };
 
@@ -334,6 +395,7 @@ function ChatHistory({
             type='text'
             className='conversation-rename-input'
             aria-label='Rename chat'
+            readOnly={writing === conversation.id}
             autoFocus
             maxLength={120}
             disabled={disabled}
@@ -393,7 +455,7 @@ function ChatHistory({
           <button
             type='button'
             className='conversation-actions-trigger'
-            disabled={disabled}
+            disabled={disabled || !!writing && menuId !== conversation.id}
             ref={(node) => {
               if (node) actionButtons.current.set(conversation.id, node);
               else actionButtons.current.delete(conversation.id);
@@ -416,6 +478,9 @@ function ChatHistory({
             </svg>
           </button>
         )}
+        {writeError?.id === conversation.id && (
+          <div className='conversation-write-error' role='alert'>{writeError.message}</div>
+        )}
         {menuId === conversation.id && (
           <div
             className='conversation-actions-menu'
@@ -431,8 +496,11 @@ function ChatHistory({
               if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
+                setEditingTagsId(null);
                 dismissMenu(true);
+                return;
               }
+              if (event.target instanceof HTMLInputElement) return;
               const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
               const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
               const next =
@@ -487,10 +555,8 @@ function ChatHistory({
                 role='menuitem'
                 className='conversation-item-archive'
                 disabled={disabled}
-                onClick={() => {
-                  onArchiveConversation(conversation.id, !conversation.archived);
-                  setMenuId(null);
-                }}
+                aria-disabled={!!writing}
+                onClick={() => void submitMenuChange(conversation, 'archive')}
               >
                 {conversation.archived ? 'Unarchive chat' : 'Archive chat'}
               </button>
@@ -499,19 +565,17 @@ function ChatHistory({
               <div className='conversation-inline-tag-editor' style={{ padding: '0.4rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
                 <input
                   type='text'
+                  aria-label='Chat tags, comma separated'
+                  ref={tagInput}
+                  readOnly={!!writing}
                   value={tagInputText}
                   onChange={(e) => setTagInputText(e.target.value)}
                   placeholder='Tags (comma separated)'
                   autoFocus
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      const parsed = tagInputText.split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean);
-                      onSetConversationTags?.(conversation.id, parsed);
-                      setEditingTagsId(null);
-                      setMenuId(null);
-                    } else if (e.key === 'Escape') {
-                      setEditingTagsId(null);
+                      void submitMenuChange(conversation, 'tags');
                     }
                   }}
                   style={{ fontSize: '0.75rem', padding: '0.25rem 0.4rem', borderRadius: '4px', border: '1px solid var(--color-border, #444)', background: 'var(--color-surface)', color: 'var(--color-text)' }}
@@ -520,21 +584,22 @@ function ChatHistory({
                   <button
                     type='button'
                     style={{ fontSize: '0.7rem', padding: '0.15rem 0.4rem', background: 'transparent', border: 'none', color: 'var(--color-text-dim)', cursor: 'pointer' }}
-                    onClick={() => setEditingTagsId(null)}
+                    disabled={!!writing}
+                    onClick={() => {
+                      setEditingTagsId(null);
+                      setWriteError(null);
+                      dismissMenu(true);
+                    }}
                   >
                     Cancel
                   </button>
                   <button
                     type='button'
                     style={{ fontSize: '0.7rem', padding: '0.15rem 0.4rem', background: 'var(--color-primary)', color: 'var(--color-content-on-primary)', borderRadius: '3px', border: 'none', cursor: 'pointer', fontWeight: 600 }}
-                    onClick={() => {
-                      const parsed = tagInputText.split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean);
-                      onSetConversationTags?.(conversation.id, parsed);
-                      setEditingTagsId(null);
-                      setMenuId(null);
-                    }}
+                    aria-disabled={!!writing}
+                    onClick={() => void submitMenuChange(conversation, 'tags')}
                   >
-                    Save
+                    {writing === conversation.id ? 'Saving…' : 'Save'}
                   </button>
                 </div>
               </div>
@@ -544,8 +609,9 @@ function ChatHistory({
                   type='button'
                   role='menuitem'
                   className='conversation-item-tag'
-                  disabled={disabled}
+                  disabled={disabled || !!writing}
                   onClick={() => {
+                    setWriteError(null);
                     setTagInputText((conversation.tags || []).join(', '));
                     setEditingTagsId(conversation.id);
                   }}
@@ -558,7 +624,7 @@ function ChatHistory({
               type='button'
               role='menuitem'
               className={`conversation-item-delete ${confirmDeleteId === conversation.id ? 'confirm' : ''}`}
-              disabled={disabled}
+              disabled={disabled || !!writing}
               onClick={() => {
                 if (confirmDeleteId === conversation.id) {
                   dismissMenu(true);
@@ -683,8 +749,10 @@ function ChatHistory({
               value={activeProjectId || ''}
               onChange={(e) => onSelectProject?.(e.target.value ? e.target.value : null)}
               aria-label='Filter by project workspace'
+              aria-describedby='history-project-scope'
             >
               <option value=''>All workspaces</option>
+              {activeProjectId && !selectedProject && <option value={activeProjectId} disabled>Workspace unavailable</option>}
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -703,6 +771,17 @@ function ChatHistory({
               </button>
             )}
           </div>
+          {workspaceError || (activeProjectId && !selectedProject) ? (
+            <div className='workspace-filter-error' role='alert'>
+              Could not load workspaces.
+              <button type='button' onClick={onRetryProjects}>Retry workspaces</button>
+            </div>
+          ) : selectedProject && onEditProject ? (
+            <button type='button' className='project-edit' onClick={() => onEditProject(selectedProject)}>
+              Edit selected workspace
+            </button>
+          ) : null}
+          <small id='history-project-scope'>Filters history and sets the workspace for new chats. Open chats keep their own workspace.</small>
           <div className='conversation-status-filter' role='group' aria-label='Conversation status'>
             {(['active', 'archived', 'all'] as const).map((status) => (
               <button key={status} type='button' aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)}>

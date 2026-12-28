@@ -1,7 +1,8 @@
 // src/components/ImageGenerationModal.tsx
 // BYOK image generation modal with transparent cost disclosure and explicit opt-in.
 
-import React, { useEffect, useRef, useState } from 'react';
+import { WorkspaceDialog } from './WorkspaceDialog';
+import React, { useState } from 'react';
 import {
   SUPPORTED_IMAGE_MODELS,
   LIVE_IMAGE_GENERATION_ENABLED,
@@ -41,44 +42,6 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
   const [isGenerating, setIsGenerating] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [useMockMode, setUseMockMode] = useState(!LIVE_IMAGE_GENERATION_ENABLED);
-  const modalRef = useRef<HTMLDivElement>(null);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeButtonRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        onCloseRef.current();
-      } else if (event.key === 'Tab' && modalRef.current) {
-        const focusable = Array.from(modalRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-        ));
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        if (!first || !last) return;
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
-      previousFocus?.focus();
-    };
-  }, [isOpen]);
-
   if (!isOpen) return null;
 
   const currentModel = SUPPORTED_IMAGE_MODELS.find((m) => m.id === selectedModelId) || SUPPORTED_IMAGE_MODELS[0];
@@ -128,32 +91,16 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
   };
 
   return (
-    <div
-      className='modal-overlay image-gen-modal-overlay'
-      role='dialog'
-      aria-modal='true'
-      aria-labelledby='image-gen-title'
-      style={{
-        position: 'fixed',
-        inset: 0,
-        backgroundColor: 'rgba(0, 0, 0, 0.75)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        zIndex: 1100,
-        padding: '1rem',
-      }}
-    >
+    <WorkspaceDialog label={LIVE_IMAGE_GENERATION_ENABLED ? 'Generate Image (BYOK)' : 'Generate Image (Preview)'} onClose={onClose} returnTo='tools'>
       <div
-        ref={modalRef}
         className='modal-card image-generation-modal'
         style={{
-          background: 'var(--color-bg-primary, #18181b)',
+          background: '#18181b',
           border: '1px solid var(--color-border, #27272a)',
           borderRadius: 'var(--radius-lg, 12px)',
           width: '100%',
           maxWidth: '540px',
-          maxHeight: 'calc(100dvh - 2rem)',
+          maxHeight: '100%',
           overflowY: 'auto',
           padding: '1.5rem',
           boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)',
@@ -163,11 +110,10 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 id='image-gen-title' style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, color: 'var(--color-text-primary, #fafafa)' }}>
+          <h2 id='image-gen-title' style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, color: '#fafafa' }}>
             🎨 Generate Image {LIVE_IMAGE_GENERATION_ENABLED ? '(BYOK)' : '(Preview)'}
           </h2>
           <button
-            ref={closeButtonRef}
             type='button'
             onClick={onClose}
             aria-label='Close modal'
@@ -178,7 +124,7 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
         </div>
 
         {!LIVE_IMAGE_GENERATION_ENABLED && (
-          <p role='status' style={{ margin: 0, color: 'var(--color-text-primary)' }}>
+          <p role='status' style={{ margin: 0, color: '#fafafa' }}>
             {LIVE_IMAGE_GENERATION_UNAVAILABLE}
           </p>
         )}
@@ -197,9 +143,9 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
               width: '100%',
               boxSizing: 'border-box',
               padding: '0.75rem',
-              backgroundColor: 'var(--color-bg-secondary, #27272a)',
-              color: 'var(--color-text-primary, #fafafa)',
-              border: '1px solid var(--color-border, #3f3f46)',
+              backgroundColor: '#27272a',
+              color: '#fafafa',
+              border: '1px solid #8996ad',
               borderRadius: 'var(--radius-md, 8px)',
               fontSize: '0.95rem',
               resize: 'vertical',
@@ -219,9 +165,9 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
               style={{
                 width: '100%',
                 padding: '0.5rem',
-                backgroundColor: 'var(--color-bg-secondary, #27272a)',
-                color: 'var(--color-text-primary, #fafafa)',
-                border: '1px solid var(--color-border, #3f3f46)',
+                backgroundColor: '#27272a',
+                color: '#fafafa',
+                border: '1px solid #8996ad',
                 borderRadius: 'var(--radius-md, 8px)',
               }}
             >
@@ -244,9 +190,9 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
               style={{
                 width: '100%',
                 padding: '0.5rem',
-                backgroundColor: 'var(--color-bg-secondary, #27272a)',
-                color: 'var(--color-text-primary, #fafafa)',
-                border: '1px solid var(--color-border, #3f3f46)',
+                backgroundColor: '#27272a',
+                color: '#fafafa',
+                border: '1px solid #8996ad',
                 borderRadius: 'var(--radius-md, 8px)',
               }}
             >
@@ -372,7 +318,7 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
           </div>
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.5rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: '0.75rem', marginTop: '0.5rem' }}>
           <button
             type='button'
             onClick={onClose}
@@ -399,7 +345,7 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
               minHeight: '44px',
               borderRadius: 'var(--radius-md, 8px)',
               border: 'none',
-              background: useMockMode ? '#3b82f6' : '#4ECDC4',
+              background: useMockMode ? '#215fc1' : '#4ECDC4',
               color: useMockMode ? '#ffffff' : '#000',
               fontWeight: 600,
               cursor: isGenerating || !prompt.trim() || (!isKeyConfigured && !useMockMode) ? 'not-allowed' : 'pointer',
@@ -414,6 +360,6 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
 };

@@ -64,6 +64,12 @@
 }
 
 @media (forced-colors: active) {
+  .arctic-mode-button[aria-pressed='true'],
+  .demo-tab[aria-selected='true'],
+  .spend-views [aria-pressed='true'] {
+    text-decoration: underline 2px;
+    text-underline-offset: 0.18em;
+  }
   :where(a, button, summary, input, textarea, select):focus-visible {
     outline: 2px solid Highlight;
   }
@@ -103,7 +109,7 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
+    transition: none !important;
   }
 }
 

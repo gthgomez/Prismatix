@@ -488,33 +488,43 @@ describe('release identity resolution (pure module)', () => {
 // ---------------------------------------------------------------------------
 
 describe('router release identity headers', () => {
-  it('allows the browser chat request headers without authenticating or dispatching on preflight', async () => {
-    const calls = installFetchRecorder((call) => {
-      if (call.url.includes('/rest/v1/rpc/get_user_provider_config')) {
-        return jsonResponse({ default_provider: 'openrouter', providers: [{ provider: 'anthropic', enabled: false, has_key: false }] });
-      }
-      return supabaseRoutes()(call);
-    });
+  describe('browser preflight', () => {
     const origin = 'https://prismatix-app.vercel.app';
-    const handler = await loadServeHandler(ROUTER_ENTRY, {
-      ...BASE_ROUTER_ENV,
-      ALLOWED_ORIGIN: origin,
+    let calls: FetchCall[];
+    let handler: ServeHandler;
+
+    // Load the real edge module in fixture setup. The request and all checks
+    // still run under the ordinary test deadline, even on a cold Vite cache.
+    beforeEach(async () => {
+      calls = installFetchRecorder((call) => {
+        if (call.url.includes('/rest/v1/rpc/get_user_provider_config')) {
+          return jsonResponse({ default_provider: 'openrouter', providers: [{ provider: 'anthropic', enabled: false, has_key: false }] });
+        }
+        return supabaseRoutes()(call);
+      });
+      handler = await loadServeHandler(ROUTER_ENTRY, {
+        ...BASE_ROUTER_ENV,
+        ALLOWED_ORIGIN: origin,
+      });
     });
-    const requested = ['authorization', 'apikey', 'content-type', 'x-client-request-id', 'x-request-id'];
-    const res = await handler(new Request(`${SUPABASE_URL}/functions/v1/router`, {
-      method: 'OPTIONS',
-      headers: {
-        Origin: origin,
-        'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': requested.join(', '),
-      },
-    }));
-    expect(res.status).toBe(200);
-    expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
-    const allowed = (res.headers.get('Access-Control-Allow-Headers') ?? '')
-      .toLowerCase().split(',').map((header) => header.trim());
-    for (const header of requested) expect(allowed).toContain(header);
-    expect(calls).toHaveLength(0);
+
+    it('allows the browser chat request headers without authenticating or dispatching on preflight', async () => {
+      const requested = ['authorization', 'apikey', 'content-type', 'x-client-request-id', 'x-request-id'];
+      const res = await handler(new Request(`${SUPABASE_URL}/functions/v1/router`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: origin,
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': requested.join(', '),
+        },
+      }));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
+      const allowed = (res.headers.get('Access-Control-Allow-Headers') ?? '')
+        .toLowerCase().split(',').map((header) => header.trim());
+      for (const header of requested) expect(allowed).toContain(header);
+      expect(calls).toHaveLength(0);
+    });
   });
 
   it('stamps release headers on responses and exposes them via CORS', async () => {
@@ -850,6 +860,34 @@ describe('strict unknown manual model rejection (F17)', () => {
   });
 
   it.each([
+    ['23', '23'],
+    ['Bearer fixture-secret', null],
+    ['-1', null],
+    ['9'.repeat(128), null],
+  ])('reports only a valid retry delay from a provider 429, with one attempt (%s)', async (delay, expected) => {
+    const happy = supabaseRoutes();
+    const route = servingRouteFixture();
+    const calls = installFetchRecorder(call => {
+      if (call.url.endsWith('/rpc/get_user_provider_config')) {
+        return jsonResponse({ default_provider: route.provider, providers: [providerRow(route)] });
+      }
+      if (call.url.startsWith('https://api.openai.com/')) {
+        return new Response('private provider error', { status: 429, headers: { 'Retry-After': delay! } });
+      }
+      return happy(call);
+    });
+    const handler = await loadServeHandler(ROUTER_ENTRY, { ...BASE_ROUTER_ENV });
+    const res = await handler(routerRequest(chatBody({ modelOverride: route.id }), 'px02-user-token'));
+    expect(res.status).toBe(429);
+    expect(res.headers.get('Access-Control-Expose-Headers')).toMatch(/Retry-After/i);
+    expect(res.headers.get('Retry-After')).toBe(expected);
+    const body = await res.text();
+    expect(JSON.parse(body)).toMatchObject({ code: 'provider_rate_limited', provider: 'openai' });
+    expect(body).not.toContain('private provider error');
+    expect(providerCalls(calls)).toHaveLength(1);
+  });
+
+  it.each([
     ['openai', 'x-request-id', 'req_openai123', 'req_openai123'],
     ['anthropic', 'request-id', 'req_anthropic123', 'req_anthropic123'],
     ['openai', 'x-request-id', 'Bearer fixture-secret', null],
@@ -999,8 +1037,8 @@ describe('strict unknown manual model rejection (F17)', () => {
     expect(providerCalls(calls).length).toBeGreaterThan(0);
   });
 
-  it('does not reject the documented "debate" compatibility toggle (it is not a model selection)', async () => {
-    installFetchRecorder(supabaseRoutes());
+  it('recognizes the "debate" toggle and refuses a billable downgrade when debate is disabled', async () => {
+    const calls = installFetchRecorder(supabaseRoutes());
     const handler = await loadServeHandler(ROUTER_ENTRY, { ...BASE_ROUTER_ENV });
 
     const res = await handler(
@@ -1010,15 +1048,11 @@ describe('strict unknown manual model rejection (F17)', () => {
       ),
     );
 
-    // ENABLE_DEBATE_MODE is off by default, so the request must stream via the
-    // baseline path — it must NOT be rejected as an unknown model. Debate did
-    // not run, so X-Model-Override reflects the effective (auto) selection.
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toContain('text/event-stream');
-    expect(res.headers.get('X-Model-Override')).toBe('auto');
-    const text = await res.text();
-    expect(text).toContain('Hello from Prism');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'debate_unavailable' });
     await flushAsync();
+    expect(providerCalls(calls)).toHaveLength(0);
+    expect(calls.some(c => /px03_create_execution|px05_admit_execution|px07_persist_message/.test(c.url))).toBe(false);
   });
 
   it('still accepts a known manual model synonym and reports it in X-Model-Override', async () => {
@@ -1046,6 +1080,63 @@ describe('strict unknown manual model rejection (F17)', () => {
 
 describe('mobile memory isolation (real handler)', () => {
   beforeEach(freezeLegacyPricingFixtures);
+  it.each([
+    ['explicit recall', {}, true],
+    ['explicit recall with context', { originalQuery: 'Recall earlier chats.' }, true],
+    ['file context only', { originalQuery: 'Summarize this file.' }, false],
+    ['ordinary question', { query: 'What is the time?' }, false],
+    ['single-request comparison', { singleCallOnly: true }, false],
+    ['durable comparison', { comparisonGroupId: '33333333-3333-4333-8333-333333333333' }, false],
+    ['cap below the tool reservation', { spendCapUsd: 0.25 }, false],
+  ] as const)('quotes the applicable recall bounds before admission for %s', async (_, overrides, tools) => {
+    const route = {
+      ...CONTRACT_OPENROUTER_HAIKU_ROUTE,
+      tariff: { ...CONTRACT_OPENROUTER_HAIKU_ROUTE.tariff, requestUsd: 0.005 },
+    };
+    const happy = supabaseRoutes({ memoryEntitled: true });
+    const calls = installFetchRecorder(call => {
+      if (call.url.includes('get_user_provider_config')) {
+        return jsonResponse({ default_provider: 'openrouter', providers: [providerRow(route)] });
+      }
+      if (call.url === 'https://openrouter.ai/api/v1/chat/completions') {
+        const frame = {
+          model: route.upstreamId,
+          choices: [{ index: 0, delta: { content: 'No more lookups.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        };
+        return new Response('data: ' + JSON.stringify(frame) + '\n\ndata: [DONE]\n\n',
+          { headers: { 'content-type': 'text/event-stream' } });
+      }
+      return happy(call);
+    });
+    const handler = await loadServeHandler(ROUTER_ENTRY, { ...BASE_ROUTER_ENV });
+    const body = chatBody({
+      platform: 'web', modelOverride: route.id, query: 'Recall my preferences from previous chats.',
+      spendCapUsd: 0.45, ...overrides,
+    });
+    const response = await handler(routerRequest(body, 'px02-user-token'));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('No more lookups.');
+    const quote = Number(response.headers.get('x-cost-estimate-usd'));
+    expect(quote).toBeGreaterThan(0);
+    const admissions = calls.filter(call => call.url.endsWith('/px05_admit_execution'));
+    expect(admissions).toHaveLength(1);
+    expect(JSON.parse(admissions[0]!.body)).toMatchObject({ p_estimate_usd: quote, p_max_usd: body.spendCapUsd });
+    const dispatched = providerCalls(calls);
+    expect(dispatched).toHaveLength(1);
+    expect(calls.indexOf(admissions[0]!)).toBeLessThan(calls.indexOf(dispatched[0]!));
+    const request = JSON.parse(dispatched[0]!.body);
+    if (tools) {
+      // Three bounded 50 kB payloads at $2/M plus a fee on every round.
+      expect(quote).toBeGreaterThanOrEqual(0.315);
+      expect(quote).toBeLessThanOrEqual(0.45);
+      expect(request.tools).toHaveLength(2);
+    } else {
+      expect(quote).toBeLessThan(0.25);
+      expect(request.tools).toBeUndefined();
+    }
+  });
+
   it('web recall dispatches bounded OpenRouter memory tools through the real handler', async () => {
     const { CURATED_OPENCODE_REGISTRY } = await import('../../supabase/functions/router/models_hub.ts');
     const { isHistoricModel } = await import('../../supabase/functions/_shared/model_lifecycle.ts');

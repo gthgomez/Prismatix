@@ -17,8 +17,8 @@ import {
   type RawUserProviderRow,
 } from '../_shared/provider_registry.ts';
 import type { Provider } from './router_logic.ts';
-import { isCurrentInventory, isCurrentRouteTariff, isTextEmbeddingRoute, servingRouteId, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
-import { supportsInferenceProtocol } from '../_shared/provider_endpoint.ts';
+import { isCurrentInventory, type ProviderInventory, type ServingRoute } from '../_shared/serving_routes.ts';
+import { hasSafeRouteMetadata } from '../_shared/eligible_route.ts';
 
 export interface ProviderResolverConfig {
   /** Operator kill-switch (ENABLE_* env flags). */
@@ -66,23 +66,6 @@ const ALL_PROVIDERS = PROVIDER_PLUGIN_ORDER.filter((id): id is Provider => id !=
 
 type UserInventoryRow = RawUserProviderRow & { inventory?: ProviderInventory; credential_revision?: string };
 
-function hasSafeRouteMetadata(route: ServingRoute, provider: Provider): boolean {
-  if (!route || route.provider !== provider || typeof route.upstreamId !== 'string' ||
-      !/^[A-Za-z0-9._:/-]{1,250}$/.test(route.upstreamId) ||
-      route.id !== servingRouteId(provider, route.upstreamId) ||
-      !supportsInferenceProtocol(provider, route.protocol) ||
-      typeof route.canonicalId !== 'string' || route.canonicalId.length < 1 || route.canonicalId.length > 250 ||
-      isTextEmbeddingRoute(route) ||
-      !Number.isSafeInteger(route.contextWindow) || route.contextWindow <= 64 ||
-      !Number.isSafeInteger(route.maxOutputTokens) || route.maxOutputTokens < 64) return false;
-  const tariff = route.tariff;
-  return Boolean(tariff && isCurrentRouteTariff(tariff) &&
-    ['pay_as_you_go', 'prepaid_credits', 'subscription_allowance'].includes(tariff.billing) &&
-    [tariff.inputPerMillion, tariff.outputPerMillion, tariff.cachedReadPerMillion ?? 0,
-      tariff.cachedWritePerMillion ?? 0, tariff.reasoningPerMillion ?? 0, tariff.requestUsd ?? 0]
-      .every((rate) => typeof rate === 'number' && Number.isFinite(rate) && rate >= 0));
-}
-
 export function createProviderResolver(
   config: RawUserProviderConfig | null | undefined,
   deps: ProviderResolverConfig,
@@ -107,7 +90,8 @@ export function createProviderResolver(
 
   const eligibleRoutes = (): ServingRoute[] => ALL_PROVIDERS.flatMap((provider) => {
     const row = inventoryRows.get(provider);
-    if (!isEnabled(provider) || !row?.credential_revision || !isCurrentInventory(row.inventory) ||
+    if (!isEnabled(provider) || typeof row?.credential_revision !== 'string' || !row.credential_revision.trim() ||
+        !isCurrentInventory(row.inventory) || !Array.isArray(row.inventory.restrictedRouteIds ?? []) ||
         !Array.isArray(row.inventory.routes)) return [];
     const restricted = new Set(row.inventory.restrictedRouteIds ?? []);
     return row.inventory.routes.filter((route) => hasSafeRouteMetadata(route, provider) && !restricted.has(route.id));

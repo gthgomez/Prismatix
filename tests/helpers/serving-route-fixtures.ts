@@ -8,7 +8,9 @@ export function servingRouteFixture(provider: InferenceProviderId = 'openai', mo
     id: servingRouteId(provider, model), provider, upstreamId: model, canonicalId: model, developer: provider,
     name: model, protocol, contextWindow: 100000, maxOutputTokens: 4096, supportsImages: true,
     supportsReasoning: true, supportsTools: true,
-    tariff: { version: 'fixture', source: 'fixture', inputPerMillion: 2, outputPerMillion: 10, billing: 'pay_as_you_go' },
+    tariff: { version: 'fixture', source: 'fixture', inputPerMillion: 2, outputPerMillion: 10, billing:
+      provider === 'opencode_go' ? 'subscription_allowance'
+        : provider === 'openrouter' || provider === 'opencode' ? 'prepaid_credits' : 'pay_as_you_go' },
   };
 }
 

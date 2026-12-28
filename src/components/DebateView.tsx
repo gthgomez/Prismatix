@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import type { DebateParticipant } from '../types';
+import { graphemePrefix } from '../utils/graphemePrefix';
 import { getModelBenchmark } from '../modelBenchmarks';
 
 interface DebateViewProps {
@@ -91,7 +92,7 @@ export const DebateView: React.FC<DebateViewProps> = ({ participants, executionM
             const isPanelExpanded = !!expandedPanels[idx];
             const isLong = participant.response.length > TRUNCATE_LENGTH;
             const displayText = isLong && !isPanelExpanded
-              ? participant.response.slice(0, TRUNCATE_LENGTH) + '…'
+              ? graphemePrefix(participant.response, TRUNCATE_LENGTH) + '…'
               : participant.response;
             const color = ROLE_COLOR[participant.role] ?? '#aaa';
             const label = ROLE_LABEL[participant.role] ?? participant.role;

@@ -43,12 +43,12 @@ export function extractTemplateVariables(template: string): string[] {
 
 /**
  * Substitutes variables in a template with user-provided values.
- * Leaves unmatched variables intact.
+ * Missing values are blank. Never interpolate inherited object properties.
  */
 export function substituteVariables(template: string, values: Record<string, string>): string {
   return template.replace(VARIABLE_REGEX, (_fullMatch, varName: string) => {
     const key = varName.trim();
-    return values[key] !== undefined ? values[key] : '';
+    return Object.prototype.hasOwnProperty.call(values, key) ? values[key] ?? '' : '';
   });
 }
 
@@ -57,7 +57,7 @@ export function substituteVariables(template: string, values: Record<string, str
  */
 export async function listPromptTemplates(
   client: SupabaseClient,
-  options: { projectId?: string | null; search?: string } = {},
+  options: { projectId?: string | null; search?: string; ownerId?: string } = {},
 ): Promise<PromptTemplate[]> {
   try {
     let query = client
@@ -65,6 +65,7 @@ export async function listPromptTemplates(
       .select('id, user_id, project_id, title, description, template, variables, category, created_at, updated_at')
       .order('updated_at', { ascending: false });
 
+    if (options.ownerId) query = query.eq('user_id', options.ownerId);
     if (options.projectId !== undefined) {
       if (options.projectId === null) {
         query = query.is('project_id', null);
@@ -79,8 +80,7 @@ export async function listPromptTemplates(
 
     const { data, error } = await query;
     if (error || !Array.isArray(data)) {
-      console.warn('[promptTemplateService] List templates failed:', error?.message);
-      return [];
+      throw new Error('Could not load templates');
     }
 
     return data.map((row) => ({
@@ -95,9 +95,9 @@ export async function listPromptTemplates(
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }));
-  } catch (err) {
-    console.warn('[promptTemplateService] List templates exception:', err);
-    return [];
+  } catch {
+    // A transport or policy failure is not an empty library.
+    throw new Error('Could not load templates');
   }
 }
 
@@ -107,13 +107,14 @@ export async function listPromptTemplates(
 export async function createPromptTemplate(
   client: SupabaseClient,
   input: PromptTemplateInput,
+  ownerId?: string,
 ): Promise<{ success: boolean; template?: PromptTemplate; error?: string }> {
   try {
     const {
       data: { user },
     } = await client.auth.getUser();
 
-    if (!user) {
+    if (!user || (ownerId && user.id !== ownerId)) {
       return { success: false, error: 'User not authenticated' };
     }
 
@@ -139,8 +140,8 @@ export async function createPromptTemplate(
       .select('*')
       .single();
 
-    if (error || !data) {
-      return { success: false, error: error?.message || 'Insert failed' };
+    if (error || !data?.id || data.user_id !== user.id) {
+      return { success: false, error: 'Insert failed' };
     }
 
     return {
@@ -170,6 +171,7 @@ export async function updatePromptTemplate(
   client: SupabaseClient,
   id: string,
   input: Partial<PromptTemplateInput>,
+  ownerId?: string,
 ): Promise<{ success: boolean; template?: PromptTemplate; error?: string }> {
   try {
     const updates: Record<string, unknown> = {
@@ -185,15 +187,12 @@ export async function updatePromptTemplate(
     if (input.category !== undefined) updates.category = input.category.trim();
     if (input.projectId !== undefined) updates.project_id = input.projectId || null;
 
-    const { data, error } = await client
-      .from('prompt_templates')
-      .update(updates)
-      .eq('id', id)
-      .select('*')
-      .single();
+    let query = client.from('prompt_templates').update(updates).eq('id', id);
+    if (ownerId) query = query.eq('user_id', ownerId);
+    const { data, error } = await query.select('*').single();
 
-    if (error || !data) {
-      return { success: false, error: error?.message || 'Update failed' };
+    if (error || data?.id !== id) {
+      return { success: false, error: 'Update failed' };
     }
 
     return {
@@ -222,10 +221,13 @@ export async function updatePromptTemplate(
 export async function deletePromptTemplate(
   client: SupabaseClient,
   templateId: string,
+  ownerId?: string,
 ): Promise<{ success: boolean }> {
   try {
-    const { error } = await client.from('prompt_templates').delete().eq('id', templateId);
-    return { success: !error };
+    let query = client.from('prompt_templates').delete().eq('id', templateId);
+    if (ownerId) query = query.eq('user_id', ownerId);
+    const { data, error } = await query.select('id').single();
+    return { success: !error && data?.id === templateId };
   } catch {
     return { success: false };
   }
@@ -237,10 +239,13 @@ export async function deletePromptTemplate(
 export async function duplicatePromptTemplate(
   client: SupabaseClient,
   templateId: string,
+  ownerId?: string,
 ): Promise<{ success: boolean; template?: PromptTemplate }> {
   try {
-    const { data: source, error } = await client.from('prompt_templates').select('*').eq('id', templateId).single();
-    if (error || !source) return { success: false };
+    let query = client.from('prompt_templates').select('*').eq('id', templateId);
+    if (ownerId) query = query.eq('user_id', ownerId);
+    const { data: source, error } = await query.single();
+    if (error || source?.id !== templateId || (ownerId && source.user_id !== ownerId)) return { success: false };
 
     return createPromptTemplate(client, {
       title: `${source.title} (Copy)`,
@@ -248,7 +253,7 @@ export async function duplicatePromptTemplate(
       template: source.template,
       projectId: source.project_id,
       category: source.category,
-    });
+    }, ownerId ?? source.user_id);
   } catch {
     return { success: false };
   }

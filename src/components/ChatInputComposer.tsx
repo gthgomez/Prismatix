@@ -10,7 +10,24 @@ import type { ProviderId } from '../providerRegistry';
 import type { PromptStarter, SendBlockedReason, StreamOutcomeState } from './chatTypes';
 import type { ModelPickerPreferencesHook } from '../hooks/useModelPickerPreferences';
 import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
+import { formatUsd } from '../utils/costFormat';
 export type { PromptStarter };
+
+function outcomeSummary(turn: StreamOutcomeState | null): string {
+  if (!turn) return '';
+  if (turn.status === 'cancelled' || turn.receiptStatus === 'cancelled') return 'Response stopped';
+  if (turn.status === 'interrupted') return turn.error || 'Response interrupted';
+  if (turn.status === 'error' || turn.receiptStatus === 'failed') return turn.error || 'Execution failed';
+  if (turn.receiptStatus === 'indeterminate') return 'Execution indeterminate';
+  if (turn.status === 'comparison') {
+    const cost = turn.settledUsd === undefined ? 'Check each receipt for charges.' : `Combined total ${formatUsd(turn.settledUsd)}.`;
+    return `Comparison ended. ${turn.completedResponses} of 2 responses complete. ${cost}`;
+  }
+  if (turn.settlementState === 'settled') {
+    return turn.settledUsd === undefined ? 'Usage recorded' : `Usage recorded at ${formatUsd(turn.settledUsd)}`;
+  }
+  return turn.settlementState === 'released' ? 'Reservation released' : 'Usage recording pending';
+}
 
 export interface ChatInputComposerProps {
   input: string;
@@ -31,10 +48,14 @@ export interface ChatInputComposerProps {
   onFileSelect: (payload: FileUploadPayload) => void;
   onMultipleFiles: (payloads: FileUploadPayload[]) => void;
   onFilePickerReady?: (openPicker: () => void) => void;
+  fileScopeKey?: string;
+  onFileProcessingChange?: (reading: boolean) => void;
+  onFileNotice?: (message: string) => void;
   currentModel: RouterModel;
   manualModelOverride: string | null;
   debateSelection: DebateSelection;
   comparisonMode?: boolean;
+  workflowCostNotice?: string;
   enabledProviders: ReadonlySet<ProviderId>;
   routes: ServingRoute[];
   preferences: ModelPickerPreferencesHook;
@@ -51,8 +72,10 @@ export interface ChatInputComposerProps {
   contextExcludedCount: number;
   duplicateNotice: string | null;
   composerValidationView: ComposerSendValidationView | null;
+  onRetryWorkspace?: () => void;
   providerSetupBlocked?: boolean;
   providerSetupChecking?: boolean;
+  providerSetupIssue?: string;
   providerSetupNeedsEnable?: boolean;
   providerSetupVerifyAvailable?: boolean;
   onVerifyProviderKeys?: () => void;
@@ -87,10 +110,14 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   onFileSelect,
   onMultipleFiles,
   onFilePickerReady,
+  fileScopeKey,
+  onFileProcessingChange,
+  onFileNotice,
   currentModel,
   manualModelOverride,
   debateSelection,
   comparisonMode = false,
+  workflowCostNotice,
   enabledProviders,
   routes,
   preferences,
@@ -107,8 +134,10 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   contextExcludedCount,
   duplicateNotice,
   composerValidationView,
+  onRetryWorkspace,
   providerSetupBlocked = false,
   providerSetupChecking = false,
+  providerSetupIssue,
   providerSetupNeedsEnable = false,
   providerSetupVerifyAvailable = false,
   onVerifyProviderKeys,
@@ -124,7 +153,54 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   onToggleVoiceDictation,
 }) => {
   const tools = React.useRef<HTMLDialogElement>(null);
+  React.useLayoutEffect(() => {
+    const input = inputRef.current;
+    const row = input?.closest<HTMLElement>('.input-row');
+    const viewport = row?.closest<HTMLElement>('.chat-container');
+    if (!input || !row || !viewport || typeof ResizeObserver === 'undefined') return;
+    // The keyboard, zoom or a new recovery banner can move a focused draft
+    // outside the visible column without a focus or window resize event.
+    const reveal = () => {
+      if (document.activeElement !== input) return;
+      const bounds = viewport.getBoundingClientRect();
+      const content = row.getBoundingClientRect();
+      if (content.top < bounds.top || content.bottom > bounds.bottom) {
+        (content.height <= bounds.height ? row : input).scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      }
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(viewport);
+    observer.observe(row);
+    const messages = viewport.querySelector('.chat-messages');
+    if (messages) observer.observe(messages);
+    const notices = new MutationObserver(reveal);
+    notices.observe(viewport, { childList: true });
+    input.addEventListener('focus', reveal);
+    input.addEventListener('input', reveal);
+    return () => {
+      observer.disconnect();
+      notices.disconnect();
+      input.removeEventListener('focus', reveal);
+      input.removeEventListener('input', reveal);
+    };
+  }, [inputRef]);
   const busy = isStreaming || isSendPending;
+  const [announceBudgetCheck, setAnnounceBudgetCheck] = React.useState(false);
+  React.useEffect(() => {
+    if (!isSendPending || isStreaming) {
+      setAnnounceBudgetCheck(false);
+      return;
+    }
+    // A fast preflight should not compete with the actual stream start.
+    const timer = window.setTimeout(() => setAnnounceBudgetCheck(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [isSendPending, isStreaming]);
+  const outcome = outcomeSummary(streamOutcome);
+  const completed = streamOutcome?.status === 'receipt' &&
+    (streamOutcome.receiptStatus === undefined || streamOutcome.receiptStatus === 'completed');
+  const announcement = completed ? `Response complete. ${outcome}.` : outcome;
+  const unsaved = streamOutcome?.saveUnconfirmed
+    ? ' Save unconfirmed. Copy the response before leaving.' : '';
   const switches = [
     { name: 'Search web', title: 'Web search with your provider key', enabled: webSearchEnabled, toggle: onToggleWebSearch },
     { name: 'Research', title: 'Multi-source research workflow', enabled: researchMode, toggle: onToggleResearch },
@@ -139,27 +215,32 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
   return (
     <div className='chat-input-container compact-composer'>
       <div className='input-wrapper'>
-        {isSendPending && <div className='send-preflight-status' role='status'>Checking your daily budget before sending. Your draft is held in this tab.</div>}
+        {workflowCostNotice && !busy && <div className='workflow-cost-notice' id='workflow-cost'>{workflowCostNotice}</div>}
+        {isSendPending && <div className='send-preflight-status'>Checking your daily budget before sending. Your draft is held in this tab.</div>}
+        {sendBlockedReason === 'files' && <div className='send-preflight-status' role='status'>Reading your attachments. Wait until the file names appear before sending.</div>}
         {providerSetupBlocked && (
-          <div className='provider-setup-composer-status' role='status'>
+          <div id='provider-setup-reason' className='provider-setup-composer-status' role='status'>
             <span>{providerSetupChecking
               ? 'Checking provider setup — sending will be available in a moment. Your draft stays here.'
+              : providerSetupIssue
+                ? `Sending is paused. ${providerSetupIssue} Your draft stays here.`
               : providerSetupNeedsEnable
                 ? 'Sending is paused. Enable a provider in Provider Settings to send. Your draft stays here.'
                 : providerSetupVerifyAvailable
                   ? 'Sending is paused. Verify your saved provider key to continue; your draft stays here.'
                   : 'Sending is paused. Your draft stays here until a provider is connected.'}</span>
-            {providerSetupChecking ? null : providerSetupNeedsEnable ? (
+            {providerSetupChecking ? null : providerSetupIssue || providerSetupNeedsEnable ? (
               <button type='button' onClick={onOpenProviderSettings}>Provider Settings</button>
             ) : providerSetupVerifyAvailable && onVerifyProviderKeys ? (
               <button type='button' onClick={onVerifyProviderKeys}>Verify provider keys</button>
             ) : (
               <button type='button' onClick={onOpenProviderSettings}>Connect a provider</button>
             )}
-            {!providerSetupChecking && providerSetupVerifyAvailable && <button type='button' className='provider-setup-settings-button' onClick={onOpenProviderSettings}>Provider Settings</button>}
+            {!providerSetupChecking && !providerSetupIssue && providerSetupVerifyAvailable && <button type='button' className='provider-setup-settings-button' onClick={onOpenProviderSettings}>Provider Settings</button>}
           </div>
         )}
         <AttachmentPreview
+          disabled={isSendPending}
           attachments={draftAttachments}
           onRemove={onRemoveAttachment}
           onClearAll={onClearAllAttachments}
@@ -182,7 +263,8 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
               }
               aria-label='Message Prismatix'
               className='chat-input'
-              disabled={busy}
+              readOnly={isSendPending}
+              aria-describedby={isStreaming ? 'composer-stream-status' : undefined}
               rows={1}
             />
           </div>
@@ -218,6 +300,9 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
                   if ((event.target as Element).closest('button')) tools.current?.close();
                 }}>
                   <FileUpload
+                    scopeKey={fileScopeKey}
+                    onProcessingChange={onFileProcessingChange}
+                    onNotice={onFileNotice}
                     onFileContent={onFileSelect}
                     onMultipleFiles={onMultipleFiles}
                     onPickerReady={onFilePickerReady}
@@ -295,6 +380,7 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
             disabled={sendBlockedReason !== null}
             className='send-button'
             data-state={sendBlockedReason ?? 'ready'}
+            aria-describedby={providerSetupBlocked ? 'provider-setup-reason' : workflowCostNotice && !busy ? 'workflow-cost' : undefined}
             aria-label={sendBlockedTitles[sendBlockedReason ?? 'ready']}
             title={sendBlockedTitles[sendBlockedReason ?? 'ready']}
           >
@@ -317,7 +403,10 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
           {isStreaming && (
             <button
               type='button'
-              onClick={onStop}
+              onClick={() => {
+                inputRef.current?.focus();
+                onStop();
+              }}
               className='stop-button'
               title='Stop generating'
               aria-label='Stop generating'
@@ -354,23 +443,16 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
           </div>
         )}
 
-        {streamOutcome && (
-          <div className='stream-outcome' role='status' aria-live='polite'>
-            <span>
-              {streamOutcome.status === 'cancelled' || streamOutcome.receiptStatus === 'cancelled'
-                ? 'Response stopped'
-                : streamOutcome.status === 'interrupted'
-                ? (streamOutcome.error || 'Response interrupted')
-                : streamOutcome.status === 'error' || streamOutcome.receiptStatus === 'failed'
-                ? (streamOutcome.error || 'Execution failed')
-                : streamOutcome.receiptStatus === 'indeterminate'
-                ? 'Execution indeterminate'
-                : streamOutcome.settlementState === 'settled'
-                ? 'Usage recorded'
-                : streamOutcome.settlementState === 'released'
-                ? 'Reservation released'
-                : 'Usage recording pending'}
-            </span>
+        {/* Keep one region mounted. An explicit live section avoids Orca's
+            status-bar event throttling when the first reply also adds controls. */}
+        <div id='composer-stream-status' className='composer-stream-status' aria-live='polite' aria-atomic='true'>
+          {isStreaming ? 'Receiving a response. You can draft your next message.'
+            : isSendPending && announceBudgetCheck ? 'Checking your daily budget. Your draft is held in this tab.'
+            : announcement + unsaved}
+        </div>
+        {streamOutcome && streamOutcome.status !== 'comparison' && (
+          <div className='stream-outcome'>
+            <span>{outcome}</span>
             <details className='receipt-details'>
               <summary>Receipt details</summary>
               <div>
@@ -401,6 +483,11 @@ export const ChatInputComposer: React.FC<ChatInputComposerProps> = ({
         {composerValidationView && (
           <div className='send-validation-error' role='alert' aria-live='polite'>
             <p className='send-validation-summary'>{composerValidationView.summary}</p>
+            {onRetryWorkspace && (
+              <button type='button' className='send-validation-routing-cta' onClick={onRetryWorkspace}>
+                Retry workspace
+              </button>
+            )}
             {composerValidationView.detail && (
               <p className='send-validation-detail'>{composerValidationView.detail}</p>
             )}

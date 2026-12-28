@@ -40,6 +40,21 @@ describe('ChatMessageItem', () => {
     provider: 'google',
   };
 
+  it('identifies an unreviewed first draft without claiming a replacement request or free work', () => {
+    const message: Message = {
+      ...sampleAssistantMessage, debateDegraded: true, debateDegradedReason: 'debate_draft_only',
+      debateParticipants: [{role:'proposer',model:'gemini-3.8-flash',response:'Here is an answer'}],
+    };
+    root = render(<ChatMessageItem message={message} index={0} isStreaming={false}
+      isWaitingFirstToken={false} defaultModelColor='#4ECDC4'
+      isMetadataExpanded={true} onToggleMetadata={vi.fn()} />);
+    const notice = container.querySelector('.debate-degraded-banner[role=status]');
+    expect(notice?.textContent).toMatch(/unreviewed first draft/i);
+    expect(notice?.textContent).toMatch(/may still be charged/i);
+    expect(container.textContent).not.toMatch(/debate_draft_only|standard response/);
+    expect(container.textContent?.split('Here is an answer')).toHaveLength(2);
+  });
+
   it('labels a local image placeholder as a free preview, not a model result', () => {
     const message: Message = {
       role: 'assistant', content: 'Preview placeholder', timestamp: 1700000000000,
@@ -139,6 +154,7 @@ describe('ChatMessageItem', () => {
   });
 
   it('renders MessageActionToolbar on assistant message and invokes onRegenerate and onFeedback', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
     const onRegenerate = vi.fn();
     const onFeedback = vi.fn();
 
@@ -339,12 +355,45 @@ describe('ChatMessageItem', () => {
     expect(comparison?.textContent).toContain('$0.0123 · settled');
     expect(comparison?.textContent).toContain('Cost unknown');
   });
+
+  it('never rounds tiny charges down to zero or treats missing image pricing as free', () => {
+    const message: Message = {
+      role: 'assistant', content: 'Compare', timestamp: 1700000000000,
+      comparisonResults: {
+        modelA: { model: 'model-a', content: 'A', cost: 0.000012, costStatus: 'settled', status: 'completed' },
+        modelB: { model: 'model-b', content: 'B', cost: NaN, costStatus: 'estimated', status: 'completed' },
+      },
+    };
+    const props = { index: 0, isStreaming: false, isWaitingFirstToken: false,
+      defaultModelColor: '#4ECDC4', isMetadataExpanded: false, onToggleMetadata: vi.fn() };
+    root = render(<ChatMessageItem message={message} {...props} />);
+    expect(container.querySelector('.comparison-results-container')?.textContent).toContain('$0.000012 · settled');
+    expect(container.querySelector('.comparison-results-container')?.textContent).toContain('Cost unknown');
+    act(() => root!.render(<ChatMessageItem message={{
+      role: 'assistant', content: 'Image', timestamp: 1700000000000,
+      metadata: { imageGeneration: { imageUrl: 'data:image/png;base64,AA==', prompt: 'sky',
+        modelId: 'example-model', costUsd: NaN, isMock: false } },
+    }} {...props} />));
+    expect(container.querySelector('.generated-image-card')?.textContent).toContain('Cost unknown');
+  });
 });
 
 describe('Responsive transcript interactions', () => {
   const defaults = { index: 1, isStreaming: false, isWaitingFirstToken: false,
     defaultModelColor: '#4ECDC4', isMetadataExpanded: false, onToggleMetadata: vi.fn() };
   const answer: Message = { role: 'assistant', content: 'An answer', timestamp: 1700000000000 };
+
+  it('distinguishes a stopped partial response from a model that never answered', () => {
+    root = render(<ChatMessageItem {...defaults} message={{ ...answer, comparisonResults: {
+      modelA: { model: 'test-a', content: 'First words', status: 'stopped', hasResponse: true },
+      modelB: { model: 'test-b', content: 'Stopped before arrival.', status: 'stopped', hasResponse: false },
+    } }} />);
+    expect(container.querySelector('.model-a [role=status]')?.textContent).toBe('Stopped · partial response');
+    expect(container.querySelector('.model-b [role=status]')?.textContent).toBe('Stopped before a response');
+    expect(container.querySelectorAll('.model-b button:enabled')).toHaveLength(0);
+    expect(container.querySelector('.model-a button:enabled')?.textContent).toBe('Copy response');
+    expect(container.querySelectorAll('.comparison-footer button[aria-pressed]:enabled')).toHaveLength(0);
+  });
 
   it('restores a preferred response and allows inspection without changing the vote', () => {
     const onSelectComparisonPreference = vi.fn();

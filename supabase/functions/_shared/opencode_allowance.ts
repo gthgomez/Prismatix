@@ -15,7 +15,7 @@ export async function checkOpenCodeGoAllowance(apiKey: string, fetchFn: typeof f
     if (!response.ok) return response.status >= 500 || response.status === 429 ? 'unavailable' : 'unverified';
     const usage = object(object(await response.json())?.usage);
     const meters = ['rolling', 'weekly', 'monthly'].map((window) => object(usage?.[window]));
-    if (meters.some((meter) => !meter || !['ok', 'rate-limited'].includes(String(meter.status)))) return 'unverified';
+    if (meters.some((meter) => !meter || (meter.status !== 'ok' && meter.status !== 'rate-limited'))) return 'unverified';
     if (meters.some((meter) => meter?.status === 'rate-limited' || typeof meter?.percent !== 'number' ||
       !Number.isFinite(meter.percent) || meter.percent < 0 || meter.percent >= 100)) return 'restricted';
     return 'verified';

@@ -527,8 +527,22 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     },
   );
 
-  it('runs enabled debate: emits participant meta event, persists debate metadata, and orders terminal receipt before [DONE]', async () => {
+  it('refuses the existing incomplete BYOK inventory before admission or any provider charge', async () => {
     const calls = installFetchRecorder(createSupabaseAndProviderRoutes());
+    const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
+    const res = await handler(stagedRequest({
+      query: 'Debate the pros and cons of distributed consensus algorithms in high-throughput pipelines.',
+      mode: 'debate', debateProfile: 'general',
+    }));
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe('debate_unavailable');
+    expect(calls.some(c=>c.url.includes('opencode.ai'))).toBe(false);
+    expect(providerCalls(calls)).toHaveLength(0);
+    expect(calls.some(c=>c.url.includes('/rpc/px05_admit_execution'))).toBe(false);
+  });
+
+  it('preserves the completed BYOK draft and receipt without another request if peer providers fail', async () => {
+    const calls = peerFixture({ challengerFails: true });
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
 
     const req = routerRequest({
@@ -536,6 +550,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
       query: 'Debate the pros and cons of distributed consensus algorithms in high-throughput pipelines.',
       history: [],
       mode: 'debate',
+      modelOverride: 'anthropic:claude-haiku-5-5',
       debateProfile: 'general',
       platform: 'web',
     });
@@ -543,15 +558,15 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     const res = await handler(req);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/event-stream');
-    // The deployment-key-only OpenCode route is disabled; when the selected
-    // debate cascade cannot run solely with the user's keys, it degrades to a
-    // normal BYOK response instead of reaching for a server key.
+    // A paid primary replacement must never run after a peer fails.
+    expect(providerCalls(calls)).toHaveLength(3);
+    expect(providerCalls(calls).filter(c=>c.url.includes('api.anthropic.com'))).toHaveLength(1);
     expect(res.headers.get('X-Debate-Degraded')).toBe('true');
     expect(res.headers.get('X-Debate-Degraded-Reason')).toBeTruthy();
 
     const events = await readAllSseEvents(res);
     expect(events.length).toBeGreaterThan(0);
-    // The baseline BYOK response still emits a durable terminal receipt.
+    // The initial BYOK draft still emits a durable terminal receipt.
     const doneIndex = events.findIndex((e) => e.data.trim() === '[DONE]');
     expect(doneIndex).toBeGreaterThan(-1);
 
@@ -575,8 +590,8 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     expect(calls.some((c) => c.url.includes('opencode.ai'))).toBe(false);
   });
 
-  it('handles challenger upstream failure by degrading gracefully to single-model response while preserving receipt ordering', async () => {
-    const calls = installFetchRecorder(createSupabaseAndProviderRoutes({ challengerFails: true }));
+  it('uses the first draft verbatim after reviewer failure and preserves receipt ordering', async () => {
+    const calls = peerFixture({ challengerFails: true });
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
 
     const req = routerRequest({
@@ -584,6 +599,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
       query: 'Analyze the architectural trade-offs with challenger failure.',
       history: [],
       mode: 'debate',
+      modelOverride: 'anthropic:claude-haiku-5-5',
       debateProfile: 'general',
       platform: 'web',
     });
@@ -621,11 +637,17 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     expect(assistantPersistCall).toBeTruthy();
     const assistantBody = JSON.parse(assistantPersistCall!.body);
     expect(assistantBody.p_metadata?.debate?.degraded).toBe(true);
-    expect(assistantBody.p_metadata?.debate?.degradedReason).toBe('debate_pipeline_failed_or_timed_out');
+    expect(assistantBody.p_metadata?.debate?.degradedReason).toBe('debate_draft_only');
+    expect(assistantBody.p_content).toBe(proposal);
+    expect(assistantBody.p_metadata?.debate?.active).toBe(false);
+    expect(providerCalls(calls)).toHaveLength(3);
+    expect(modelRows(calls).filter(r=>r.p_status==='dispatched').map(r=>r.p_stage)).toEqual([
+      'debate-proposer','debate-challenger','debate-challenger',
+    ]);
   });
 
   it('handles finalization failure by never fabricating a completed receipt and enqueuing execution_finalize_failed', async () => {
-    const calls = installFetchRecorder(createSupabaseAndProviderRoutes({ finalizeFails: true }));
+    const calls = peerFixture({ finalizeFails: true });
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
 
     const req = routerRequest({
@@ -633,6 +655,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
       query: 'Debate consensus when finalization fails.',
       history: [],
       mode: 'debate',
+      modelOverride: 'anthropic:claude-haiku-5-5',
       debateProfile: 'general',
       platform: 'web',
     });
@@ -669,7 +692,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
   });
 
   it('handles receipt lookup failure by emitting zero synthetic receipts and enqueuing receipt_projection_failed', async () => {
-    const calls = installFetchRecorder(createSupabaseAndProviderRoutes({ receiptLookupFails: true }));
+    const calls = peerFixture({ receiptLookupFails: true });
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
 
     const req = routerRequest({
@@ -677,6 +700,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
       query: 'Debate consensus when receipt lookup fails.',
       history: [],
       mode: 'debate',
+      modelOverride: 'anthropic:claude-haiku-5-5',
       debateProfile: 'general',
       platform: 'web',
     });
@@ -711,7 +735,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
   });
 
   it('handles both finalization and receipt lookup failure gracefully with zero synthetic receipts and preserved [DONE]', async () => {
-    const calls = installFetchRecorder(createSupabaseAndProviderRoutes({ finalizeFails: true, receiptLookupFails: true }));
+    const calls = peerFixture({ finalizeFails: true, receiptLookupFails: true });
     const handler = await loadServeHandler(ROUTER_ENTRY, BASE_ROUTER_ENV);
 
     const req = routerRequest({
@@ -719,6 +743,7 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
       query: 'Debate consensus when both DB calls fail.',
       history: [],
       mode: 'debate',
+      modelOverride: 'anthropic:claude-haiku-5-5',
       debateProfile: 'general',
       platform: 'web',
     });
@@ -873,5 +898,122 @@ describe('Deterministic Enabled-Debate Handler Integration', () => {
     const stage2Cap = budget.clampTokenCap(1000, 0.40, 3000, 0.20);
     expect(stage2Cap).toBe(0);
     expect(budget.remainingUsd()).toBe(0);
+  });
+});
+// Every dispatch is a synthetic fetch observed at the actual handler boundary.
+const peerRoutes = [
+  servingRouteFixture('anthropic', 'claude-haiku-5-5'),
+  servingRouteFixture('openai', 'gpt-6-luna'),
+  { ...servingRouteFixture('openrouter', 'deepseek/deepseek-v4-1-flash'), canonicalId: 'deepseek-v4-1-flash' },
+];
+const proposal = 'The completed first draft.';
+const providerCalls = (calls: FetchCall[]) => calls.filter((c) =>
+  c.method === 'POST' && /api\.anthropic\.com|api\.openai\.com|openrouter\.ai|opencode\.ai|generativelanguage\.googleapis\.com/.test(c.url));
+const modelRows = (calls: FetchCall[]) => calls.filter((c)=>c.url.includes('/rpc/px03_record_model_call')).map(c=>JSON.parse(c.body));
+const chargeQuery = 'Analyze and compare the tradeoffs, benefits, risks and costs of an in-memory cache and a file based cache for a document management service. Include edge cases and recommend a policy.';
+
+function peerFixture(options: RouteOptions & { proposerFails?: boolean; missingPeer?: boolean } = {}) {
+  const fallback = createSupabaseAndProviderRoutes(options);
+  let primary = 0;
+  return installFetchRecorder((call) => {
+    if (call.url.includes('/rpc/get_user_provider_config')) {
+      return jsonResponse({default_provider:'anthropic',providers: (options.missingPeer?peerRoutes.slice(0,1):peerRoutes).map(r=>providerRow(r))});
+    }
+    if (call.url.includes('api.anthropic.com') && ++primary===1) {
+      return options.proposerFails ? new Response('unavailable',{status:500}) : anthropicSseResponse(proposal);
+    }
+    if (call.url.includes('api.openai.com') || call.url.includes('openrouter.ai')) {
+      if(options.challengerFails) return new Response('unavailable',{status:503});
+      return call.url.includes('api.openai.com') ? opencodeResponsesSseResponse('Peer review A') : openaiSseResponse('Peer review B');
+    }
+    return fallback(call);
+  });
+}
+function stagedRequest(extra: Record<string,unknown>) {
+  return routerRequest({ conversationId:CONVERSATION_ID,query:chargeQuery,history:[],platform:'web',...extra });
+}
+describe('No implicit multi-call execution or charged recovery', () => {
+  afterEach(()=>{vi.restoreAllMocks()});
+  it('honors the documented legacy debate toggle with available peers', async () => {
+    const calls = peerFixture();
+    const handler = await loadServeHandler(ROUTER_ENTRY, { ...BASE_ROUTER_ENV, ENABLE_DEBATE_MODE: 'true' });
+    const res = await handler(stagedRequest({ platform: 'mobile', modelOverride: 'debate' }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(res.headers.get('X-Debate-Mode')).toBe('true');
+    expect(res.headers.get('X-Model-Override')).toBe('debate:general');
+    await readAllSseEvents(res);
+    expect(providerCalls(calls).length).toBeGreaterThanOrEqual(3);
+    expect(modelRows(calls).filter(r => r.p_status === 'dispatched')).toHaveLength(providerCalls(calls).length);
+  });
+  it.each([undefined,'off','auto'])('only the explicit Auto choice opts in when the server threshold is crossed (%s)',async (mode)=>{
+    const calls=peerFixture();
+    const handler=await loadServeHandler(ROUTER_ENTRY,{...BASE_ROUTER_ENV,ENABLE_DEBATE_AUTO:'true',DEBATE_COMPLEXITY_THRESHOLD:'1'});
+    const res=await handler(stagedRequest({mode}));
+    expect(res.status).toBe(200);
+    await readAllSseEvents(res);
+    if(mode==='auto') expect(providerCalls(calls).length).toBeGreaterThanOrEqual(3);
+    else expect(providerCalls(calls)).toHaveLength(1);
+    expect(res.headers.get('X-Debate-Mode')==='true').toBe(mode==='auto');
+  });
+  it.each(['unavailable','off','compare','smd'])('rejects %s before booking a different paid route',async cause=>{
+    const calls=peerFixture({missingPeer:cause==='unavailable'});
+    const handler=await loadServeHandler(ROUTER_ENTRY,{...BASE_ROUTER_ENV,ENABLE_DEBATE_MODE:cause==='off'?'false':'true'});
+    const res=await handler(stagedRequest({
+      mode:cause==='smd'?'smd_light':'debate',
+      ...(cause==='compare'?{comparisonGroupId:'33333333-3333-4333-8333-333333333333'}:{}),
+      modelOverride:'anthropic:claude-haiku-5-5',
+    }));
+    if(res.ok) await readAllSseEvents(res);
+    expect(providerCalls(calls)).toHaveLength(0);
+    expect(modelRows(calls)).toEqual([]);
+    expect(calls.some(c=>/px03_create_execution|px05_admit_execution|px07_persist_message/.test(c.url))).toBe(false);
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe(cause==='smd'?'smd_unavailable':'debate_unavailable');
+  });
+  it('does not resubmit the prompt after a failed proposer',async()=>{
+    const calls=peerFixture({proposerFails:true});
+    const handler=await loadServeHandler(ROUTER_ENTRY,BASE_ROUTER_ENV);
+    const res=await handler(stagedRequest({mode:'debate',modelOverride:'anthropic:claude-haiku-5-5'}));
+    if(res.ok) await readAllSseEvents(res);
+    expect(providerCalls(calls)).toHaveLength(1);
+    const rows = modelRows(calls);
+    expect(rows.filter(r=>r.p_status==='dispatched').map(r=>r.p_stage)).toEqual(['debate-proposer']);
+    expect(rows.every(r=>r.p_stage==='debate-proposer' && r.p_attempt_number===1)).toBe(true);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({code:'review_incomplete',executionId:EXECUTION_ID});
+    expect(calls.some(c=>c.url.includes('/rpc/px05_commit_from_ledger'))).toBe(true);
+    expect(calls.some(c=>c.url.includes('/rpc/px03_finalize_execution') && JSON.parse(c.body).p_status==='failed')).toBe(true);
+  });
+  it.each(['draft','skeptic','synthesis','success'] as const)('never retries or replaces a failed structured stage (%s)', async scenario=>{
+    const handler=await loadServeHandler(ROUTER_ENTRY,{...BASE_ROUTER_ENV,ENABLE_SMD_LIGHT:'true',ENABLE_GOOGLE:'true'});
+    const route=servingRouteFixture('google','gemini-3.8-flash');
+    const fallback=createSupabaseAndProviderRoutes();
+    let count=0;
+    const calls=installFetchRecorder(call=>{
+      if(call.url.includes('/rpc/get_user_provider_config')) return jsonResponse({default_provider:'google',providers:[providerRow(route),providerRow(peerRoutes[0]!)]});
+      if(!call.url.includes('generativelanguage.googleapis.com')) return fallback(call);
+      count++;
+      if(scenario==='draft'&&count===1) return new Response('rejected',{status:503});
+      const skeptic={issues:[]};
+      const synth={accepted_changes:[],rejected_criticisms:[],unresolved_risks:[],rewrite_instructions:[],should_rewrite:false,overall_confidence:'high'};
+      const invalid=(count===2&&scenario==='skeptic')||(count===3&&scenario==='synthesis');
+      const text=count===1||count===4?'Synthetic answer':invalid?'{}':JSON.stringify(count===2?skeptic:synth);
+      const frame={candidates:[{content:{parts:[{text}]},finishReason:'STOP'}],usageMetadata:{promptTokenCount:60,candidatesTokenCount:15,totalTokenCount:75}};
+      return call.url.includes('streamGenerateContent') ? new Response('data: '+JSON.stringify(frame)+'\n\n',{headers:{'content-type':'text/event-stream'}}) : jsonResponse(frame);
+    });
+    const res=await handler(stagedRequest({mode:'smd_light'}));
+    if(res.ok) await readAllSseEvents(res);
+    const expected={draft:1,skeptic:2,synthesis:3,success:4}[scenario];
+    const stages=modelRows(calls);
+    expect(providerCalls(calls).map(c=>new URL(c.url).host)).toEqual(Array(expected).fill('generativelanguage.googleapis.com'));
+    const expectedStages=['smd-draft','smd-skeptic','smd-synth','smd-formatter'].slice(0,expected);
+    expect(stages.filter(r=>r.p_status==='dispatched').map(r=>r.p_stage)).toEqual(expectedStages);
+    expect(stages.every(r=>expectedStages.includes(r.p_stage))).toBe(true);
+    expect(stages.every(r=>r.p_attempt_number===1)).toBe(true);
+    expect(res.status).toBe(scenario==='success'?200:502);
+    if(scenario==='success') expect(res.headers.get('X-SMD-Mode')).toBe('true');
+    else expect(await res.json()).toMatchObject({code:'review_incomplete',executionId:EXECUTION_ID});
+    expect(calls.some(c=>c.url.includes('/rpc/px05_commit_from_ledger'))).toBe(true);
   });
 });

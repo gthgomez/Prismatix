@@ -30,7 +30,8 @@ function tryParseJson(input: string): unknown | undefined {
 export interface NormalizedProxyStreamParams {
   upstreamBody: ReadableStream<Uint8Array>;
   extractDeltas: (payload: unknown) => string[];
-  isComplete?: () => boolean;
+  /** Provider completion check. Only chat-compatible routes can finish with [DONE] alone. */
+  isComplete?: (doneSeen: boolean) => boolean;
   onDelta: (delta: string) => void;
   onComplete: () =>
     | Promise<{ receipt?: TerminalReceipt } | void>
@@ -86,14 +87,20 @@ export function createNormalizedProxyStream(
     );
   };
 
-  const handleEvent = (event: SseEvent): boolean => {
-    if (event.comment) return false;
-    if (isDoneData(event)) return true;
+  let doneSeen = false;
+  const handleEvent = (event: SseEvent): void => {
+    if (event.comment) return;
+    if (event.event === 'error') throw new Error('provider_stream_failed');
+    if (!event.data.trim()) return;
+    if (doneSeen) throw new Error('provider_stream_incomplete');
+    if (isDoneData(event)) {
+      doneSeen = true;
+      return;
+    }
     const payload = tryParseJson(event.data);
-    if (!payload) return false;
+    if (payload === undefined) throw new Error('provider_stream_malformed');
     const deltas = params.extractDeltas(payload);
     for (const delta of deltas) emitDelta(delta);
-    return false;
   };
 
   const runComplete = async (): Promise<void> => {
@@ -146,6 +153,9 @@ export function createNormalizedProxyStream(
     terminalRan = true;
     clearHeartbeat();
     closed = true;
+    // Release only this branch. The router's independent usage reader must
+    // still consume late billing frames, including after an output limit.
+    void reader?.cancel().catch(() => {});
     if (controller) {
       try {
         controller.error(err);
@@ -182,26 +192,14 @@ export function createNormalizedProxyStream(
       }
 
       (async () => {
-        let doneSeen = false;
         try {
           for (;;) {
             const { done, value } = await reader!.read();
-            if (done) break;
-            if (!value) continue;
-            for (const event of parser.push(value)) {
-              if (handleEvent(event)) {
-                doneSeen = true;
-                break;
-              }
-            }
-            if (doneSeen) break;
+            for (const event of done ? parser.flush() : parser.push(value)) handleEvent(event);
+            // For provider streams, check the full response for late failures.
+            if (done || (doneSeen && !params.isComplete)) break;
           }
-          if (!doneSeen) {
-            for (const event of parser.flush()) {
-              handleEvent(event);
-            }
-          }
-          if (params.isComplete && !params.isComplete()) throw new Error('provider_stream_incomplete');
+          if (params.isComplete && !params.isComplete(doneSeen)) throw new Error('provider_stream_incomplete');
           await runComplete();
         } catch (err) {
           await runError(err);

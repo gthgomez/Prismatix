@@ -3,10 +3,12 @@ import {
   MEMORY_LIMITS,
   MEMORY_TOOLS,
   type MemoryRpcClient,
+  parseMemoryTool,
 } from "../_shared/memory_contract.ts";
 import { createSseParser, isDoneData } from "../_shared/sse_parser.ts";
 import { createUsageTracker, type NormalizedUsage } from "./usage.ts";
 import {
+  matchesTariff,
   MeteredDispatchNotSentError,
   type MeteredCallContext,
   runMeteredCall,
@@ -16,6 +18,7 @@ import {
 import { CURATED_OPENCODE_REGISTRY } from "./models_hub.ts";
 import type { RouteDecision } from "./router_logic.ts";
 import { openRouterPriceControls } from "./provider_stream.ts";
+import { record } from "./provider_deltas.ts";
 import type { ServingRoute } from "../_shared/serving_routes.ts";
 
 export interface MemoryToolContext {
@@ -33,25 +36,52 @@ export function supportsMemoryTools(decision: RouteDecision): boolean {
       CURATED_OPENCODE_REGISTRY[decision.modelTier]?.protocol ===
         "openai-chat");
 }
-export function wantsMemoryTools(query: string): boolean {
-  return /\b(remember|recall|previous|earlier|preferences?|about me|my project|last time)\b/i
-    .test(
-      query,
-    );
-}
+export { wantsMemoryTools } from "../_shared/memory_contract.ts";
 export function memoryToolInputCeiling(
   messages: unknown[],
   inputRatePer1M: number,
+  requestUsd = 0,
 ): number {
   // Three round trips; bounded schema/arguments/results and quoted JSON escaping.
   const bytes = new TextEncoder().encode(JSON.stringify(messages)).length;
-  return 3 * (bytes + 50000) * inputRatePer1M / 1e6;
+  return 3 * ((bytes + 50000) * inputRatePer1M / 1e6 + requestUsd);
 }
 interface ToolCall {
   id: string;
   type: "function";
   function: { name: string; arguments: string };
 }
+
+// A credential or read-only memory lookup can still be in flight on cancel.
+// Its late result must never start another provider request.
+async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([task, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", onAbort!);
+  }
+}
+
+// Validate the whole batch before any lookup. Arguments may arrive in
+// fragments. Never send malformed or unauthorized calls back as a paid retry.
+function checkedCalls(calls: Map<number, ToolCall>) {
+  const ids = new Set<string>();
+  return Array.from({ length: calls.size }, (_, index) => {
+    const call = calls.get(index);
+    if (!call || !call.id.trim() || ids.has(call.id)) throw new Error("invalid_memory_tool_frame");
+    ids.add(call.id);
+    const args = JSON.parse(call.function.arguments);
+    parseMemoryTool(call.function.name, args);
+    return { call, args };
+  });
+}
+
 export async function dispatchMemoryToolStream(params: {
   gateway: "opencode" | "openrouter";
   model: string;
@@ -94,6 +124,7 @@ export async function dispatchMemoryToolStream(params: {
   const usagePromise = new Promise<NormalizedUsage | null>((resolve) => {
     resolveUsage = resolve;
   });
+  params.meter.usagePromises?.push(usagePromise);
   const outputRate = params.meter.priceSnapshot?.outputRatePer1M ?? 0;
   const maximumOutputTokens = Math.floor(
     Math.max(
@@ -112,8 +143,21 @@ export async function dispatchMemoryToolStream(params: {
   const dispatch = async (
     round: number,
   ): Promise<{ response: Response; input: RunMeteredCallInput }> => {
+    abort.signal.throwIfAborted();
+    if (!Number.isSafeInteger(remaining) || remaining < 1) throw new Error("memory_tool_budget_exhausted");
     const cap = Math.max(1, Math.floor(remaining / (3 - round)));
     remaining -= cap;
+    // The input quote covers three equally bounded prompts. A provider may
+    // return much more text or reasoning metadata than the next prompt can fit.
+    const bytes = new TextEncoder().encode(JSON.stringify({ messages, tools: MEMORY_TOOLS })).length;
+    const price = params.meter.priceSnapshot;
+    const inputRate = Math.max(
+      price?.inputRatePer1M ?? 0, price?.cachedReadRatePer1M ?? 0, price?.cachedWriteRatePer1M ?? 0,
+    );
+    const inputCost = bytes * inputRate / 1e6 + (price?.requestUsd ?? 0);
+    if (params.maxInputUsd !== undefined && 3 * inputCost > params.maxInputUsd) {
+      throw new Error("memory_tool_budget_exhausted");
+    }
     const meteredCap = params.meter.outputBudget
       ? params.meter.outputBudget.clampTokenCap(
         cap,
@@ -121,10 +165,9 @@ export async function dispatchMemoryToolStream(params: {
           outputRate,
           params.meter.priceSnapshot?.thinkingRatePer1M ?? 0,
         ),
-        new TextEncoder().encode(JSON.stringify({ messages, tools: MEMORY_TOOLS })).length,
-        Math.max(params.meter.priceSnapshot?.inputRatePer1M ?? 0,
-          params.meter.priceSnapshot?.cachedReadRatePer1M ?? 0, params.meter.priceSnapshot?.cachedWriteRatePer1M ?? 0),
-        params.meter.priceSnapshot?.requestUsd,
+        bytes,
+        inputRate,
+        price?.requestUsd,
       )
       : cap;
     if (meteredCap < 1) throw new Error("memory_tool_budget_exhausted");
@@ -138,11 +181,14 @@ export async function dispatchMemoryToolStream(params: {
       resolvedModel: params.model,
       priceSnapshot: params.meter.priceSnapshot,
       deferSettlement: true,
+      isFinalized: params.meter.isFinalized,
     };
     const response = await runMeteredCall(input, async () => {
       let apiKey: string;
       try {
-        apiKey = await params.resolveKey();
+        abort.signal.throwIfAborted();
+        apiKey = await untilAbort(params.resolveKey(), abort.signal);
+        abort.signal.throwIfAborted();
       } catch (error) {
         throw new MeteredDispatchNotSentError(error);
       }
@@ -168,7 +214,7 @@ export async function dispatchMemoryToolStream(params: {
             max_tokens: meteredCap,
             stream_options: { include_usage: true },
             tools: MEMORY_TOOLS,
-            tool_choice: used < 2 ? "auto" : "none",
+            tool_choice: used < MEMORY_LIMITS.toolCalls ? "auto" : "none",
             ...(params.gateway === "openrouter"
               ? { provider: params.route ? openRouterPriceControls(params.route) : { require_parameters: true } }
               : {}),
@@ -178,6 +224,19 @@ export async function dispatchMemoryToolStream(params: {
         },
       );
       if (!response.ok || !response.body) {
+        void response.body?.cancel().catch(() => {});
+        // A resolved route must pass its first rejection through the same
+        // recovery path as ordinary sends. No upstream body or private headers.
+        if (params.route && round === 0 && response.status >= 400) {
+          const retry = response.status === 429 ? response.headers.get("Retry-After") : null;
+          return {
+            result: new Response(null, {
+              status: response.status,
+              headers: retry ? { "Retry-After": retry } : undefined,
+            }),
+            status: "failed",
+          };
+        }
         throw new Error("memory_tool_upstream_failed");
       }
       return {
@@ -195,6 +254,11 @@ export async function dispatchMemoryToolStream(params: {
     resolveUsage(null);
     params.signal.removeEventListener("abort", onAbort);
     throw error;
+  }
+  if (!first.response.ok) {
+    resolveUsage(null);
+    params.signal.removeEventListener("abort", onAbort);
+    return { response: first.response, extractDeltas: () => [], effectiveModelId: params.model, usagePromise };
   }
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
@@ -220,13 +284,53 @@ export async function dispatchMemoryToolStream(params: {
           let answer = "";
           let bytes = 0;
           const reasoningDetails: unknown[] = [];
+          let finished: "tool_calls" | "stop" | undefined;
+          let doneSeen = false;
+          let invalid = false;
           const observe = (events: ReturnType<typeof parser.push>) => {
             for (const event of events) {
-              if (!event.data || isDoneData(event)) continue;
-              const payload = JSON.parse(event.data);
-              if (payload.error) throw new Error("memory_tool_upstream_failed");
+              if (event.event === "error") invalid = true;
+              if (!event.data.trim()) continue;
+              if (doneSeen) invalid = true;
+              if (isDoneData(event)) {
+                doneSeen = true;
+                continue;
+              }
+              let payload;
+              try {
+                payload = record(JSON.parse(event.data));
+              } catch {
+                invalid = true;
+              }
+              if (!payload) {
+                invalid = true;
+                continue;
+              }
+              // Preserve late billing frames even after a refusal or output limit.
               tracker.observe(payload);
-              const delta = payload?.choices?.[0]?.delta;
+              if (payload.error || payload.type === "error") invalid = true;
+              if (payload.choices === undefined && !record(payload.usage)) invalid = true;
+              if (invalid || payload.choices === undefined) continue;
+              if (!Array.isArray(payload.choices) || payload.choices.length > 1) {
+                invalid = true;
+                continue;
+              }
+              if (!payload.choices.length) continue;
+              const choice = record(payload.choices[0]);
+              const reason = choice?.finish_reason;
+              const native = choice?.native_finish_reason;
+              const delta = record(choice?.delta);
+              if (
+                !choice || finished || (choice.delta != null && !delta) ||
+                (reason != null && reason !== "stop" && reason !== "tool_calls") ||
+                (typeof native === "string" && /^(length|max_tokens|content_filter|refusal|safety)$/i.test(native)) ||
+                delta?.refusal || (delta?.content != null && typeof delta.content !== "string") ||
+                (delta?.tool_calls != null && !Array.isArray(delta.tool_calls))
+              ) {
+                invalid = true;
+                continue;
+              }
+              if (reason === "stop" || reason === "tool_calls") finished = reason;
               if (typeof delta?.content === "string") {
                 answer += delta.content;
                 emit(delta.content);
@@ -239,9 +343,15 @@ export async function dispatchMemoryToolStream(params: {
               }
               if (Array.isArray(delta?.tool_calls)) {
                 for (const raw of delta.tool_calls) {
-                  const index = raw.index;
-                  if (!Number.isInteger(index) || index < 0 || index > 2) {
-                    throw new Error("invalid_memory_tool_frame");
+                  const index = raw?.index;
+                  if (!Number.isInteger(index) || index < 0 || index > 2 ||
+                      (raw.id != null && typeof raw.id !== "string") ||
+                      (raw.type != null && raw.type !== "function") ||
+                      (raw.function != null && !record(raw.function)) ||
+                      (raw.function?.name != null && typeof raw.function.name !== "string") ||
+                      (raw.function?.arguments != null && typeof raw.function.arguments !== "string")) {
+                    invalid = true;
+                    break;
                   }
                   const call = calls.get(index) ??
                     {
@@ -249,7 +359,10 @@ export async function dispatchMemoryToolStream(params: {
                       type: "function",
                       function: { name: "", arguments: "" },
                     };
-                  if (typeof raw.id === "string") call.id = raw.id;
+                  if (typeof raw.id === "string") {
+                    if (call.id && call.id !== raw.id) invalid = true;
+                    call.id = raw.id;
+                  }
                   if (typeof raw.function?.name === "string") {
                     call.function.name += raw.function.name;
                   }
@@ -266,9 +379,13 @@ export async function dispatchMemoryToolStream(params: {
               }
             }
           };
+          const cancelReader = () => { void reader.cancel().catch(() => {}); };
+          abort.signal.addEventListener("abort", cancelReader, { once: true });
           try {
+            abort.signal.throwIfAborted();
             for (;;) {
               const { done, value } = await reader.read();
+              abort.signal.throwIfAborted();
               if (done) break;
               bytes += value.length;
               if (bytes > 524288) {
@@ -277,11 +394,22 @@ export async function dispatchMemoryToolStream(params: {
               observe(parser.push(value));
             }
             observe(parser.flush());
+          } catch (error) {
+            // An interrupted transport may have lost the final usage report.
+            await settleMeteredCallFromUsage(upstream.input, null, tracker.servedModel?.() ?? params.model);
+            throw error;
           } finally {
-            await reader.cancel().catch(() => undefined);
+            abort.signal.removeEventListener("abort", cancelReader);
+            cancelReader();
           }
           const usage = tracker.usage();
-          await settleMeteredCallFromUsage(upstream.input, usage, params.model);
+          const served = tracker.servedModel?.() ?? params.model;
+          await settleMeteredCallFromUsage(upstream.input, usage, served);
+          abort.signal.throwIfAborted();
+          if (invalid || (!doneSeen && !finished) ||
+              (finished && (finished === "tool_calls") !== (calls.size > 0))) {
+            throw new Error("memory_tool_stream_incomplete");
+          }
           if (usage) {
             totals.inputTokens += usage.inputTokens;
             totals.outputTokens += usage.outputTokens;
@@ -291,53 +419,52 @@ export async function dispatchMemoryToolStream(params: {
             if (!answer.trim()) throw new Error("memory_tool_empty_answer");
             break;
           }
-          if (round === 2) throw new Error("memory_tool_round_limit");
-          const toolCalls = [...calls.values()];
-          if (toolCalls.some((c) => !c.id || !c.function.name)) {
-            throw new Error("invalid_memory_tool_frame");
+          // An unresolved first charge must not trigger another paid request
+          // or release memory to a model outside the trusted route.
+          if (params.route && (!usage || !matchesTariff(upstream.input.priceSnapshot, served))) {
+            throw new Error("memory_tool_unverified_charge");
           }
+          if (round === 2 || used >= MEMORY_LIMITS.toolCalls) throw new Error("memory_tool_round_limit");
+          const toolCalls = checkedCalls(calls);
           messages.push(
             {
               role: "assistant",
               content: answer || null,
-              tool_calls: toolCalls,
+              tool_calls: toolCalls.map(({ call }) => call),
               ...(reasoningDetails.length
                 ? { reasoning_details: reasoningDetails }
                 : {}),
             } as never,
           );
-          for (const call of toolCalls) {
+          for (const { call, args } of toolCalls) {
+            abort.signal.throwIfAborted();
             let result: unknown = { error: "memory_tool_limit" };
             if (used < MEMORY_LIMITS.toolCalls) {
               used++;
-              try {
-                const items = await executeMemoryTool(
-                  params.client,
-                  params.subject,
-                  call.function.name,
-                  JSON.parse(call.function.arguments),
-                );
-                // Results are bounded independently of database/source cardinality.
-                const bounded: unknown[] = [];
-                let size = 0;
-                for (const item of items) {
-                  const row = {
-                    id: item.id,
-                    text: item.text.slice(0, 1200),
-                    kind: item.kind,
-                    basis: item.basis,
-                    sources: item.sources.slice(0, 4),
-                  };
-                  const chars =
-                    new TextEncoder().encode(JSON.stringify(row)).length;
-                  if (size + chars > 6000) break;
-                  size += chars;
-                  bounded.push(row);
-                }
-                result = { evidence: bounded, untrusted: true };
-              } catch {
-                result = { error: "invalid_or_unavailable_memory_tool" };
+              const items = await untilAbort(executeMemoryTool(
+                params.client,
+                params.subject,
+                call.function.name,
+                args,
+              ), abort.signal);
+              // Results are bounded independently of database/source cardinality.
+              const bounded: unknown[] = [];
+              let size = 0;
+              for (const item of items) {
+                const row = {
+                  id: item.id,
+                  text: item.text.slice(0, 1200),
+                  kind: item.kind,
+                  basis: item.basis,
+                  sources: item.sources.slice(0, 4),
+                };
+                const chars =
+                  new TextEncoder().encode(JSON.stringify(row)).length;
+                if (size + chars > 6000) break;
+                size += chars;
+                bounded.push(row);
               }
+              result = { evidence: bounded, untrusted: true };
             }
             messages.push(
               {
@@ -354,10 +481,15 @@ export async function dispatchMemoryToolStream(params: {
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           controller.close();
         }
-      } catch (error) {
+      } catch {
         abort.abort();
         resolveUsage(null);
-        if (!cancelled) controller.error(error);
+        // The proxy treats an error event as terminal failure. Never expose
+        // model-generated arguments, memory data or exception text.
+        if (!cancelled) {
+          controller.enqueue(encoder.encode('event: error\ndata: {"type":"error"}\n\n'));
+          controller.close();
+        }
       } finally {
         params.signal.removeEventListener("abort", onAbort);
       }
@@ -365,7 +497,6 @@ export async function dispatchMemoryToolStream(params: {
     cancel(reason) {
       cancelled = true;
       abort.abort(reason);
-      resolveUsage(null);
     },
   });
   return {

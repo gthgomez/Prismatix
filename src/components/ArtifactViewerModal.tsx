@@ -1,6 +1,7 @@
 // src/components/ArtifactViewerModal.tsx
 // Dedicated artifact viewer, editor, version history, and sandboxed preview modal.
 
+import { WorkspaceDialog } from './WorkspaceDialog';
 import React, { useState } from 'react';
 import {
   type Artifact,
@@ -75,46 +76,34 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
   const isPreviewable = ['html', 'svg', 'md', 'markdown'].includes(currentArtifact.language.toLowerCase());
 
   return (
-    <div
-      className='modal-overlay artifact-modal-overlay'
-      role='dialog'
-      aria-modal='true'
-      aria-labelledby='artifact-title'
-      style={{
-        position: 'fixed',
-        inset: 0,
-        backgroundColor: 'rgba(0, 0, 0, 0.8)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        zIndex: 1100,
-        padding: '1rem',
-      }}
-    >
+    <WorkspaceDialog label={currentArtifact.title || 'Artifact viewer'} onClose={onClose} returnTo='message'>
       <div
         className='modal-card artifact-viewer-modal'
         style={{
-          background: 'var(--color-bg-primary, #18181b)',
+          background: '#18181b',
           border: '1px solid var(--color-border, #27272a)',
           borderRadius: 'var(--radius-lg, 12px)',
           width: '95%',
           maxWidth: '850px',
-          height: '80vh',
+          height: 'min(80dvh, 760px)',
+          maxHeight: '100%',
           display: 'flex',
           flexDirection: 'column',
           boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.6)',
-          overflow: 'hidden',
+          overflow: 'auto',
         }}
       >
         {/* Header */}
         <div
           style={{
-            padding: '1rem 1.25rem',
+            flexWrap: 'wrap',
+            gap: '0.5rem',
+            padding: '0.75rem',
             borderBottom: '1px solid var(--color-border, #27272a)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            backgroundColor: 'var(--color-bg-secondary, #202024)',
+            backgroundColor: '#202024',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -129,7 +118,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
             <button
               type='button'
               onClick={handleCopy}
@@ -137,7 +126,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                 padding: '0.35rem 0.65rem',
                 fontSize: '0.8rem',
                 borderRadius: '6px',
-                border: '1px solid #3f3f46',
+                border: '1px solid #8996ad',
                 background: 'transparent',
                 color: '#d1d5db',
                 cursor: 'pointer',
@@ -152,7 +141,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                 padding: '0.35rem 0.65rem',
                 fontSize: '0.8rem',
                 borderRadius: '6px',
-                border: '1px solid #3f3f46',
+                border: '1px solid #8996ad',
                 background: 'transparent',
                 color: '#d1d5db',
                 cursor: 'pointer',
@@ -176,12 +165,14 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
           style={{
             display: 'flex',
             borderBottom: '1px solid var(--color-border, #27272a)',
-            padding: '0 1.25rem',
+            flexWrap: 'wrap',
+            padding: '0 0.75rem',
             backgroundColor: 'rgba(0,0,0,0.2)',
           }}
         >
           <button
             type='button'
+            aria-pressed={activeTab === 'editor'}
             onClick={() => setActiveTab('editor')}
             style={{
               padding: '0.6rem 1rem',
@@ -198,6 +189,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
           {isPreviewable && (
             <button
               type='button'
+              aria-pressed={activeTab === 'preview'}
               onClick={() => setActiveTab('preview')}
               style={{
                 padding: '0.6rem 1rem',
@@ -214,6 +206,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
           )}
           <button
             type='button'
+            aria-pressed={activeTab === 'history'}
             onClick={() => setActiveTab('history')}
             style={{
               padding: '0.6rem 1rem',
@@ -230,7 +223,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ flex: '1 0 16rem', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
           {activeTab === 'editor' && (
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '1rem' }}>
               <textarea
@@ -245,10 +238,9 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                   padding: '1rem',
                   backgroundColor: '#0f0f11',
                   color: '#e4e4e7',
-                  border: '1px solid #27272a',
+                  border: '1px solid #8996ad',
                   borderRadius: '8px',
                   resize: 'none',
-                  outline: 'none',
                 }}
               />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.75rem' }}>
@@ -282,7 +274,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                 style={{
                   width: '100%',
                   height: '100%',
-                  border: '1px solid #27272a',
+                  border: '1px solid #8996ad',
                   borderRadius: '8px',
                   backgroundColor: '#ffffff',
                 }}
@@ -298,7 +290,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                     key={ver.versionNumber}
                     style={{
                       padding: '0.75rem 1rem',
-                      border: '1px solid #27272a',
+                      border: '1px solid #8996ad',
                       borderRadius: '8px',
                       backgroundColor: '#202024',
                       display: 'flex',
@@ -324,7 +316,7 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
                         style={{
                           padding: '0.35rem 0.75rem',
                           borderRadius: '6px',
-                          border: '1px solid #3f3f46',
+                          border: '1px solid #8996ad',
                           background: 'transparent',
                           color: '#4ECDC4',
                           cursor: 'pointer',
@@ -341,6 +333,6 @@ export const ArtifactViewerModal: React.FC<ArtifactViewerModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
 };

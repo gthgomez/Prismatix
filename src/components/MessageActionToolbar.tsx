@@ -2,22 +2,7 @@
 // Toolbar for message actions: Copy, Edit Prompt (user), Regenerate & Feedback (assistant)
 
 import React, { useEffect, useRef, useState } from 'react';
-import type { RouterModel } from '../types';
 import { defaultTTSPlaybackService, isTTSSupported, type TTSPlaybackState } from '../services/ttsPlaybackService';
-
-export interface QuickModelOption {
-  value: RouterModel | 'auto';
-  label: string;
-  badge?: string;
-}
-
-const REGENERATE_QUICK_MODELS: QuickModelOption[] = [
-  { value: 'auto', label: 'Auto Route', badge: 'Smart' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Fast' },
-  { value: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', badge: 'Fast' },
-  { value: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', badge: 'Reason' },
-  { value: 'gpt-6-sol', label: 'GPT-6 Sol', badge: 'Frontier' },
-];
 
 export interface MessageActionToolbarProps {
   role: 'user' | 'assistant';
@@ -29,7 +14,8 @@ export interface MessageActionToolbarProps {
   onEdit?: () => void;
   onBranch?: () => void;
   // Assistant actions
-  onRegenerate?: (modelOverride?: RouterModel) => void;
+  onRegenerate?: (modelOverride?: string) => void;
+  regenerateModels?: readonly { id: string; label: string }[];
   feedback?: 'up' | 'down';
   onFeedback?: (type: 'up' | 'down') => void;
   onOpenArtifact?: () => void;
@@ -45,6 +31,7 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
   onEdit,
   onBranch,
   onRegenerate,
+  regenerateModels = [],
   feedback,
   onFeedback,
   onOpenArtifact,
@@ -127,16 +114,15 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
     }
   };
 
-  const handleRegenerateClick = () => {
+  const regenerate = (model?: { id: string; label: string }) => {
     if (isStreaming || !onRegenerate) return;
+    const route = model ? ` with ${model.label}` : '';
+    if (!window.confirm(
+      `Regenerate this response${route}? This can incur new charges and replace this answer and any later messages in this view. Copy anything you want to keep first.`,
+    )) return;
     setIsMenuOpen(false);
-    onRegenerate();
-  };
-
-  const handleSelectModel = (modelValue: RouterModel | 'auto') => {
-    if (isStreaming || !onRegenerate) return;
-    setIsMenuOpen(false);
-    onRegenerate(modelValue === 'auto' ? undefined : modelValue);
+    if (model) onRegenerate(model.id);
+    else onRegenerate();
   };
 
   return (
@@ -192,7 +178,7 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
               <button
                 type='button'
                 className='message-action-btn message-regenerate-btn'
-                onClick={handleRegenerateClick}
+                onClick={() => regenerate()}
                 disabled={isStreaming}
                 title={isStreaming ? 'Generating response...' : 'Regenerate response'}
                 aria-label='Regenerate response'
@@ -205,32 +191,33 @@ export const MessageActionToolbar: React.FC<MessageActionToolbarProps> = ({
                 <span className='action-btn-label'>Regenerate</span>
               </button>
 
-              <button
-                type='button'
-                className='message-action-btn message-regenerate-menu-btn'
-                onClick={() => setIsMenuOpen((prev) => !prev)}
-                disabled={isStreaming}
-                aria-expanded={isMenuOpen}
-                title='Regenerate with different model'
-                aria-label='Regenerate with different model'
-              >
-                <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2.5' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                  <polyline points='6 9 12 15 18 9' />
-                </svg>
-              </button>
+              {regenerateModels.length > 0 && (
+                <button
+                  type='button'
+                  className='message-action-btn message-regenerate-menu-btn'
+                  onClick={() => setIsMenuOpen((prev) => !prev)}
+                  disabled={isStreaming}
+                  aria-expanded={isMenuOpen}
+                  title='Regenerate with different model'
+                  aria-label='Regenerate with different model'
+                >
+                  <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2.5' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+                    <polyline points='6 9 12 15 18 9' />
+                  </svg>
+                </button>
+              )}
 
-              {isMenuOpen && (
+              {isMenuOpen && regenerateModels.length > 0 && (
                 <div className='regenerate-model-dropdown' role='group' aria-label='Choose model to regenerate with'>
                   <div className='regenerate-dropdown-header'>Regenerate with:</div>
-                  {REGENERATE_QUICK_MODELS.map((opt) => (
+                  {regenerateModels.map((opt) => (
                     <button
-                      key={opt.value}
+                      key={opt.id}
                       type='button'
                       className='regenerate-dropdown-item'
-                      onClick={() => handleSelectModel(opt.value)}
+                      onClick={() => regenerate(opt)}
                     >
                       <span className='model-opt-name'>{opt.label}</span>
-                      {opt.badge && <span className='model-opt-badge'>{opt.badge}</span>}
                     </button>
                   ))}
                 </div>

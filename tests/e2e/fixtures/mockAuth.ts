@@ -195,6 +195,9 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
                 offeredByDefault: true,
                 defaultProvider: true,
                 status: 'enabled',
+                inventoryStatus: 'verified',
+                lastSuccessfulRefresh: new Date().toISOString(),
+                qualifiedModelCount: routes.length,
               },
             ],
             defaultProvider: 'openrouter',
@@ -218,6 +221,9 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
             offeredByDefault: true,
             defaultProvider: true,
             status: hasKey ? 'enabled' : 'not_configured',
+            inventoryStatus: hasKey ? 'verified' : 'not_configured',
+            lastSuccessfulRefresh: hasKey ? new Date().toISOString() : null,
+            qualifiedModelCount: hasKey ? routes.length : 0,
           },
         ],
         defaultProvider: 'openrouter',
@@ -328,7 +334,7 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
   });
 
   // Mock User Preferences REST API (Wave 2)
-  let savedPreferences = {
+  const initialPreferences = {
     user_id: MOCK_USER.id,
     preferences: {
       routingProfile: 'balanced',
@@ -337,13 +343,20 @@ export async function setupAuthenticatedMock(page: Page, options: MockAppOptions
     },
     updated_at: '2026-11-15T00:00:00Z',
   };
+  // A late write from an old session cannot become a different user's row.
+  const savedPreferences = new Map([[initialPreferences.user_id, initialPreferences]]);
   await page.route('**/rest/v1/user_preferences*', async (route) => {
-    if (route.request().method() === 'POST') savedPreferences = route.request().postDataJSON();
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(savedPreferences),
-    });
+    const request = route.request();
+    if (request.method() === 'POST') {
+      const row = request.postDataJSON();
+      if (!row?.user_id) return route.fulfill({ status: 400 });
+      savedPreferences.set(row.user_id, row);
+      return route.fulfill({ status: 201 });
+    }
+    const filter = new URL(request.url()).searchParams.get('user_id');
+    if (!filter?.startsWith('eq.')) return route.fulfill({ status: 400 });
+    const row = savedPreferences.get(filter.slice(3));
+    return route.fulfill({ json: row ? [row] : [] });
   });
 
   // Mock Router SSE streaming endpoint

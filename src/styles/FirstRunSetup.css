@@ -1,6 +1,19 @@
 .chat-container.is-empty.provider-setup-blocked .chat-messages:has(.first-run-card) {
   align-content: safe center;
 }
+@media (max-width: 480px) {
+  /* A floating browser or preview control may cover the only repair action.
+     Leave room to scroll it clear without shifting the centered card. */
+  .chat-messages:has(.first-run-card--compact) { position: relative; }
+  .chat-messages:has(.first-run-card--compact)::after {
+    content: '';
+    position: absolute;
+    inset-block-start: 100%;
+    inline-size: 1px;
+    block-size: 6rem;
+    pointer-events: none;
+  }
+}
 .empty-state .first-run-card > p {
   max-width: none;
 }
@@ -105,6 +118,11 @@
   .first-run-card .first-run-title { font-size: 1.5rem; margin-bottom: 0.25rem; }
   .first-run-card .first-run-desc { margin-bottom: 0.5rem; }
 }
+.first-run-input::placeholder {
+  color: var(--color-text-muted);
+  opacity: 1;
+}
+
 .first-run-input:focus {
   border-color: var(--color-primary, #4ecdc4);
   outline: 2px solid var(--color-focus);
@@ -176,7 +194,8 @@
 .chat-container.is-empty.provider-setup-blocked .chat-messages:has(.first-run-card) .first-run-card {
   width: 100%;
   margin: 0.2rem auto 0.4rem;
-  padding: clamp(1rem, 3cqi, 1.75rem);
+  padding: clamp(16px, 3cqi, 28px);
+  overflow-wrap: anywhere;
 }
 
 
@@ -203,4 +222,14 @@
 }
 .first-run-card .first-run-input-row > * {
   min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+}
+.first-run-card :is(.first-run-secondary-btn, .first-run-submit, .first-run-demo-link) {
+  padding-inline: min(1rem, 16px);
+  overflow-wrap: anywhere;
+}
+.first-run-card .first-run-demo-link {
+  min-height: 44px;
+  padding-inline-start: 0;
 }

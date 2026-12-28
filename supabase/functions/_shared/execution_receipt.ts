@@ -166,12 +166,12 @@ function parseUsd(value: number | string | null | undefined): number | undefined
 /** Token counts must be non-negative integers; anything else is unknown. */
 function parseTokenCount(value: number | string | null | undefined): number | undefined {
   if (typeof value === 'number') {
-    return Number.isInteger(value) && value >= 0 ? value : undefined;
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   }
   if (typeof value === 'string') {
-    if (value.trim() === '') return undefined;
+    if (!/^(?:0|[1-9]\d*)$/.test(value)) return undefined;
     const parsed = Number(value);
-    return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
   }
   return undefined;
 }
@@ -277,8 +277,9 @@ export function projectReceipt(payload: RawReceiptPayload): TerminalReceipt {
         servedModel: call.served_model,
         costStatus,
         totalCost: roundUsd(totalCost),
-        ...(usage ? { usage } : {}),
-        ...(costs ? { costs } : {}),
+        // Unsettled rows may contain SQL defaults for unknown measurements.
+        ...(costStatus === 'settled' && usage ? { usage } : {}),
+        ...(costStatus === 'settled' && costs ? { costs } : {}),
         ...(tariff ? { tariff } : {}),
       };
     }),

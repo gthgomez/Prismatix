@@ -227,3 +227,7 @@
   .search-modal-input { font-size: 16px; min-height: 44px; }
   .search-modal-close, .search-clear-btn { min-height: 44px; min-width: 44px; }
 }
+
+.search-result-head { flex-wrap: wrap; }
+.search-result-title { flex: 1 1 12rem; white-space: normal; overflow-wrap: anywhere; }
+.search-result-item.selected .search-result-snippet { -webkit-line-clamp: unset; }

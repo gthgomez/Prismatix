@@ -20,3 +20,12 @@
 .memory-settings small { color: var(--color-text-muted); }
 .memory-settings li div { display: flex; flex-wrap: wrap; margin-top: 0.5rem; }
 @media (forced-colors: active) { .memory-settings button, .memory-settings input, .memory-settings textarea, .memory-settings li, .memory-settings .memory-preference { background: Canvas; color: CanvasText; border-color: ButtonText; } }
+
+.memory-settings .memory-cost-note { color: var(--color-text-dim); margin-block: 0 1rem; }
+.memory-settings .memory-conflict { display: block; color: var(--color-text); font-size: 0.875rem; }
+.memory-settings li:has(.memory-conflict) { border-inline-start: 3px solid var(--color-warning); }
+.memory-settings :is(button, textarea, input):focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+@media (max-width: 768px), (pointer: coarse) {
+  .memory-settings :is(input, textarea) { font-size: 1rem; }
+  .memory-settings button:not(.provider-settings-close) { min-height: 44px; }
+}

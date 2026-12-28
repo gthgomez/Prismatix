@@ -4,6 +4,7 @@
 
 import '../styles/FirstRunSetup.css';
 import React, { useState } from 'react';
+import { providerIssueTitle, providerNeedingRepair, providerRepairStep, wellFormedProviderKey, PROVIDER_KEY_FORMAT } from './providerRecovery';
 import type { ProviderPlugins } from '../hooks/useProviderPlugins';
 
 interface FirstRunSetupCardProps {
@@ -22,12 +23,12 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [statusTone, setStatusTone] = useState<'success' | 'pending' | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const savedButDisabled = plugins.providers.find((provider) => provider.hasKey && !(provider.userEnabled ?? provider.enabled));
-  const savedWithoutRoute = plugins.providers.find((provider) => provider.hasKey && provider.userEnabled && !provider.enabled && provider.id !== 'brave');
+  const repair = providerNeedingRepair(plugins.providers);
+  const malformed = apiKey.length > 0 && !wellFormedProviderKey(apiKey);
 
   const handleQuickConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiKey.trim()) return;
+    if (isSubmitting || !wellFormedProviderKey(apiKey)) return;
 
     setIsSubmitting(true);
     setStatusMessage('Checking your OpenRouter key…');
@@ -72,18 +73,12 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
     }
   };
 
-  if (savedButDisabled || savedWithoutRoute) {
+  if (repair) {
     return (
       <section className='first-run-card first-run-card--compact' role='region' aria-label='AI Provider Setup Guide'>
         <p className='first-run-welcome'>Provider setup</p>
-        <h2 className='first-run-title'>
-          {savedWithoutRoute ? `${savedWithoutRoute.label} has no ready models` : `${savedButDisabled?.label} is saved but turned off`}
-        </h2>
-        <p className='first-run-desc'>
-          {savedWithoutRoute
-            ? 'Open Provider Settings to refresh the model inventory, update the key or choose another provider.'
-            : 'Open Provider Settings to turn it on or choose another provider.'}
-        </p>
+        <h2 className='first-run-title'>{providerIssueTitle(repair)}</h2>
+        <p className='first-run-desc'>{providerRepairStep(repair)}</p>
         <div className='first-run-actions'>
           <button type='button' className='first-run-submit' onClick={onOpenSettings}>
             Open Provider Settings
@@ -128,17 +123,18 @@ export const FirstRunSetupCard: React.FC<FirstRunSetupCardProps> = ({
               }}
               disabled={isSubmitting}
               autoComplete='off'
-              aria-invalid={!!errorMessage}
-              aria-describedby={errorMessage ? 'first-run-error first-run-key-hint' : 'first-run-key-hint'}
+              aria-invalid={malformed || !!errorMessage}
+              aria-describedby={[malformed && 'first-run-format', errorMessage && 'first-run-error', 'first-run-key-hint'].filter(Boolean).join(' ')}
             />
             <button
               type='submit'
               className='first-run-submit'
-              disabled={isSubmitting || apiKey.trim().length < 8}
+              disabled={isSubmitting || !apiKey || malformed}
             >
               {isSubmitting ? 'Checking…' : 'Connect provider'}
             </button>
           </div>
+          {malformed && <span id='first-run-format' className='first-run-hint' role='status'>{PROVIDER_KEY_FORMAT}</span>}
           <span id='first-run-key-hint' className='first-run-hint'>
             Need a key? Get one at{' '}
             <a

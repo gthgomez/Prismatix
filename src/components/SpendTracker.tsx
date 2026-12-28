@@ -1,4 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import '../styles/SpendTracker.css';
+import { MODEL_CATALOG } from '../modelCatalog';
 import { CONFIG } from '../config';
 import { formatUsd } from '../utils/costFormat';
 import { supabase } from '../lib/supabase';
@@ -7,6 +9,7 @@ import {
   fetchAuthoritativeCostLogs,
   filterAndGroupSpend,
   getFinanceStore,
+  rangeStartUtc,
   type DateRangeFilter,
   type GroupByFilter,
   type SpendStats,
@@ -54,49 +57,51 @@ function parseQualifiedSpend(value: unknown): QualifiedSpend | null {
 }
 
 // Keep the ledger's six decimals for sub-cent spend, including the header.
-// Larger amounts retain the compact header and the usual detail precision.
+// Larger amounts use additional detail precision only when four digits would lose money.
 function formatSpend(value: number | null, compact = false): string {
   if (value !== null && value >= 0.000001 && value < 0.01) return `$${value.toFixed(6)}`;
   if (compact && value !== null && Number.isFinite(value) && (value === 0 || value >= 0.01)) {
     return `$${value.toFixed(2)}`;
   }
+  if (value !== null && value >= 0.01 && Number(value.toFixed(4)) !== value) return `$${value.toFixed(6)}`;
   return formatUsd(value);
+}
+
+function cacheAge(store: ReturnType<typeof getFinanceStore>): string {
+  const updated = Date.parse(store.cachedAt ?? '');
+  if (!Number.isFinite(updated) || updated > Date.now()) {
+    const latest = store.history.reduce((time, row) => Math.max(time, Date.parse(row.date)), 0);
+    return latest ? `Last update unknown. Latest receipt ${new Date(latest).toISOString().slice(0, 10)} UTC` : 'Last update unknown';
+  }
+  const minutes = Math.floor((Date.now() - updated) / 60_000);
+  if (minutes < 1) return 'Updated just now';
+  if (minutes < 60) return `Updated ${minutes} min ago`;
+  if (minutes < 1440) return `Updated ${Math.floor(minutes / 60)} h ago`;
+  return `Updated ${new Date(updated).toLocaleString()}`;
+}
+
+function ModelLabel({ id }: { id: string }) {
+  if (!id || id === 'Unreported model') return <strong>Unreported model</strong>;
+  const model = Object.prototype.hasOwnProperty.call(MODEL_CATALOG, id) ? MODEL_CATALOG[id as keyof typeof MODEL_CATALOG] : undefined;
+  return <span><strong>{model?.name ?? 'Historical model'}</strong><small>Recorded ID {id}</small></span>;
 }
 
 const SpendCard: React.FC<{ label: string; value: number | null; qualified?: SpendQualification }> = ({ label, value, qualified }) => (
   <div className='spend-card'>
-    <div className='spend-label'>{label}</div>
-    <div className='spend-value'>{formatSpend(value)}</div>
+    <div className='spend-card-heading'>
+      <div className='spend-label'>{label}</div>
+      <div className='spend-value'>{formatSpend(value)}</div>
+    </div>
     {qualified && <div className='spend-card-breakdown'>
-      <span>Recorded as settled {formatSpend(qualified.settled)}</span>
-      <span>Pending {formatSpend(qualified.pending)}</span>
-      <span>Legacy estimate {formatSpend(qualified.estimatedLegacy)}</span>
+      <span>Recorded as settled <b>{formatSpend(qualified.settled)}</b></span>
+      <span>Pending <b>{formatSpend(qualified.pending)}</b></span>
+      <span>Legacy estimate <b>{formatSpend(qualified.estimatedLegacy)}</b></span>
     </div>}
   </div>
 );
 
-export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }) => {
-  const [stats, setStats] = useState<SpendStats>(EMPTY_STATS);
-  const [qualifiedStats, setQualifiedStats] = useState<QualifiedSpend | null>(null);
-  const [isOpen, setIsOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'breakdown'>('overview');
-  const [dateRange, setDateRange] = useState<DateRangeFilter>('all');
-  const [groupBy, setGroupBy] = useState<GroupByFilter>('model');
-  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('syncing');
-  const [syncMessage, setSyncMessage] = useState('');
-  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
-  const [exportError, setExportError] = useState('');
-  const refreshCycleRef = useRef(0);
-  const refreshTimersRef = useRef<number[]>([]);
-  const activeRequestIdRef = useRef(0);
-  const widgetRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const close = () => {
-    setIsOpen(false);
-    triggerRef.current?.focus();
-  };
-
-  const fetchServerStats = async (): Promise<{ stats: SpendStats; qualified: QualifiedSpend | null } | null> => {
+async function fetchServerStats(userId?: string): Promise<{ stats: SpendStats; qualified: QualifiedSpend | null } | null> {
+  try {
     const {
       data: { session },
       error: sessionError,
@@ -109,41 +114,68 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
     const base = CONFIG.SUPABASE_URL.replace(/\/$/, '');
     const endpoint = `${base}/functions/v1/spend_stats`;
 
-    try {
-      const response = await fetch(endpoint, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-          ...(CONFIG.SUPABASE_ANON_KEY ? { apikey: CONFIG.SUPABASE_ANON_KEY } : {}),
-        },
-      });
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        ...(CONFIG.SUPABASE_ANON_KEY ? { apikey: CONFIG.SUPABASE_ANON_KEY } : {}),
+      },
+    });
 
-      if (!response.ok) return null;
+    if (!response.ok) return null;
 
-      const data = await response.json() as Record<string, unknown>;
-      const today = nonNegativeNumber(data.today);
-      const thisWeek = nonNegativeNumber(data.thisWeek);
-      const thisMonth = nonNegativeNumber(data.thisMonth);
-      const allTime = nonNegativeNumber(data.allTime);
-      const lastMessageCost = nonNegativeNumber(data.lastMessageCost);
-      const messageCount = nonNegativeNumber(data.messageCount);
-      if (today === null || thisWeek === null || thisMonth === null || allTime === null
-        || lastMessageCost === null || messageCount === null || !Number.isSafeInteger(messageCount)) return null;
-      return {
-        stats: { today, thisWeek, thisMonth, allTime, lastMessageCost, messageCount },
-        qualified: parseQualifiedSpend(data.qualified),
-      };
-    } catch {
-      return null;
-    }
+    const data = await response.json() as Record<string, unknown>;
+    const today = nonNegativeNumber(data.today);
+    const thisWeek = nonNegativeNumber(data.thisWeek);
+    const thisMonth = nonNegativeNumber(data.thisMonth);
+    const allTime = nonNegativeNumber(data.allTime);
+    const lastMessageCost = nonNegativeNumber(data.lastMessageCost);
+    const messageCount = nonNegativeNumber(data.messageCount);
+    if (today === null || thisWeek === null || thisMonth === null || allTime === null
+      || lastMessageCost === null || messageCount === null || !Number.isSafeInteger(messageCount)) return null;
+    const totals = { today, thisWeek, thisMonth, allTime, lastMessageCost, messageCount };
+    const breakdown = parseQualifiedSpend(data.qualified);
+    const consistent = breakdown && (Object.keys(breakdown) as SpendPeriod[]).every(period => {
+      const { settled, pending, estimatedLegacy } = breakdown[period];
+      return Math.abs(settled + pending + estimatedLegacy - totals[period]) < 0.0000005;
+    });
+    return { stats: totals, qualified: consistent ? breakdown : null };
+  } catch {
+    return null;
+  }
+}
+
+export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }) => {
+  const [stats, setStats] = useState<SpendStats>(EMPTY_STATS);
+  const [qualifiedStats, setQualifiedStats] = useState<QualifiedSpend | null>(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'overview' | 'breakdown'>('overview');
+  const [dateRange, setDateRange] = useState<DateRangeFilter>('all');
+  const [groupBy, setGroupBy] = useState<GroupByFilter>('model');
+  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('syncing');
+  const [syncMessage, setSyncMessage] = useState('');
+  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const panelId = React.useId();
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const refreshCycleRef = useRef(0);
+  const refreshTimersRef = useRef<number[]>([]);
+  const activeRequestIdRef = useRef(0);
+  const widgetRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = () => {
+    setIsOpen(false);
+    triggerRef.current?.focus();
   };
 
-  const refreshStats = async () => {
+  const refreshStats = useCallback(async () => {
     const requestId = ++activeRequestIdRef.current;
     setSyncState('syncing');
     setSyncMessage('');
 
-    const serverStats = await fetchServerStats();
+    const serverStats = await fetchServerStats(userId);
     if (activeRequestIdRef.current !== requestId) {
       return;
     }
@@ -158,7 +190,7 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
 
     setSyncState('error');
     setSyncMessage('Unable to sync spend right now.');
-  };
+  }, [userId]);
 
   useEffect(() => {
     refreshCycleRef.current += 1;
@@ -180,12 +212,30 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
     }
 
     return () => {
+      activeRequestIdRef.current += 1;
       for (const timeoutId of refreshTimersRef.current) {
         window.clearTimeout(timeoutId);
       }
       refreshTimersRef.current = [];
     };
-  }, [refreshKey, userId]);
+  }, [refreshKey, refreshStats]);
+
+  useEffect(() => {
+    let timer: number;
+    const scheduleMidnight = () => {
+      const now = new Date();
+      const midnight = new Date(now);
+      midnight.setUTCHours(24, 0, 0, 0);
+      timer = window.setTimeout(() => {
+        setLastSyncAt(null);
+        setQualifiedStats(null);
+        void refreshStats();
+        scheduleMidnight();
+      }, midnight.getTime() - now.getTime());
+    };
+    scheduleMidnight();
+    return () => window.clearTimeout(timer);
+  }, [refreshStats]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -210,6 +260,29 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
   // the routing mode (the thing that actually changes behaviour) leads.
   const isQuiet = stats.today === 0 && syncState !== 'error';
 
+  const local = isOpen && activeTab === 'breakdown' ? getFinanceStore(userId) : null;
+  const groups = local ? filterAndGroupSpend(local.history, dateRange, groupBy) : [];
+  const range = activeTab === 'breakdown' ? dateRange : 'all';
+  const start = rangeStartUtc(range);
+  const csvScope = start ? `since ${start.slice(0, 10)} UTC` : 'for all time';
+  const headerTotal = lastSyncAt ? formatSpend(stats.today, true) : '—';
+  const exportLedger = async () => {
+    if (!userId || exporting) return;
+    setExporting(true);
+    setExportError('');
+    try {
+      const logs = await fetchAuthoritativeCostLogs(supabase, { userId, since: start });
+      // A switch or sign-out while pages were loading must cancel the download.
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (error || session?.user.id !== userId || !widgetRef.current) return;
+      downloadSpendCsv(logs);
+    } catch {
+      setExportError('Complete server cost records could not be loaded. Retry when connected.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className='spend-widget' ref={widgetRef} onKeyDown={(event) => {
       if (event.key === 'Escape' && isOpen && !event.defaultPrevented) {
@@ -223,510 +296,112 @@ export const SpendTracker: React.FC<SpendTrackerProps> = ({ refreshKey, userId }
         ref={triggerRef}
         onClick={() => setIsOpen((prev) => !prev)}
         aria-expanded={isOpen}
-        title='View spend analytics; server totals can include pending and estimated costs'
+        aria-controls={isOpen ? panelId : undefined}
+        aria-label={`Spend today (UTC) ${headerTotal} USD · ${stateLabel}. View spend analytics`}
+        title='View spend analytics. Server totals can include pending and estimated costs.'
       >
-        <span className='spend-pill-value'>
-          {lastSyncAt ? formatSpend(stats.today, true) : '—'}
-        </span>
-        <span className='spend-pill-label'>Today</span>
-        <span
-          className={`spend-pill-state ${
-            syncState === 'syncing' ? 'syncing' : syncState === 'error' ? 'error' : 'idle'
-          }`}
-        >
-          {stateLabel}
-        </span>
+        <span className='spend-pill-value'>{headerTotal}</span>
+        <span className='spend-pill-label'>Today · USD</span>
+        <span className={`spend-pill-state ${syncState}`}>{stateLabel}</span>
       </button>
 
       {isOpen && (
-        <aside className='spend-popover'>
-          <div className="spend-popover-header">
-            <h3>Spend Analytics</h3>
-            <div className={`sync-indicator ${syncState}`}>
-              {syncState === 'syncing' && <div className="sync-spinner" />}
-              <span>{popoverStatus}</span>
-            </div>
+        <aside className='spend-popover' id={panelId} aria-label='Spend analytics'>
+          <div className='spend-popover-header'>
+            <h2>Spend analytics</h2>
+            <span className={`sync-indicator ${syncState}`}>{popoverStatus}</span>
             <button type='button' className='popover-close' aria-label='Close spend analytics' onClick={close}>×</button>
           </div>
-          <p className='spend-qualification-note'>Server totals include pending and estimated costs where present. {qualifiedStats ? 'Totals include settled memory processing. Message counts and CSV exports cover chats only.' : 'Confirmed spending is not separated in this view.'}</p>
 
-          <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.85rem' }}>
-            <button
-              type="button"
-              onClick={() => setActiveTab('overview')}
-              style={{
-                flex: 1,
-                padding: '0.3rem 0.5rem',
-                minHeight: '44px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                border: '1px solid',
-                borderColor: activeTab === 'overview' ? 'var(--color-primary)' : 'var(--color-border-strong)',
-                background: activeTab === 'overview' ? 'var(--color-primary-dim)' : 'transparent',
-                color: activeTab === 'overview' ? 'var(--color-primary, #4ecdc4)' : 'var(--color-text-dim, #9ca3af)',
-                cursor: 'pointer',
-              }}
-            >
-              Overview
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('breakdown')}
-              style={{
-                flex: 1,
-                padding: '0.3rem 0.5rem',
-                minHeight: '44px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                border: '1px solid',
-                borderColor: activeTab === 'breakdown' ? 'var(--color-primary)' : 'var(--color-border-strong)',
-                background: activeTab === 'breakdown' ? 'var(--color-primary-dim)' : 'transparent',
-                color: activeTab === 'breakdown' ? 'var(--color-primary, #4ecdc4)' : 'var(--color-text-dim, #9ca3af)',
-                cursor: 'pointer',
-              }}
-            >
-              Breakdown
-            </button>
+          <div className='spend-views' role='group' aria-label='Spend view'>
+            <button type='button' aria-pressed={activeTab === 'overview'} onClick={() => setActiveTab('overview')}>Overview</button>
+            <button type='button' aria-pressed={activeTab === 'breakdown'} onClick={() => setActiveTab('breakdown')}>Breakdown</button>
           </div>
 
           {activeTab === 'overview' ? (
             <>
               <div className='spend-grid'>
-                <SpendCard label='Today' value={lastSyncAt ? stats.today : null} qualified={qualifiedStats?.today} />
-                <SpendCard label='This Week' value={lastSyncAt ? stats.thisWeek : null} qualified={qualifiedStats?.thisWeek} />
-                <SpendCard label='This Month' value={lastSyncAt ? stats.thisMonth : null} qualified={qualifiedStats?.thisMonth} />
-                <SpendCard label='All Time' value={lastSyncAt ? stats.allTime : null} qualified={qualifiedStats?.allTime} />
+                <SpendCard label='Today · UTC' value={lastSyncAt ? stats.today : null} qualified={qualifiedStats?.today} />
+                <SpendCard label='This week' value={lastSyncAt ? stats.thisWeek : null} qualified={qualifiedStats?.thisWeek} />
+                <SpendCard label='This month' value={lastSyncAt ? stats.thisMonth : null} qualified={qualifiedStats?.thisMonth} />
+                <SpendCard label='All time' value={lastSyncAt ? stats.allTime : null} qualified={qualifiedStats?.allTime} />
               </div>
-
-              <div className="spend-divider" />
-
+              <p className='spend-qualification-note'>
+                Server totals include pending and estimated costs where present. {qualifiedStats
+                  ? 'Totals include settled memory processing.'
+                  : 'A consistent status breakdown is unavailable.'} Periods use UTC.
+              </p>
               <div className='spend-last'>
-                <div className="last-msg-row">
-                  <span className="label">Last message</span>
-                  <span className="value">{lastSyncAt ? formatSpend(stats.lastMessageCost) : '—'}</span>
+                <div className='last-msg-row'>
+                  <span className='label'>Last message</span>
+                  <span className='value'>{lastSyncAt ? formatSpend(stats.lastMessageCost) : '—'}</span>
                 </div>
-                <div className="msg-count-row">
-                  <span className="label">Total messages</span>
-                  <span className="value">{lastSyncAt ? stats.messageCount : '—'}</span>
+                <div className='msg-count-row'>
+                  <span className='label'>Total chat messages</span>
+                  <span className='value'>{lastSyncAt ? stats.messageCount : '—'}</span>
                 </div>
               </div>
             </>
-          ) : (
-            <div className="spend-breakdown-section" style={{ fontSize: '0.75rem', marginBottom: '1rem' }}>
-              <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
-                <select
-                  aria-label="Filter date range"
-                  value={dateRange}
-                  onChange={(e) => setDateRange(e.target.value as DateRangeFilter)}
-                  style={{
-                    flex: 1,
-                    background: 'var(--color-surface)',
-                    border: '1px solid var(--color-field-border)',
-                    borderRadius: '6px',
-                    color: 'var(--color-text)',
-                    minHeight: '44px',
-                    minWidth: 0,
-                    padding: '0.25rem 0.4rem',
-                    fontSize: '0.75rem',
-                  }}
-                >
-                  <option value="all">All Time</option>
-                  <option value="today">Today</option>
-                  <option value="7d">Last 7 Days</option>
-                  <option value="30d">Last 30 Days</option>
+          ) : local && (
+            <section className='spend-breakdown-section' aria-label='Local chat receipts'>
+              <p className='spend-qualification-note'>
+                <strong>Local chat receipts</strong> · {cacheAge(local)}. This browser keeps up to 500 receipts. Records may be incomplete or stale.
+              </p>
+              <div className='spend-filters'>
+                <select aria-label='Filter date range' value={dateRange} onChange={(e) => setDateRange(e.target.value as DateRangeFilter)}>
+                  <option value='all'>All time</option>
+                  <option value='today'>Today (UTC)</option>
+                  <option value='7d'>Last 7 days</option>
+                  <option value='30d'>Last 30 days</option>
                 </select>
-
-                <select
-                  aria-label="Group spend by"
-                  value={groupBy}
-                  onChange={(e) => setGroupBy(e.target.value as GroupByFilter)}
-                  style={{
-                    flex: 1,
-                    background: 'var(--color-surface)',
-                    border: '1px solid var(--color-field-border)',
-                    borderRadius: '6px',
-                    color: 'var(--color-text)',
-                    minHeight: '44px',
-                    minWidth: 0,
-                    padding: '0.25rem 0.4rem',
-                    fontSize: '0.75rem',
-                  }}
-                >
-                  <option value="model">By Model</option>
-                  <option value="provider">By Provider</option>
-                  <option value="conversation">By Conversation</option>
+                <select aria-label='Group spend by' value={groupBy} onChange={(e) => setGroupBy(e.target.value as GroupByFilter)}>
+                  <option value='model'>By model</option>
+                  <option value='provider'>By provider</option>
+                  <option value='conversation'>By conversation</option>
                 </select>
               </div>
-
-              {(() => {
-                const store = getFinanceStore(userId);
-                const grouped = filterAndGroupSpend(store.history, dateRange, groupBy);
-                if (grouped.length === 0) {
-                  return (
-                    <div style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: '1rem 0' }}>
-                      No spend records for this selection.
-                    </div>
-                  );
-                }
-                return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: '160px', overflowY: 'auto' }}>
-                    {grouped.map((g) => (
-                      <div
-                        key={g.groupKey}
-                        style={{
-                          background: 'var(--color-surface)',
-                          border: '1px solid var(--color-border)',
-                          borderRadius: '6px',
-                          padding: '0.4rem 0.6rem',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                        }}
-                      >
-                        <div>
-                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{g.groupKey}</div>
-                          <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
-                            {g.count} turn{g.count > 1 ? 's' : ''} • Locally marked settled: {formatUsd(g.settledCost)}
-                            {g.estimatedCost > 0 && ` • Est: ${formatUsd(g.estimatedCost)}`}
-                          </div>
-                        </div>
-                        <div style={{ fontWeight: 700, color: 'var(--color-primary, #4ecdc4)' }}>
-                          {formatUsd(g.totalCost)}
-                        </div>
+              {!groups.length ? <p>No local receipts for this selection.</p> : (
+                <ul className='spend-groups' tabIndex={0} aria-label='Grouped receipts'>
+                  {groups.map((g) => (
+                    <li key={g.groupKey}>
+                      <div className='spend-group-total'>
+                        {groupBy === 'model' ? <ModelLabel id={g.groupKey} /> : <strong>{g.groupKey}</strong>}
+                        <strong>{formatSpend(g.totalCost)}</strong>
                       </div>
-                    ))}
-                  </div>
-                );
-              })()}
-
-              <div style={{ marginTop: '0.5rem', fontSize: '0.65rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>
-                Breakdown uses a local browser cache and may be incomplete or stale. Server totals include pending and estimated costs where present.
-              </div>
-
-              <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: 'var(--color-text-muted)', fontStyle: 'italic' }}>
-                * Local settled labels reflect client receipts and can be stale or incomplete. Provider invoices may differ.
-              </div>
-            </div>
+                      <div className='spend-group-details'>
+                        {g.count} {g.count === 1 ? 'receipt' : 'receipts'}
+                        {g.settledCost > 0 && ` · Settled ${formatSpend(g.settledCost)}`}
+                        {g.pendingCost > 0 && ` · Pending ${formatSpend(g.pendingCost)}`}
+                        {g.estimatedCost > 0 && ` · Estimated ${formatSpend(g.estimatedCost)}`}
+                        {g.unknownCost > 0 && ` · Unconfirmed ${formatSpend(g.unknownCost)}`}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
           )}
 
-          <div style={{ marginTop: '0.75rem', display: 'flex', justifyContent: 'center' }}>
-            <button
-              type="button"
-              className="spend-csv-btn"
-              onClick={async () => {
-                setExportError('');
-                try {
-                  const logs = await fetchAuthoritativeCostLogs(supabase);
-                  downloadSpendCsv(logs);
-                } catch {
-                  setExportError('Server cost records could not be loaded. Retry when connected.');
-                }
-              }}
-              style={{
-                background: 'rgba(78, 205, 196, 0.1)',
-                border: '1px solid rgba(78, 205, 196, 0.3)',
-                color: 'var(--color-primary, #4ecdc4)',
-                padding: '0.4rem 0.85rem',
-                minHeight: '44px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '0.4rem',
-              }}
-            >
-              📥 Export Spend CSV
-            </button>
-          </div>
-
+          <p className='spend-export-note'>CSV includes server chat records {csvScope}. Memory charges are excluded.</p>
+          <button
+            type='button'
+            className='spend-csv-btn'
+            onClick={() => void exportLedger()}
+            disabled={!userId || exporting}
+          >
+            {exporting ? 'Loading records…' : 'Export Spend CSV'}
+          </button>
+          {exportError && <p className='spend-error' role='alert'>{exportError}</p>}
           <div className='spend-sync-note'>
-            {exportError ? <span className="error-text">{exportError}</span> : null}
-            {syncState === 'error' ? (
-              <span className="error-text">
-                ⚠️ {syncMessage} {lastSyncAt && `Showing server data from ${new Date(lastSyncAt).toLocaleTimeString()}.`}
-                <button
-                  type="button"
-                  className="spend-retry-btn"
-                  onClick={() => void refreshStats()}
-                  style={{ marginLeft: '0.5rem', background: 'none', border: 'none', color: 'var(--color-primary)', textDecoration: 'underline', cursor: 'pointer', fontFamily: 'inherit', fontSize: 'inherit' }}
-                >
-                  Retry
-                </button>
+            {syncState === 'error' && (
+              <span className='spend-error'>
+                {syncMessage} <button type='button' className='spend-retry-btn' onClick={() => void refreshStats()}>Retry</button>
               </span>
-            ) : (
-              lastSyncAt && `Last synced at ${new Date(lastSyncAt).toLocaleTimeString()}`
             )}
+            {lastSyncAt && <span>Server totals last synced {new Date(lastSyncAt).toLocaleString()}.</span>}
           </div>
         </aside>
       )}
-
-      <style>{`
-        .spend-widget {
-          position: relative;
-          font-family: 'Berkeley Mono', 'JetBrains Mono', 'Fira Code', monospace;
-        }
-
-        .spend-pill {
-          display: flex;
-          align-items: center;
-          gap: 0.55rem;
-          padding: 0.4rem 0.65rem;
-          background: var(--color-border-subtle);
-          border: 1px solid var(--color-border);
-          border-radius: var(--radius-md);
-          color: var(--color-text);
-          cursor: pointer;
-          transition: background 0.2s cubic-bezier(0.4, 0, 0.2, 1),
-            border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-        }
-
-        .spend-pill:hover {
-          background: var(--color-border);
-          border-color: var(--color-primary);
-        }
-
-        .spend-pill-value {
-          font-weight: 700;
-          color: var(--color-primary);
-          font-size: 0.85rem;
-        }
-
-        /* Zero-value status is secondary: muted tokens, no accent fill. */
-        .spend-pill.is-quiet .spend-pill-value {
-          color: var(--color-text-dim);
-        }
-
-        .spend-pill-label {
-          font-size: 0.65rem;
-          color: var(--color-text-muted);
-          text-transform: uppercase;
-          letter-spacing: 0.05em;
-        }
-
-        .spend-pill-state {
-          font-size: 0.6rem;
-          padding: 1px 5px;
-          border-radius: 4px;
-          background: transparent;
-          border: 1px solid var(--color-border);
-          color: var(--color-text-muted);
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.02em;
-        }
-
-        .spend-pill-state.syncing {
-          background: rgba(255, 196, 70, 0.1);
-          border-color: rgba(255, 196, 70, 0.45);
-          color: var(--color-warning);
-          animation: pulse 1.5s infinite;
-        }
-
-        .spend-pill-state.error {
-          background: rgba(255, 107, 107, 0.1);
-          border-color: rgba(255, 107, 107, 0.45);
-          color: var(--color-danger);
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          .spend-pill-state.syncing { animation: none; }
-        }
-
-        .spend-popover {
-          position: absolute;
-          top: calc(100% + 12px);
-          right: 0;
-          width: 300px;
-          background: var(--color-surface-elevated);
-          border: 1px solid var(--color-border);
-          border-radius: 1rem;
-          padding: 1.25rem;
-          box-shadow: 0 24px 48px rgba(0, 0, 0, 0.5);
-          z-index: 1000;
-          backdrop-filter: blur(20px);
-          animation: dropdownIn 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-        }
-
-        @media (max-width: 480px) {
-          .spend-popover {
-            position: fixed;
-            top: calc(var(--prismatix-chat-header-h, 4rem) + 0.5rem);
-            left: 0.5rem;
-            right: 0.5rem;
-            box-sizing: border-box;
-            width: auto;
-            max-height: calc(100dvh - var(--prismatix-chat-header-h, 4rem) - 1rem);
-            overflow-y: auto;
-          }
-        }
-
-        .spend-popover-header {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          gap: 0.5rem;
-          flex-wrap: wrap;
-          margin-bottom: 1.25rem;
-        }
-
-        .spend-popover .popover-close {
-          flex-shrink: 0;
-          width: 44px;
-          height: 44px;
-          border: 1px solid var(--color-border);
-          border-radius: var(--radius-md);
-          background: transparent;
-          color: var(--color-text-dim);
-          cursor: pointer;
-          font-size: 1.2rem;
-        }
-
-        .sync-indicator.error { color: var(--color-danger); }
-
-        .spend-qualification-note {
-          margin: 0 0 0.85rem;
-          color: var(--color-text-dim);
-          font-size: 0.75rem;
-          line-height: 1.4;
-        }
-
-        .spend-popover h3 {
-          margin: 0;
-          font-size: 0.9rem;
-          font-weight: 700;
-          color: var(--color-text);
-          text-transform: uppercase;
-          letter-spacing: 0.05em;
-        }
-
-        .sync-indicator {
-          display: flex;
-          align-items: center;
-          gap: 0.4rem;
-          font-size: 0.6rem;
-          color: var(--color-text-muted);
-          text-transform: uppercase;
-          letter-spacing: 0.05em;
-        }
-
-        .sync-spinner {
-          width: 8px;
-          height: 8px;
-          border: 1.5px solid rgba(78, 205, 196, 0.2);
-          border-top-color: #4ECDC4;
-          border-radius: 50%;
-          animation: spin 0.8s linear infinite;
-        }
-
-        .spend-grid {
-          display: grid;
-          grid-template-columns: repeat(2, 1fr);
-          gap: 0.75rem;
-          margin-bottom: 1.25rem;
-        }
-
-        .spend-card {
-          padding: 0.75rem;
-          background: var(--color-surface);
-          border: 1px solid var(--color-border);
-          border-radius: 0.75rem;
-          transition: border-color 0.2s;
-        }
-
-        .spend-card:hover {
-          border-color: rgba(78, 205, 196, 0.3);
-        }
-
-        .spend-card-breakdown {
-          display: flex;
-          flex-direction: column;
-          gap: 0.15rem;
-          margin-top: 0.45rem;
-          color: var(--color-text-dim);
-          font-size: 0.75rem;
-          line-height: 1.35;
-          overflow-wrap: anywhere;
-        }
-
-        .spend-label {
-          font-size: 0.6rem;
-          color: var(--color-text-muted);
-          text-transform: uppercase;
-          letter-spacing: 0.05em;
-          margin-bottom: 0.25rem;
-        }
-
-        .spend-value {
-          font-size: 1rem;
-          font-weight: 700;
-          color: var(--color-text);
-        }
-
-        .spend-divider {
-          height: 1px;
-          background: var(--color-border);
-          margin: 1.25rem 0;
-        }
-
-        .spend-last {
-          display: flex;
-          flex-direction: column;
-          gap: 0.5rem;
-          margin-bottom: 1rem;
-        }
-
-        .last-msg-row, .msg-count-row {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          font-size: 0.75rem;
-        }
-
-        .last-msg-row .label, .msg-count-row .label {
-          color: var(--color-text-muted);
-        }
-
-        .last-msg-row .value {
-          color: var(--color-danger);
-          font-weight: 600;
-        }
-
-        .msg-count-row .value {
-          color: var(--color-text);
-          font-weight: 600;
-        }
-
-        .spend-sync-note {
-          font-size: 0.65rem;
-          color: var(--color-text-muted);
-          text-align: center;
-          font-style: italic;
-        }
-
-        .error-text {
-          color: var(--color-danger);
-        }
-
-        @keyframes pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.6; }
-        }
-
-        @keyframes dropdownIn {
-          from { opacity: 0; transform: translateY(-10px) scale(0.98); }
-          to { opacity: 1; transform: translateY(0) scale(1); }
-        }
-
-        @keyframes spin {
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
     </div>
   );
 };

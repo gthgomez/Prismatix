@@ -38,6 +38,7 @@ describe('CostEstimator pricing freshness', () => {
     />));
 
     expect(container.querySelector('.cost-estimator-title')?.textContent).toBe('Live message estimate');
+    expect(container.querySelector('.cost-estimator-total')?.closest('[aria-live],[role="status"]')).toBeNull();
     expect(container.querySelector('.cost-estimator-total')?.textContent).toContain('Live estimate');
     expect(container.querySelector('.cost-estimator-session')?.textContent).toContain('Confirmed receipts in this session');
     expect(container.querySelector('.cost-estimator-session strong')?.textContent).toBe('$0.0123');

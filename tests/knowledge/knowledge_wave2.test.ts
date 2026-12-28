@@ -27,6 +27,23 @@ import {
   generateDocumentComparison,
 } from '../../src/services/multiDocComparison';
 
+// Minimal PostgREST builder for the document library's owner/project filters.
+function documentRows(data: Record<string, unknown>[]) {
+  return Object.assign(Promise.resolve({ data, error: null }), {
+    eq: vi.fn().mockReturnThis(),
+    select: vi.fn().mockReturnThis(),
+    order: vi.fn().mockReturnThis(),
+  });
+}
+
+function documentAuth(id: string) {
+  const user = { id };
+  return {
+    getUser: vi.fn().mockResolvedValue({ data: { user } }),
+    getSession: vi.fn().mockResolvedValue({ data: { session: { user } } }),
+  };
+}
+
 describe('F21: Persistent Project File Library', () => {
   it('chunks text into bounded windows with overlap', () => {
     const text = 'Paragraph 1 with important details.\n\nParagraph 2 with more architectural requirements.\n\nParagraph 3 with deployment guidelines.';
@@ -41,9 +58,7 @@ describe('F21: Persistent Project File Library', () => {
     const insertedChunks: any[] = [];
 
     const mockClient: any = {
-      auth: {
-        getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'u-eng' } } }),
-      },
+      auth: documentAuth('u-eng'),
       from: (table: string) => {
         if (table === 'project_documents') {
           return {
@@ -51,27 +66,17 @@ describe('F21: Persistent Project File Library', () => {
               insertedDoc = data;
               return Promise.resolve({ error: null });
             }),
-            select: () => ({
-              eq: () => ({
-                order: () =>
-                  Promise.resolve({
-                    data: [
-                      {
-                        id: 'doc-1',
-                        project_id: 'proj-1',
-                        user_id: 'u-eng',
-                        name: 'API Spec.md',
-                        file_type: 'text/markdown',
-                        size_bytes: 1200,
-                        metadata: { chunkCount: 3 },
-                        created_at: new Date().toISOString(),
-                        updated_at: new Date().toISOString(),
-                      },
-                    ],
-                    error: null,
-                  }),
-              }),
-            }),
+            select: () => documentRows([{
+              id: 'doc-1',
+              project_id: 'proj-1',
+              user_id: 'u-eng',
+              name: 'API Spec.md',
+              file_type: 'text/markdown',
+              size_bytes: 1200,
+              metadata: { chunkCount: 3 },
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            }]),
           };
         }
         if (table === 'project_document_chunks') {
@@ -102,32 +107,35 @@ describe('F21: Persistent Project File Library', () => {
   });
 
   it('deletes project document via ID', async () => {
-    let deletedId: string | null = null;
+    const deletion = documentRows([{ id: 'doc-to-del' }]);
     const mockClient: any = {
+      auth: documentAuth('user1'),
       from: () => ({
-        delete: () => ({
-          eq: (_col: string, val: string) => {
-            deletedId = val;
-            return Promise.resolve({ error: null });
-          },
-        }),
+        select: () => documentRows([{ id: 'doc-to-del', user_id: 'user1', project_id: 'proj1', file_path: null }]),
+        delete: () => deletion,
       }),
     };
 
     const ok = await deleteProjectDocument(mockClient, 'doc-to-del');
     expect(ok).toBe(true);
-    expect(deletedId).toBe('doc-to-del');
+    expect(deletion.eq).toHaveBeenCalledWith('id', 'doc-to-del');
+    expect(deletion.eq).toHaveBeenCalledWith('user_id', 'user1');
+    expect(deletion.eq).toHaveBeenCalledWith('project_id', 'proj1');
+    expect(deletion.select).toHaveBeenCalledWith('id');
   });
 
   it('aborts database deletion if storage file removal fails', async () => {
     let dbDeleteCalled = false;
+    const filePath = 'user1/proj1/doc-with-storage/doc.pdf';
+    const remove = vi.fn().mockResolvedValue({ error: new Error('Storage service unavailable') });
     const mockClient: any = {
+      auth: documentAuth('user1'),
       from: (table: string) => {
         if (table === 'project_documents') {
           return {
-            select: () => ({
-              eq: () => Promise.resolve({ data: [{ file_path: 'user1/proj1/doc.pdf' }], error: null }),
-            }),
+            select: () => documentRows([{
+              id: 'doc-with-storage', user_id: 'user1', project_id: 'proj1', file_path: filePath, size_bytes: 4,
+            }]),
             delete: () => ({
               eq: () => {
                 dbDeleteCalled = true;
@@ -140,13 +148,15 @@ describe('F21: Persistent Project File Library', () => {
       },
       storage: {
         from: () => ({
-          remove: vi.fn().mockResolvedValue({ error: new Error('Storage service unavailable') }),
+          download: async () => ({ data: new Blob(['file']), error: null }),
+          remove,
         }),
       },
     };
 
     const ok = await deleteProjectDocument(mockClient, 'doc-with-storage');
     expect(ok).toBe(false);
+    expect(remove).toHaveBeenCalledWith([filePath]);
     expect(dbDeleteCalled).toBe(false);
   });
 
@@ -154,18 +164,17 @@ describe('F21: Persistent Project File Library', () => {
     let uploadedPath = '';
     let insertedDoc: any = null;
     const mockClient: any = {
-      auth: {
-        getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'u-user1' } } }),
-      },
+      auth: documentAuth('u-user1'),
       storage: {
         from: () => ({
           upload: vi.fn((path) => {
             uploadedPath = path;
-            return Promise.resolve({ error: null });
+            return Promise.resolve({ data: { path, fullPath: 'project-documents/' + path }, error: null });
           }),
         }),
       },
       from: (table: string) => {
+        if (table === 'projects') return documentRows([{ id: 'proj-123', user_id: 'u-user1' }]);
         if (table === 'project_documents') {
           return {
             insert: vi.fn((data) => {
@@ -416,28 +425,33 @@ describe('Wave 2 Hardening: Rollback, SSRF Fail-Closed, Authoritative FTS, Dedup
     const removedStoragePaths: string[] = [];
 
     const mockClient: any = {
-      auth: {
-        getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'u-eng' } } }),
-      },
+      auth: documentAuth('u-eng'),
       storage: {
         from: (_bucket: string) => ({
-          upload: vi.fn().mockResolvedValue({ error: null }),
+          upload: vi.fn(async (path: string) => ({ data: { path, fullPath: 'project-documents/' + path }, error: null })),
           remove: vi.fn((paths: string[]) => {
             removedStoragePaths.push(...paths);
-            return Promise.resolve({ error: null });
+            return Promise.resolve({ data: paths.map(name => ({ name })), error: null });
           }),
         }),
       },
       from: (table: string) => {
+        if (table === 'projects') return documentRows([{ id: 'proj-atomic', user_id: 'u-eng' }]);
         if (table === 'project_documents') {
           return {
             insert: vi.fn().mockResolvedValue({ error: null }),
-            delete: () => ({
-              eq: (col: string, val: string) => {
-                deletedDocs.push(val);
-                return Promise.resolve({ error: null });
-              },
-            }),
+            delete: () => {
+              const rows: { id: string }[] = [];
+              const deletion = documentRows(rows);
+              deletion.eq.mockImplementation((col: string, val: string) => {
+                if (col === 'id') {
+                  deletedDocs.push(val);
+                  rows.push({ id: val });
+                }
+                return deletion;
+              });
+              return deletion;
+            },
           };
         }
         if (table === 'project_document_chunks') {

@@ -38,6 +38,27 @@ function makeCallbacks(): StreamHandlerCallbacks {
 }
 
 describe('useStreamHandler — readRouterStream', () => {
+  it('does not report a malformed empty stream as a successful answer', async () => {
+    const result = await readRouterStream(createMockStream(['data: {bad\n\ndata: [DONE]\n\n']), 10, makeCallbacks());
+    expect(result.isDoneReceived).toBe(true);
+    expect(result.terminationStatus).toBe('interrupted');
+    expect(result.assistantContent).toBe('');
+  });
+
+  it('stops at DONE even when trailing data arrives on an open socket', async () => {
+    const cancel = vi.fn();
+    const frame = (text: string) => 'data: ' + JSON.stringify({ type: 'content_block_delta', delta: { text } }) + '\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame('Keep') + 'data: [DONE]\n\n' + frame('Ignore')));
+      },
+      cancel,
+    });
+    const result = await readRouterStream(stream, 10, makeCallbacks());
+    expect(result.terminationStatus).toBe('completed');
+    expect(result.assistantContent).toBe('Keep');
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
   it('handles a complete stream with deltas, meta, receipt, and [DONE]', async () => {
     const sse = [
       'data: {"type":"content_block_delta","delta":{"text":"Hello "}}\n\n',

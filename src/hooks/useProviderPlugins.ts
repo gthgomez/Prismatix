@@ -10,6 +10,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ProviderKeyStatus, ProviderSettingsPayload, ProviderState } from '../types';
 import type { ServingRoute } from '../../supabase/functions/_shared/serving_routes.ts';
 import type { ProviderId } from '../providerRegistry';
+import { connectionEnabled, eligibleRoutes, hasCurrentPricing, inventoryExpired, nextExpiry, verifiedInventory } from '../providerEligibility';
+import { useAutoPause } from './useAutoPause';
 import {
   deleteProviderKey,
   fetchProviderSettings,
@@ -26,6 +28,10 @@ export interface ProviderPlugins {
   routes: ServingRoute[];
   defaultProvider: ProviderId | null;
   enabledProviders: ReadonlySet<ProviderId>;
+  autoPaused?: boolean;
+  autoPauseReason?: 'provider' | 'storage' | null;
+  resumeAuto?: () => void;
+  outdatedProviders?: ReadonlySet<ProviderId>;
   isConfigured: boolean;
   isVerified: boolean;
   verifiedProviders?: ReadonlySet<ProviderId>;
@@ -58,6 +64,18 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
   const [loading, setLoading] = useState(true);
   const [verificationLoading, setVerificationLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const { paused, pauseReason, setAutoPaused } = useAutoPause(userId);
+  const [inventoryClock, setInventoryClock] = useState(Date.now);
+
+  useEffect(() => {
+    if (!payload) return;
+    const expiry = nextExpiry(payload);
+    if (expiry === undefined) return;
+    const timer = window.setTimeout(() => setInventoryClock(Date.now()),
+      Math.max(0, Math.min(expiry - Date.now(), 2_147_483_647)));
+    return () => window.clearTimeout(timer);
+  }, [payload, inventoryClock]);
 
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
@@ -124,26 +142,7 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
     void refresh();
   }, [refresh, userId]);
 
-  const mutate = useCallback(
-    async (fn: () => Promise<ProviderSettingsPayload>): Promise<ProviderSettingsPayload | null> => {
-      const seq = ++seqRef.current;
-      const accountGeneration = accountGenerationRef.current;
-      try {
-        const next = await fn();
-        if (seq !== seqRef.current || accountGeneration !== accountGenerationRef.current || !mountedRef.current) return null;
-        applyPayload(next);
-        return next;
-      } catch (err) {
-        if (seq === seqRef.current && accountGeneration === accountGenerationRef.current && mountedRef.current) {
-          setError(err instanceof Error ? err.message : 'provider_settings_failed');
-        }
-        return null;
-      }
-    },
-    [applyPayload],
-  );
-
-  const providers = useMemo(() => {
+  const checkedProviders = useMemo(() => {
     const raw = payload?.providers ?? [];
     return raw.map((p) => {
       const override = statuses[p.id];
@@ -156,25 +155,36 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
     });
   }, [payload, statuses]);
 
-  // Fail safe: until state loads, expose no provider and make no paid call.
-  const enabledProviders = useMemo<ReadonlySet<ProviderId>>(() => {
-    if (!payload) return new Set<ProviderId>();
-    return new Set(
-      providers
-        .filter((p) => p.enabled && p.status !== 'invalid_revoked')
-        .map((p) => p.id),
-    );
-  }, [payload, providers]);
-
-  const isConfigured = useMemo(() => {
-    return providers.some((p) => p.hasKey && p.enabled && p.status !== 'invalid_revoked');
-  }, [providers]);
+  const { routes, providers, enabledProviders, outdatedProviders } = useMemo(() => {
+    const now = Math.max(inventoryClock, Date.now());
+    const routes = payload ? eligibleRoutes({ ...payload, providers: checkedProviders }, now) : [];
+    const enabledProviders = new Set(checkedProviders.filter((item) => connectionEnabled(item, now)).map((p) => p.id));
+    const outdatedProviders = new Set<ProviderId>((payload?.routes ?? [])
+      .filter((route) => route && !hasCurrentPricing(route, now)).map((route) => route.provider));
+    const providers = checkedProviders.map((provider) => {
+      if (provider.id === 'brave') return provider;
+      if (inventoryExpired(provider, now)) outdatedProviders.add(provider.id);
+      const count = routes.filter((route) => route.provider === provider.id).length;
+      const enabled = count > 0;
+      return {
+        ...provider,
+        userEnabled: provider.userEnabled ?? provider.enabled,
+        defaultProvider: enabled && provider.defaultProvider,
+        qualifiedModelCount: count,
+        enabled,
+      };
+    });
+    return { routes, providers, enabledProviders, outdatedProviders };
+  }, [checkedProviders, inventoryClock, payload]);
+  const isConfigured = routes.length > 0;
+  const defaultProvider = routes.some((route) => route.provider === payload?.defaultProvider)
+    ? payload?.defaultProvider ?? null : null;
 
   const enabledKeyProviders = useMemo(
-    () => providers.filter((provider) => provider.hasKey && (provider.userEnabled ?? provider.enabled)),
+    () => providers.filter((provider) => provider.id !== 'brave' && provider.hasKey && (provider.userEnabled ?? provider.enabled)),
     [providers],
   );
-  const isVerified = enabledKeyProviders.length > 0
+  const isVerified = isConfigured && enabledKeyProviders.length > 0
     && enabledKeyProviders.every((provider) => statuses[provider.id]?.status === 'enabled');
   const verificationStatus: ProviderPlugins['verificationStatus'] = isVerified
     ? 'verified'
@@ -183,6 +193,29 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
       : enabledKeyProviders.some((provider) => provider.status === 'unavailable')
         ? 'unavailable'
         : 'unverified';
+
+  const mutate = useCallback(
+    async (fn: () => Promise<ProviderSettingsPayload>): Promise<ProviderSettingsPayload | null> => {
+      const seq = ++seqRef.current;
+      const accountGeneration = accountGenerationRef.current;
+      // A closed dialog must not let a send race a pending key or account change.
+      if (isConfigured) setLoading(true);
+      try {
+        const next = await fn();
+        if (seq !== seqRef.current || accountGeneration !== accountGenerationRef.current || !mountedRef.current) return null;
+        applyPayload(next);
+        return next;
+      } catch (err) {
+        if (seq === seqRef.current && accountGeneration === accountGenerationRef.current && mountedRef.current) {
+          setError(err instanceof Error ? err.message : 'provider_settings_failed');
+        }
+        return null;
+      } finally {
+        if (seq === seqRef.current && accountGeneration === accountGenerationRef.current && mountedRef.current) setLoading(false);
+      }
+    },
+    [applyPayload, isConfigured],
+  );
 
   const validateKeyHandler = useCallback(
     async (provider: ProviderId, apiKey?: string): Promise<ProviderValidationResult> => {
@@ -238,7 +271,7 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
   const verifyEnabledProviders = useCallback(async (provider?: ProviderId): Promise<boolean> => {
     const accountGeneration = accountGenerationRef.current;
     const verificationRequest = ++verificationRequestRef.current;
-    const targets = providers.filter((candidate) => candidate.hasKey && (candidate.userEnabled ?? candidate.enabled)
+    const targets = checkedProviders.filter((candidate) => candidate.id !== 'brave' && candidate.hasKey && (candidate.userEnabled ?? candidate.enabled)
       && (!provider || candidate.id === provider));
     if (targets.length === 0) return false;
     setVerificationLoading(true);
@@ -246,14 +279,14 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
       const results: ProviderKeyStatus[] = [];
       for (const target of targets) {
         if (accountGeneration !== accountGenerationRef.current || verificationRequest !== verificationRequestRef.current || !mountedRef.current) return false;
-        if (target.enabled || target.id === 'brave' || !userId) {
+        if (target.enabled || !userId) {
           results.push((await validateKeyHandler(target.id)).status);
           continue;
         }
         // Refresh a saved connection without an eligible inventory. Checking
         // metadata alone does not update the routes available for dispatch.
         const next = await mutate(() => refreshProviderInventory(target.id, userId));
-        const ready = next?.routes.some((route) => route.provider === target.id);
+        const ready = next && verifiedInventory(next, target.id);
         if (ready && accountGeneration === accountGenerationRef.current
             && verificationRequest === verificationRequestRef.current && mountedRef.current) {
           setStatuses((prev) => ({ ...prev, [target.id]: { status: 'enabled' } }));
@@ -265,7 +298,7 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
     } finally {
       if (accountGeneration === accountGenerationRef.current && verificationRequest === verificationRequestRef.current && mountedRef.current) setVerificationLoading(false);
     }
-  }, [mutate, providers, userId, validateKeyHandler]);
+  }, [checkedProviders, mutate, userId, validateKeyHandler]);
 
   const invalidateVerification = useCallback(() => {
     validationSequenceRef.current = {};
@@ -288,14 +321,15 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
     apiKey: string,
     validation?: { status: ProviderKeyStatus; message?: string; stale?: boolean; clientAccountGeneration?: number },
   ): Promise<ProviderKeySaveResult> => {
-    if (validation && (validation.stale
+    if (validation && (validation.status === 'invalid_revoked' || validation.stale
       || validation.clientAccountGeneration !== accountGenerationRef.current)) return { saved: false, verified: false };
     const accountGeneration = accountGenerationRef.current;
     if (!userId) return { saved: false, verified: false };
     const savedPayload = await mutate(() => setProviderKey(provider, apiKey, userId));
     if (!savedPayload || accountGeneration !== accountGenerationRef.current) return { saved: false, verified: false };
     const savedProvider = savedPayload.providers.find((candidate) => candidate.id === provider);
-    const verified = Boolean(savedProvider?.enabled && savedProvider.inventoryStatus === 'verified' && (savedProvider.qualifiedModelCount ?? 0) > 0);
+    if (!savedProvider?.hasKey) return { saved: false, verified: false };
+    const verified = verifiedInventory(savedPayload, provider);
     const returnedStatus: ProviderKeyStatus = verified ? 'enabled'
       : savedProvider?.inventoryStatus === 'restricted' ? 'restricted'
       : savedProvider?.inventoryStatus === 'unavailable' ? 'unavailable'
@@ -313,35 +347,56 @@ export function useProviderPlugins(userId?: string | null): ProviderPlugins {
       verified,
       inventoryStatus: savedProvider?.inventoryStatus,
       availableModelCount: savedProvider?.availableModelCount,
-      qualifiedModelCount: savedProvider?.qualifiedModelCount,
+      qualifiedModelCount: eligibleRoutes(savedPayload).filter((route) => route.provider === provider).length,
     };
   }, [mutate, userId]);
 
   const setEnabledHandler = useCallback(async (provider: ProviderId, enabled: boolean): Promise<boolean> => {
     if (!userId) return false;
     const accountGeneration = accountGenerationRef.current;
+    // Persist intent before the mutation. A lost response cannot tell us that
+    // the default is still enabled. Only an explicit choice can resume Auto.
+    if (!enabled && provider === defaultProvider) setAutoPaused(true);
     const saved = await mutate(() => setProviderEnabled(provider, enabled, userId));
-    if (saved && accountGeneration === accountGenerationRef.current) clearProviderVerification(provider);
-    return Boolean(saved);
-  }, [clearProviderVerification, mutate, userId]);
+    if (!saved || accountGeneration !== accountGenerationRef.current) return false;
+    const current = saved.providers.find((item) => item.id === provider);
+    if (!current || (current.userEnabled ?? current.enabled) !== enabled) return false;
+    // A switch changes user intent, never the validity of a rejected credential.
+    if (statuses[provider]?.status !== 'invalid_revoked') clearProviderVerification(provider);
+    return true;
+  }, [clearProviderVerification, defaultProvider, mutate, setAutoPaused, statuses, userId]);
 
   const removeKeyHandler = useCallback(async (provider: ProviderId): Promise<boolean> => {
     if (!userId) return false;
     const accountGeneration = accountGenerationRef.current;
+    if (provider === defaultProvider) setAutoPaused(true);
     const removed = await mutate(() => deleteProviderKey(provider, userId));
-    if (removed && accountGeneration === accountGenerationRef.current) clearProviderVerification(provider);
-    return Boolean(removed);
-  }, [clearProviderVerification, mutate, userId]);
+    if (!removed || accountGeneration !== accountGenerationRef.current ||
+        removed.providers.some((item) => item.id === provider && item.hasKey)) return false;
+    clearProviderVerification(provider);
+    return true;
+  }, [clearProviderVerification, defaultProvider, mutate, setAutoPaused, userId]);
 
   const refreshInventoryHandler = useCallback(async (provider: ProviderId): Promise<boolean> => {
-    if (!userId) return false;
-    return Boolean(await mutate(() => refreshProviderInventory(provider, userId)));
-  }, [mutate, userId]);
+    if (!userId || provider === 'brave') return false;
+    const accountGeneration = accountGenerationRef.current;
+    const updated = await mutate(() => refreshProviderInventory(provider, userId));
+    if (!updated || accountGeneration !== accountGenerationRef.current) return false;
+    clearProviderVerification(provider);
+    if (verifiedInventory(updated, provider)) {
+      setStatuses((prev) => ({ ...prev, [provider]: { status: 'enabled' } }));
+    }
+    return true;
+  }, [clearProviderVerification, mutate, userId]);
 
   return {
     providers,
-    routes: payload?.routes ?? [],
-    defaultProvider: payload?.defaultProvider ?? null,
+    routes,
+    defaultProvider,
+    autoPaused: paused && isConfigured,
+    autoPauseReason: pauseReason,
+    resumeAuto: () => setAutoPaused(false),
+    outdatedProviders,
     enabledProviders,
     isConfigured,
     isVerified,

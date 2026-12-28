@@ -2,7 +2,7 @@
 // Multi-file upload component with L3 Safety Gates
 // Supports multiple simultaneous file uploads with progress tracking
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import { CONFIG } from '../config';
 import type { FileUploadPayload } from '../types';
 import { parseDocumentFile } from '../utils/documentParsers';
@@ -13,13 +13,15 @@ interface FileUploadProps {
   disabled?: boolean;
   maxFiles?: number; // Default: 5
   maxTotalSize?: number; // Default: 50MB total
+  scopeKey?: string | null;
+  onProcessingChange?: (reading: boolean) => void;
+  onNotice?: (message: string) => void;
   onPickerReady?: (openPicker: () => void) => void;
 }
 
 interface ProcessingState {
   total: number;
   completed: number;
-  failed: number;
 }
 
 // Supported file types with their categories
@@ -136,14 +138,31 @@ export const FileUpload: React.FC<FileUploadProps> = ({
   onMultipleFiles,
   disabled,
   onPickerReady,
+  scopeKey,
+  onProcessingChange,
+  onNotice = window.alert.bind(window),
   maxFiles = 5,
   maxTotalSize = 50 * 1024 * 1024 // 50MB
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [processing, setProcessing] = useState<ProcessingState | null>(null);
 
+  const activeBatch = useRef<symbol | null>(null);
+  const previousScope = useRef(scopeKey);
+
+  useLayoutEffect(() => {
+    if (previousScope.current === scopeKey) return;
+    previousScope.current = scopeKey;
+    if (!activeBatch.current) return;
+    activeBatch.current = null;
+    setProcessing(null);
+    onProcessingChange?.(false);
+    onNotice('Chat changed before the files were ready. Return to the original chat to attach them again.');
+  }, [scopeKey, onProcessingChange, onNotice]);
+  useLayoutEffect(() => () => { activeBatch.current = null; }, []);
+
   const handleClick = useCallback(() => {
-    if (!disabled && fileInputRef.current) {
+    if (!disabled && !activeBatch.current && fileInputRef.current) {
       fileInputRef.current.click();
     }
   }, [disabled]);
@@ -153,23 +172,19 @@ export const FileUpload: React.FC<FileUploadProps> = ({
   }, [handleClick, onPickerReady]);
 
   /**
-   * Process a single file and return a FileUploadPayload
+   * Return the file or a validation message for the batch summary.
    */
-  const processFile = useCallback(async (file: File): Promise<FileUploadPayload | null> => {
+  const processFile = useCallback(async (file: File): Promise<FileUploadPayload | string> => {
     // L3 SAFETY GATE 1: Validate individual file size (50MB per file)
     if (file.size > MAX_SINGLE_FILE_BYTES) {
-      console.warn(`[FileUpload] File "${file.name}" exceeds 50MB limit`);
-      alert(`"${file.name}" exceeds the 50MB upload limit.`);
-      return null;
+      return `"${file.name}" exceeds the 50MB upload limit.`;
     }
 
     // L3 SAFETY GATE 1B: Enforce supported file categories.
     const fileKind = detectFileKind(file);
     if (fileKind === 'video') {
       if (!CONFIG.ENABLE_VIDEO_PIPELINE) {
-        console.warn(`[FileUpload] Video upload blocked for "${file.name}"`);
-        alert('Video uploads are disabled for this environment.');
-        return null;
+        return 'Video uploads are disabled for this environment.';
       }
       return {
         clientId: createClientId(),
@@ -186,9 +201,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({
 
     if (fileKind === 'document') {
       if (file.size > MAX_DOCUMENT_FILE_BYTES) {
-        console.warn(`[FileUpload] Document "${file.name}" exceeds 15MB limit`);
-        alert(`"${file.name}" exceeds the 15MB document upload limit.`);
-        return null;
+        return `"${file.name}" exceeds the 15MB document upload limit.`;
       }
 
       try {
@@ -208,52 +221,43 @@ export const FileUpload: React.FC<FileUploadProps> = ({
           pageCount: parsed.metadata.pageCount,
           sheetCount: parsed.metadata.sheetCount,
         };
-      } catch (err) {
-        const errorMsg = err instanceof Error ? err.message : 'Failed to parse document';
-        console.error(`[FileUpload] Error parsing document "${file.name}":`, err);
-        alert(`Error reading "${file.name}": ${errorMsg}`);
-        return null;
+      } catch {
+        return `Could not read "${file.name}". Check the file format and try again.`;
       }
     }
 
     if (fileKind === 'unsupported') {
-      console.warn(`[FileUpload] Unsupported file type for "${file.name}" (${file.type || 'unknown'})`);
-      alert(`Unsupported file type for "${file.name}". Please upload images, documents (.pdf, .docx, .xlsx), or text/code files.`);
-      return null;
+      return `Unsupported file type for "${file.name}". Please upload images, documents (.pdf, .docx, .xlsx), or text/code files.`;
     }
 
     const isImage = fileKind === 'image';
     if (!isImage && file.size > MAX_TEXT_FILE_BYTES) {
-      console.warn(`[FileUpload] Text file "${file.name}" exceeds ${MAX_TEXT_FILE_BYTES} byte safety limit`);
-      alert(`"${file.name}" is too large for text analysis. Please keep text files under 300KB.`);
-      return null;
+      return `"${file.name}" is too large for text analysis. Please keep text files under 300KB.`;
     }
 
     return new Promise((resolve) => {
       const reader = new FileReader();
+      const readError = `Could not read "${file.name}". Check that it contains data and try again.`;
 
       reader.onload = (event) => {
         const result = event.target?.result;
 
         // L3 SAFETY GATE 2: Validate read result
         if (!result) {
-          console.error(`[FileUpload] Failed to read "${file.name}"`);
-          resolve(null);
+          resolve(readError);
           return;
         }
 
         if (isImage) {
           // L3 SAFETY GATE 3: Validate base64 format for images
           if (typeof result !== 'string') {
-            console.error(`[FileUpload] Invalid image data for "${file.name}"`);
-            resolve(null);
+            resolve(readError);
             return;
           }
 
           const base64String = result.split(',')[1];
           if (!base64String) {
-            console.error(`[FileUpload] Invalid base64 format for "${file.name}"`);
-            resolve(null);
+            resolve(readError);
             return;
           }
 
@@ -270,15 +274,12 @@ export const FileUpload: React.FC<FileUploadProps> = ({
         } else {
           // L3 SAFETY GATE 4: Validate text content
           if (typeof result !== 'string') {
-            console.error(`[FileUpload] Invalid text data for "${file.name}"`);
-            resolve(null);
+            resolve(readError);
             return;
           }
 
           if (result.length > MAX_TEXT_FILE_CHARS) {
-            console.warn(`[FileUpload] Text content too large for "${file.name}" (${result.length} chars)`);
-            alert(`"${file.name}" is too large to process safely. Please reduce it to under 45,000 characters.`);
-            resolve(null);
+            resolve(`"${file.name}" is too large. Reduce it to 45,000 characters or fewer.`);
             return;
           }
 
@@ -295,10 +296,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({
         }
       };
 
-      reader.onerror = () => {
-        console.error(`[FileUpload] FileReader error for "${file.name}":`, reader.error);
-        resolve(null);
-      };
+      reader.onerror = reader.onabort = () => resolve(readError);
 
       // Read based on file type
       if (isImage) {
@@ -313,90 +311,52 @@ export const FileUpload: React.FC<FileUploadProps> = ({
    * Handle multiple file selection
    */
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-
-    // L3 SAFETY GATE 5: Validate files exist
-    if (!files || files.length === 0) {
-      console.warn('[FileUpload] No files selected');
-      return;
-    }
-
-    // L3 SAFETY GATE 6: Validate file count
+    const files = Array.from(e.currentTarget.files ?? []);
+    e.currentTarget.value = '';
+    if (disabled || activeBatch.current || !files.length) return;
     if (files.length > maxFiles) {
-      alert(`Too many files. Maximum is ${maxFiles} files at once.`);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      onNotice(`Too many files. Maximum is ${maxFiles} files at once.`);
       return;
     }
-
-    // L3 SAFETY GATE 7: Validate total size
-    const totalSize = Array.from(files).reduce((sum, f) => sum + f.size, 0);
+    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
     if (totalSize > maxTotalSize) {
-      const maxMB = Math.round(maxTotalSize / (1024 * 1024));
-      alert(`Total file size exceeds ${maxMB}MB limit.`);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      onNotice(`Total file size exceeds ${Math.round(maxTotalSize / (1024 * 1024))}MB limit.`);
       return;
     }
 
-    // Initialize processing state
-    setProcessing({ total: files.length, completed: 0, failed: 0 });
-
+    // An account or conversation switch invalidates this batch, even after a
+    // quick switch back. Never append late reads to a different draft.
+    const batch = Symbol();
+    activeBatch.current = batch;
+    setProcessing({ total: files.length, completed: 0 });
+    onProcessingChange?.(true);
     try {
-      const fileArray = Array.from(files);
-      const results: FileUploadPayload[] = [];
-      let failed = 0;
-
-      // Process all files concurrently
-      const promises = fileArray.map(async (file) => {
-        const result = await processFile(file);
-        
-        setProcessing(prev => prev ? {
-          ...prev,
-          completed: prev.completed + 1,
-          failed: prev.failed + (result ? 0 : 1)
-        } : null);
-
-        if (result) {
-          results.push(result);
-        } else {
-          failed++;
+      // Promise.all keeps picker order even when small files finish first.
+      const results = await Promise.all(files.map(async (file) => {
+        const result = await processFile(file).catch(() => `Could not read "${file.name}".`);
+        if (activeBatch.current === batch) {
+          setProcessing(prev => prev && ({
+            ...prev,
+            completed: prev.completed + 1,
+          }));
         }
-        
         return result;
-      });
-
-      await Promise.all(promises);
-
-      // Deliver results
-      if (results.length > 0) {
-        if (onMultipleFiles && results.length > 1) {
-          // Batch callback for multiple files
-          onMultipleFiles(results);
-        } else {
-          // Individual callbacks (backwards compatible)
-          results.forEach(file => onFileContent(file));
-        }
+      }));
+      if (activeBatch.current !== batch) return;
+      const accepted = results.filter((result): result is FileUploadPayload => typeof result !== 'string');
+      const errors = results.filter((result): result is string => typeof result === 'string');
+      if (onMultipleFiles && accepted.length > 1) onMultipleFiles(accepted);
+      else accepted.forEach(file => onFileContent(file));
+      if (errors.length) {
+        const remaining = errors.length > 1 ? ` ${errors.length - 1} more files could not be added.` : '';
+        onNotice(errors[0] + remaining);
       }
-
-      // Report failures
-      if (failed > 0) {
-        const successCount = results.length;
-        if (successCount > 0) {
-          console.warn(`[FileUpload] ${failed} file(s) failed, ${successCount} succeeded`);
-        } else {
-          alert('All files failed to process. Please try again.');
-        }
-      }
-
-    } catch (error) {
-      console.error('[FileUpload] Unexpected error:', error);
-      alert('An unexpected error occurred. Please try again.');
     } finally {
-      // Clear input and processing state
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
+      if (activeBatch.current === batch) {
+        activeBatch.current = null;
+        setProcessing(null);
+        onProcessingChange?.(false);
       }
-      // Small delay before clearing state for UX
-      setTimeout(() => setProcessing(null), 500);
     }
   };
 

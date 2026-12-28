@@ -1,10 +1,42 @@
-import { useCallback, useLayoutEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 type HistoryMode = 'closed' | 'floating' | 'pinned';
 const canPin = () => window.innerWidth >= 900 && window.innerHeight >= 500;
+const isDrawerEntry = () => window.history.state?.prismatixDrawer === true;
+
+// A floating drawer is a navigation step on mobile. The browser may deliver
+// the pop asynchronously, even after a rapid close and reopen.
+function useDrawerHistory(mode: HistoryMode, setMode: (mode: HistoryMode) => void) {
+  const pendingClose = useRef(false);
+  useLayoutEffect(() => {
+    function pushDrawer() {
+      try {
+        window.history.pushState({ ...window.history.state, prismatixDrawer: true }, '');
+      } catch {
+        // Restricted contexts and history throttling must not disable the drawer.
+      }
+    }
+    const onPop = () => {
+      if (pendingClose.current) {
+        pendingClose.current = false;
+        if (mode === 'floating' && !isDrawerEntry()) pushDrawer();
+      } else if (isDrawerEntry()) setMode('floating');
+      else if (mode === 'floating') setMode('closed');
+    };
+    window.addEventListener('popstate', onPop);
+    if (mode === 'floating') {
+      if (!isDrawerEntry() && !pendingClose.current) pushDrawer();
+    } else if (isDrawerEntry() && !pendingClose.current) {
+      pendingClose.current = true;
+      window.history.back();
+    }
+    return () => window.removeEventListener('popstate', onPop);
+  }, [mode, setMode]);
+}
 
 export function useChatWorkspace() {
-  const [historyMode, setHistoryMode] = useState<HistoryMode>('closed');
+  const [historyMode, setHistoryMode] = useState<HistoryMode>(() => isDrawerEntry() ? 'floating' : 'closed');
+  useDrawerHistory(historyMode, setHistoryMode);
   const [wide, setWide] = useState(canPin);
   const [routingPanelOpen, setRoutingPanelOpen] = useState(false);
   useLayoutEffect(() => {

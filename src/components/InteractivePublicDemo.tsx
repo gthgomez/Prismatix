@@ -31,7 +31,7 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     complexityScore: 84,
     reason: 'Detected complex system design requirements with backpressure and durability contracts.',
     userPrompt: 'Design a high-throughput event processing architecture in TypeScript with backpressure handling.',
-    assistantStreamText: `### Resilient Event Processor Architecture
+    assistantStreamText: `## Resilient Event Processor Architecture
 
 Here is a high-throughput event queue design using bounded channels and asynchronous backpressure:
 
@@ -69,7 +69,7 @@ export class BackpressureEventBuffer<T> {
 }
 \`\`\`
 
-#### Key System Invariants
+### Key System Invariants
 1. **Bounded Memory**: High-watermark prevents runaway heap consumption under bursty traffic.
 2. **Explicit Hysteresis**: Low-watermark threshold prevents rapid resume/pause oscillations.
 3. **Fail-Closed Ledger**: Critical events are written to durable storage before acknowledgment.`,
@@ -90,7 +90,7 @@ export class BackpressureEventBuffer<T> {
     complexityScore: 24,
     reason: 'Classified as conceptual explanation without deep code generation or tool chaining.',
     userPrompt: 'Summarize the core difference between optimistic and pessimistic locking.',
-    assistantStreamText: `### Optimistic vs. Pessimistic Locking
+    assistantStreamText: `## Optimistic vs. Pessimistic Locking
 
 | Property | Optimistic Locking | Pessimistic Locking |
 |---|---|---|
@@ -117,15 +117,15 @@ export class BackpressureEventBuffer<T> {
     complexityScore: 92,
     reason: 'Multi-draft debate mode enabled for controversial architectural tradeoff evaluation.',
     userPrompt: 'Debate: Single Monolith vs. Early Microservices for a 5-person startup.',
-    assistantStreamText: `### Multi-Model Debate Transcript
+    assistantStreamText: `## Multi-Model Debate Transcript
 
-#### Proposer (Claude Sonnet 5.5 — Pragmatic Monolith)
+### Proposer (Claude Sonnet 5.5 — Pragmatic Monolith)
 > *"For a 5-person team, network boundaries are premature friction. A modular monolith provides single-deployment velocity, unified database transactions, and zero distributed-tracing overhead while boundaries are still discovering product-market fit."*
 
-#### Contrarian (GPT-6 Sol — Independent Deployability)
+### Contrarian (GPT-6 Sol — Independent Deployability)
 > *"While monoliths optimize for day-one velocity, unseparated schemas cause tight coupling that makes future database migrations exponentially more difficult. Clear API contracts from the beginning enforce team ownership and isolate memory-heavy background workers."*
 
-#### Reconciled Synthesis
+### Reconciled Synthesis
 Start with a **single deployable binary with strict boundary modules** (e.g., domain folders with no direct cross-boundary database imports). Extract workers only when CPU/memory pressure dictates independent scaling.`,
     syntheticCost: {
       inputTokens: 2100,
@@ -162,6 +162,7 @@ function revealDemoTab(tab: HTMLButtonElement) {
 export function InteractivePublicDemo({ autoplay = false }: InteractivePublicDemoProps) {
   const [selectedScenarioId, setSelectedScenarioId] = useState('architecture');
   const scenario = DEMO_SCENARIOS.find((s) => s.id === selectedScenarioId) ?? DEMO_SCENARIOS[0]!;
+  const selectedIndex = DEMO_SCENARIOS.indexOf(scenario);
   const [displayedText, setDisplayedText] = useState(autoplay ? '' : scenario.assistantStreamText);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isCompleted, setIsCompleted] = useState(!autoplay);
@@ -225,6 +226,14 @@ export function InteractivePublicDemo({ autoplay = false }: InteractivePublicDem
     }
   };
 
+  const showScenario = (index: number, focusTab: boolean) => {
+    handleSelectScenario(DEMO_SCENARIOS[index]!.id);
+    const tab = tabRefs.current[index];
+    if (!tab) return;
+    if (focusTab) tab.focus({ preventScroll: true });
+    revealDemoTab(tab);
+  };
+
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight') nextIndex = (index + 1) % DEMO_SCENARIOS.length;
@@ -234,11 +243,7 @@ export function InteractivePublicDemo({ autoplay = false }: InteractivePublicDem
     if (nextIndex === null) return;
 
     event.preventDefault();
-    const nextScenario = DEMO_SCENARIOS[nextIndex]!;
-    handleSelectScenario(nextScenario.id);
-    const nextTab = tabRefs.current[nextIndex];
-    nextTab?.focus({ preventScroll: true });
-    if (nextTab) revealDemoTab(nextTab);
+    showScenario(nextIndex, true);
   };
 
   const handleSkip = () => {
@@ -328,11 +333,22 @@ export function InteractivePublicDemo({ autoplay = false }: InteractivePublicDem
           </p>
         </div>
 
+        <div className="demo-scenario-nav">
+          <span aria-live="polite" aria-atomic="true">Scenario {selectedIndex + 1} of {DEMO_SCENARIOS.length}</span>
+          <button type="button" aria-label="Previous scenario" aria-controls="demo-panel"
+            onClick={() => showScenario((selectedIndex + DEMO_SCENARIOS.length - 1) % DEMO_SCENARIOS.length, false)}>
+            <span aria-hidden="true">←</span>
+          </button>
+          <button type="button" aria-label="Next scenario" aria-controls="demo-panel"
+            onClick={() => showScenario((selectedIndex + 1) % DEMO_SCENARIOS.length, false)}>
+            <span aria-hidden="true">→</span>
+          </button>
+        </div>
         <div className="demo-tabs" role="tablist" aria-label="Demo scenarios">
-          {DEMO_SCENARIOS.map((item) => (
+          {DEMO_SCENARIOS.map((item, index) => (
             <button
               key={item.id}
-              ref={(node) => { tabRefs.current[DEMO_SCENARIOS.indexOf(item)] = node; }}
+              ref={(node) => { tabRefs.current[index] = node; }}
               type="button"
               role="tab"
               id={`demo-tab-${item.id}`}
@@ -340,8 +356,8 @@ export function InteractivePublicDemo({ autoplay = false }: InteractivePublicDem
               aria-controls="demo-panel"
               tabIndex={item.id === selectedScenarioId ? 0 : -1}
               className={`demo-tab ${item.id === selectedScenarioId ? 'active' : ''}`}
-              onClick={() => handleSelectScenario(item.id)}
-              onKeyDown={(event) => handleTabKeyDown(event, DEMO_SCENARIOS.indexOf(item))}
+              onClick={() => showScenario(index, false)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
             >
               {item.tabLabel}
             </button>

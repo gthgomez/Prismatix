@@ -2,7 +2,7 @@
 // F02: Lossless failed-send recovery and retry without duplication.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import React, { act, type ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { User } from '@supabase/supabase-js';
 
@@ -25,9 +25,29 @@ vi.mock('../services/conversationService', async (importOriginal) => {
   };
 });
 
-// Mock fetch to simulate network failure on router call
-const mockFetch = vi.fn();
-globalThis.fetch = mockFetch;
+vi.mock('../services/financeTracker', async (load) => ({
+  ...await load<typeof import('../services/financeTracker')>(),
+  fetchServerDailyTotal: vi.fn(async () => 0),
+}));
+
+vi.mock('../hooks/useProviderPlugins', async () => {
+  const { servingRouteFixture } = await import('../../tests/helpers/serving-route-fixtures');
+  const route = servingRouteFixture();
+  const plugins = {
+    routes: [route],
+    providers: [{ id: route.provider, label: 'OpenAI', enabled: true, hasKey: true, status: 'enabled' }],
+    enabledProviders: new Set([route.provider]), defaultProvider: route.provider,
+    isVerified: true, isConfigured: true, verificationStatus: 'verified', loading: false,
+  };
+  return { useProviderPlugins: () => plugins };
+});
+
+vi.mock('../smartFetch', async load => ({
+  ...await load<typeof import('../smartFetch')>(),
+  askPrismatix: vi.fn(),
+}));
+
+import { askPrismatix } from '../smartFetch';
 
 import { ChatInterface } from './ChatInterface';
 
@@ -81,7 +101,7 @@ describe('ChatInterface Draft Recovery (F02)', () => {
 
   it('preserves failed draft in memory without leaking raw prompt into localStorage', async () => {
     // Simulate router failing with network error
-    mockFetch.mockRejectedValueOnce(new Error('Network connection timeout'));
+    vi.mocked(askPrismatix).mockRejectedValueOnce(new Error('Network connection timeout'));
 
     root = renderInto(
       container,
@@ -97,6 +117,14 @@ describe('ChatInterface Draft Recovery (F02)', () => {
       if (textarea) setInputValue(textarea, sensitivePrompt);
     });
     await flush();
+
+    const send = container.querySelector<HTMLButtonElement>('.send-button')!;
+    expect(send.disabled).toBe(false);
+    act(() => send.click());
+    await flush();
+    expect(askPrismatix).toHaveBeenCalledTimes(1);
+    expect(textarea?.value).toBe(sensitivePrompt);
+    expect(container.querySelector('.draft-recovery-bar')?.textContent).toContain('Restore draft');
 
     // Verify localStorage has not stored the prompt
     expect(localStorage.getItem('prismatix_draft')).toBeNull();
@@ -123,11 +151,11 @@ describe('ChatInterface Draft Recovery (F02)', () => {
     act(() => recovery?.querySelector<HTMLButtonElement>('.draft-recovery-restore-btn')?.click());
     expect(container.querySelector<HTMLTextAreaElement>('textarea.chat-input')?.value).toBe('Reloaded draft text');
     expect(sessionStorage.getItem(`prismatix.failed-turn.${TEST_USER.id}`)).toBeNull();
-    expect(mockFetch.mock.calls.some(([url]) => String(url).endsWith('/functions/v1/router'))).toBe(false);
+    expect(askPrismatix).not.toHaveBeenCalled();
   });
 
   it('displays draft recovery alert banner when a send fails', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('Failed to connect to router'));
+    vi.mocked(askPrismatix).mockRejectedValueOnce(new Error('Failed to connect to router'));
 
     root = renderInto(
       container,
@@ -143,16 +171,18 @@ describe('ChatInterface Draft Recovery (F02)', () => {
     });
     await flush();
 
-    const form = container.querySelector('form');
-    act(() => {
-      form?.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
-    });
-    await flush(150);
-
-    // After failure, recovery banner should be present with Restore draft button
-    const recoveryBanner = container.querySelector('.draft-recovery-banner');
-    if (recoveryBanner) {
-      expect(recoveryBanner.textContent).toContain('Restore draft');
-    }
+    const send = container.querySelector<HTMLButtonElement>('.send-button')!;
+    expect(send.disabled).toBe(false);
+    act(() => send.click());
+    await flush();
+    expect(askPrismatix).toHaveBeenCalledTimes(1);
+    const recoveryBanner = container.querySelector('.draft-recovery-bar');
+    expect(recoveryBanner?.getAttribute('role')).toBe('alert');
+    expect(recoveryBanner?.textContent).toContain('Restore draft');
+    expect(recoveryBanner?.textContent).toContain('Retry');
+    act(() => recoveryBanner!.querySelector<HTMLButtonElement>('.draft-recovery-restore-btn')!.click());
+    expect(textarea?.value).toBe('Draft to recover');
+    expect(container.querySelector('.draft-recovery-bar')).toBeNull();
+    expect(askPrismatix).toHaveBeenCalledTimes(1);
   });
 });

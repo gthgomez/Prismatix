@@ -1,6 +1,7 @@
 // tests/knowledge/export.test.ts
 import { describe, it, expect } from 'vitest';
 import {
+  exportDisplayedMessages,
   formatConversationJson,
   formatConversationMarkdown,
   formatBulkExportJson,
@@ -83,5 +84,52 @@ describe('Conversation Export Service (F10)', () => {
 
     expect(parsed.totalConversations).toBe(1);
     expect(parsed.conversations[0].id).toBe('c123');
+  });
+
+  it('exports each comparison side separately without fabricating an answer or a settled amount', () => {
+    const messages = exportDisplayedMessages([{
+      role: 'assistant', timestamp: 10, content: 'Banner', comparisonResults: {
+        modelA: { model: 'alpha', content: 'First answer', cost: 0, costStatus: 'settled',
+          status: 'completed', executionId: 'internal-key' },
+        modelB: { model: 'beta', content: 'Internal diagnostic', hasResponse: false,
+          status: 'failed', cost: 0.003, costStatus: 'pending' },
+      },
+    }]);
+    const conversation = { ...sampleConversation, messages };
+    const raw = formatConversationJson(conversation);
+    const parsed = JSON.parse(raw).conversation.messages;
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({ comparisonSlot: 'A', model: 'alpha', content: 'First answer', cost: 0 });
+    expect(parsed[1]).toMatchObject({
+      comparisonSlot: 'B', model: 'beta', content: '', responseStatus: 'failed', estimatedUsd: 0.003, costStatus: 'pending',
+    });
+    expect(parsed[1]).not.toHaveProperty('cost');
+    expect(JSON.parse(formatBulkExportJson([conversation])).conversations[0].messages).toEqual(parsed);
+    const text = formatConversationMarkdown(conversation);
+    expect(text).toContain('Estimate $0.0030 [pending]');
+    expect(text).toContain('No answer was recorded.');
+    expect(text + raw).not.toMatch(/internal-key|Internal diagnostic|Banner/);
+  });
+
+  it('only emits supported text and file metadata, and does not fill missing final totals from estimates', () => {
+    const messages = exportDisplayedMessages([
+      { role: 'user', timestamp: 1, content: [{ text: 'Question' }, { image_url: 'private-url' }] },
+      { role: 'assistant', timestamp: 2, content: 'Answer', cost: {
+        status: 'settled', estimatedUsd: 0.02, promptTokens: 3, breakdownSource: 'estimated',
+      } },
+      { role: 'assistant', timestamp: 3, content: 'Tiny', cost: { status: 'settled', finalUsd: 0.0000000001 } },
+    ]);
+    const metadata = { name: 'notes.txt', kind: 'file', storageRef: 'private-ref', data: 'private-data' };
+    messages[0]!.attachments = [metadata];
+    const conversation = { ...sampleConversation, messages };
+    const json = formatConversationJson(conversation);
+    const parsed = JSON.parse(json).conversation.messages;
+    expect(parsed[0].content).toBe('Question');
+    expect(parsed[0].attachments).toEqual([{ name: 'notes.txt', kind: 'file' }]);
+    expect(parsed[1].costStatus).toBe('unknown');
+    expect(parsed[1]).not.toHaveProperty('cost');
+    expect(parsed[1]).not.toHaveProperty('tokens');
+    expect(json).not.toContain('private-');
+    expect(formatConversationMarkdown(conversation)).toContain('<$0.000001 [settled]');
   });
 });

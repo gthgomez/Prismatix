@@ -16,10 +16,20 @@ import { servingRouteFixture } from '../../tests/helpers/serving-route-fixtures.
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
+vi.mock('../services/projectService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/projectService')>(),
+  listProjects: vi.fn(async () => []),
+}));
+
 vi.mock('../lib/supabase', () => ({
   supabase: {
     auth: { getSession: vi.fn(async () => ({ data: { session: null }, error: null })) },
   },
+}));
+
+vi.mock('../services/financeTracker', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/financeTracker')>(),
+  fetchServerDailyTotal: vi.fn(async () => 0),
 }));
 
 vi.mock('../services/conversationService', async (importOriginal) => {
@@ -72,7 +82,7 @@ vi.mock('../hooks/useProviderPlugins', () => ({
 import { ChatInterface } from './ChatInterface';
 import { askPrismatix } from '../smartFetch';
 import { loadConversation } from '../services/conversationService';
-import { getFinanceStore } from '../services/financeTracker';
+import { fetchServerDailyTotal, getFinanceStore } from '../services/financeTracker';
 import { getLocalPreferences, setLocalPreferences, writeWorkspaceSwitch } from '../services/userPreferencesService';
 import * as webService from '../services/webSearchService';
 
@@ -168,6 +178,8 @@ describe('ChatInterface End-to-End Integration Flow', () => {
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     HTMLDialogElement.prototype.close = function () { this.open = false; };
     localStorage.clear();
+    sessionStorage.clear();
+    vi.mocked(fetchServerDailyTotal).mockReset().mockResolvedValue(0);
     providerPlugins.routes = [servingRouteFixture('openrouter', 'google/gemini-3.8-flash')];
     providerPlugins.providers = [{ id: 'openrouter', label: 'OpenRouter', enabled: true, hasKey: true, keyLast4: 'test', offeredByDefault: true, defaultProvider: true }];
     providerPlugins.isConfigured = true;
@@ -301,6 +313,49 @@ describe('ChatInterface End-to-End Integration Flow', () => {
       backdrop.click();
     });
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it.each(['missing spend', 'expired tariff', 'unsupported context', 'daily cap'])(
+    'keeps the draft and never dispatches on %s',
+    async (problem) => {
+      if (problem === 'missing spend') vi.mocked(fetchServerDailyTotal).mockRejectedValueOnce(new Error('offline'));
+      if (problem === 'expired tariff') providerPlugins.routes[0]!.tariff.expiresAt = '2000-01-01T00:00:00Z';
+      if (problem === 'unsupported context') providerPlugins.routes[0]!.contextWindow = 66;
+      if (problem === 'daily cap') vi.mocked(fetchServerDailyTotal).mockResolvedValueOnce(10_000);
+      root = renderInto(host, <ChatInterface user={TEST_USER} onSignOut={async () => {}} />);
+      await act(async () => { await flushPromises(); });
+      const input = host.querySelector('textarea')!;
+      const draft = 'Keep this confidential draft in the composer.';
+      act(() => setTextareaValue(input, draft));
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await flushPromises();
+      });
+      expect(askPrismatix).not.toHaveBeenCalled();
+      expect(input.value).toBe(draft);
+      expect(host.textContent).toMatch(/budget|pricing|compatible/i);
+    },
+  );
+
+  it('rechecks eligibility if a connection is revoked during budget lookup', async () => {
+    let release!: (total: number) => void;
+    vi.mocked(fetchServerDailyTotal).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const user = <ChatInterface user={TEST_USER} onSignOut={async () => {}} />;
+    root = renderInto(host, user);
+    await act(async () => { await flushPromises(); });
+    act(() => setTextareaValue(host.querySelector('textarea')!, 'Retain me'));
+    act(() => host.querySelector<HTMLButtonElement>('.send-button')!.click());
+    expect(fetchServerDailyTotal).toHaveBeenCalledWith(TEST_USER.id);
+    providerPlugins.routes = [];
+    providerPlugins.isConfigured = false;
+    act(() => root!.render(<ChatInterface user={TEST_USER} onSignOut={async () => {}} />));
+    await act(async () => {
+      release(0);
+      await flushPromises();
+    });
+    expect(askPrismatix).not.toHaveBeenCalled();
+    expect(host.querySelector('textarea')?.value).toBe('Retain me');
+    expect(host.querySelector('.send-preflight-status')).toBeNull();
   });
 
   it('handles multi-turn sending, streaming response, and code formatting', async () => {

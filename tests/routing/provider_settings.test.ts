@@ -113,7 +113,7 @@ describe('provider-settings — state', () => {
     const mod = await loadModule({});
     const state = mod.buildProviderStates(
       { default_provider: 'openrouter', providers: [
-        { provider: 'openrouter', enabled: true, has_key: true, inventory: { status: 'verified', discoveredAt: new Date().toISOString(), checkedAt: new Date().toISOString(), modelCount: 1, routes: [{ id: 'openrouter:model', provider: 'openrouter', upstreamId: 'model', canonicalId: 'model', protocol: 'chat_completions', contextWindow: 1000, maxOutputTokens: 500, tariff: { version: 'fixture', source: 'fixture', inputPerMillion: 1, outputPerMillion: 1, billing: 'pay_as_you_go' } }] } },
+        { provider: 'openrouter', enabled: true, has_key: true, credential_revision: 'fixture', inventory: { status: 'verified', discoveredAt: new Date().toISOString(), checkedAt: new Date().toISOString(), modelCount: 1, routes: [{ id: 'openrouter:model', provider: 'openrouter', upstreamId: 'model', canonicalId: 'model', protocol: 'chat_completions', contextWindow: 1000, maxOutputTokens: 500, supportsImages: true, supportsTools: true, supportsReasoning: false, tariff: { version: 'fixture', source: 'fixture', inputPerMillion: 1, outputPerMillion: 1, billing: 'prepaid_credits' } }] } },
         { provider: 'deepinfra', enabled: true, has_key: true, key_last4: 'abcd', inventory: { status: 'unverified', routes: [] } },
       ] },
       (k) => (k === 'OPENCODE_API_KEY' ? 'server-key' : undefined),

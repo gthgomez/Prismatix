@@ -1,12 +1,15 @@
 // smartFetch.ts - Frontend API utility for Prismatix router communication
 // FIXED: Supports multiple file attachments in a single message
 
+import { withTextAttachments } from './turnQuery';
 import { supabase } from './lib/supabase';
 import { CONFIG } from './config';
 import { devLog, devWarn, devError } from './utils';
 import { noteServerTariffVersion } from './catalogSkew';
 import { readRouterStream } from './hooks/useStreamHandler';
 import { isKnownModel } from './modelCatalog';
+import { isProviderId, type ProviderId } from './providerRegistry';
+import { retryAfterSeconds as parseRetryAfter } from '../supabase/functions/_shared/retry_after';
 import type { StreamTerminationStatus } from './hooks/useStreamHandler';
 import type { TerminalReceipt } from '../supabase/functions/_shared/execution_receipt';
 import type { AttachmentRef } from '../supabase/functions/_shared/conversation_attachments';
@@ -27,7 +30,7 @@ const QUERY_SAFETY_MARGIN = 2000;
 const MAX_CLIENT_QUERY_LENGTH = MAX_ROUTER_QUERY_LENGTH - QUERY_SAFETY_MARGIN;
 
 export interface DebateRequestOptions {
-  mode?: 'debate' | 'off';
+  mode?: 'debate' | 'off' | 'auto';
   debateProfile?: DebateProfile;
   routingProfile?: 'balanced' | 'economy' | 'capability';
   spendCapUsd?: number;
@@ -60,11 +63,12 @@ interface RouterRequestPayload {
   attachmentRefs?: AttachmentRef[];
   modelOverride?: string;
   geminiFlashThinkingLevel: GeminiFlashThinkingLevel;
-  mode?: 'debate' | 'off';
+  mode?: 'debate' | 'off' | 'auto';
   debateProfile?: DebateProfile;
   routingProfile?: 'balanced' | 'economy' | 'capability';
   spendCapUsd?: number;
   comparisonGroupId?: string;
+  singleCallOnly?: boolean;
 }
 
 export interface RouterResponseBase {
@@ -125,12 +129,13 @@ export class RouterApiError extends Error {
   readonly code: string;
   readonly retryAfterSeconds?: number;
   readonly executionId?: string;
+  readonly provider?: ProviderId;
 
   constructor(
     status: number,
     code: string,
     message: string,
-    options?: { retryAfterSeconds?: number; executionId?: string },
+    options?: { retryAfterSeconds?: number; executionId?: string; provider?: ProviderId },
   ) {
     super(message);
     this.name = 'RouterApiError';
@@ -138,6 +143,7 @@ export class RouterApiError extends Error {
     this.code = code;
     this.retryAfterSeconds = options?.retryAfterSeconds;
     this.executionId = options?.executionId;
+    this.provider = options?.provider;
   }
 }
 
@@ -203,16 +209,30 @@ function hostOf(value: string): string {
   }
 }
 
-async function signOutLocal(context: string, expectedUserId?: string): Promise<void> {
+async function signOutLocal(context: string, expectedUserId?: string, expectedToken?: string): Promise<void> {
   try {
     if (expectedUserId) {
       const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user?.id !== expectedUserId) return;
+      if (session?.user?.id !== expectedUserId || (expectedToken && session.access_token !== expectedToken)) return;
     }
     devWarn('[smartFetch] Local sign-out:', context);
     await supabase.auth.signOut({ scope: 'local' });
   } catch (err) {
     devWarn('[smartFetch] Local sign-out failed:', err);
+  }
+}
+
+// Only the router's authentication check is known to precede admission.
+// An opaque 401, a provider failure or an execution receipt is not permission
+// to resubmit a potentially billable request.
+function rejectedBeforeAdmission(response: Response, text: string): boolean {
+  if (response.status !== 401 || ['X-Execution-Id', 'X-Prismatix-Execution-Id', 'X-Router-Model']
+    .some((header) => response.headers.has(header))) return false;
+  try {
+    const body = JSON.parse(text);
+    return Object.keys(body).length === 1 && body.error === 'Unauthorized: Invalid or expired token';
+  } catch {
+    return false;
   }
 }
 
@@ -347,6 +367,8 @@ interface RouterRequestScope {
   conversationId: string;
   userId?: string;
   originalQuery?: string;
+  attachmentRefs?: AttachmentRef[];
+  singleCallOnly?: boolean;
 }
 
 export async function askPrismatix(
@@ -364,6 +386,9 @@ export async function askPrismatix(
   scope?: RouterRequestScope,
 ): Promise<(RouterResponseBase & { stream: ReadableStream<Uint8Array> }) | null> {
   try {
+    if (spendCapUsd !== undefined && (!Number.isFinite(spendCapUsd) || spendCapUsd < 0)) {
+      throw new Error('The spend cap must be a non-negative amount. Check your routing preferences.');
+    }
     const routerEndpoint = CONFIG.ROUTER_ENDPOINT || getEnvVar('VITE_ROUTER_ENDPOINT');
     if (!routerEndpoint) {
       throw new Error('Missing VITE_ROUTER_ENDPOINT. Check your Vercel env vars.');
@@ -379,16 +404,7 @@ export async function askPrismatix(
     const videoAttachments = attachments.filter(
       (f) => f.kind === 'video' && f.videoAssetId && f.status === 'ready',
     );
-    const textAttachments = attachments.filter((f) => f.kind !== 'video' && !f.isImage && f.content);
-    
-    // Append text file contents to query
-    let finalQuery = query;
-    if (textAttachments.length > 0) {
-      const textContent = textAttachments
-        .map(f => `\n\n--- File: ${f.name} ---\n${f.content}`)
-        .join('');
-      finalQuery = query + textContent;
-    }
+    const finalQuery = withTextAttachments(query, attachments);
 
     if (finalQuery.length > MAX_CLIENT_QUERY_LENGTH) {
       throw new Error(
@@ -407,6 +423,7 @@ export async function askPrismatix(
     if (debateOptions?.comparisonGroupId) {
       payload.comparisonGroupId = debateOptions.comparisonGroupId;
     }
+    if (scope?.singleCallOnly) payload.singleCallOnly = true;
 
     // PX07: keep the user's ORIGINAL query for display/persistence. The model
     // still receives `finalQuery` (with text-file content); the persisted
@@ -445,19 +462,21 @@ export async function askPrismatix(
       devLog('[smartFetch] Manual model override:', modelOverride);
     }
 
-    if (debateOptions?.mode === 'off') {
-      payload.mode = 'off';
-      payload.debateProfile = 'off';
-    } else if (debateOptions?.mode === 'debate' && debateOptions.debateProfile) {
+    if (!debateOptions?.comparisonGroupId && debateOptions?.mode === 'debate' && debateOptions.debateProfile) {
       payload.mode = 'debate';
       payload.debateProfile = debateOptions.debateProfile;
+    } else if (!debateOptions?.comparisonGroupId && debateOptions?.mode === 'auto') {
+      payload.mode = 'auto';
+    } else {
+      payload.mode = 'off';
+      payload.debateProfile = 'off';
     }
 
     if (routingProfile) {
       payload.routingProfile = routingProfile;
     }
 
-    if (spendCapUsd !== undefined && spendCapUsd > 0) {
+    if (spendCapUsd !== undefined) {
       payload.spendCapUsd = spendCapUsd;
     }
 
@@ -468,7 +487,6 @@ export async function askPrismatix(
       historyLength: history.length,
       imageCount: imageAttachments.length,
       videoCount: videoAttachments.length,
-      textFileCount: textAttachments.length,
       modelOverride: modelOverride || 'auto',
       geminiFlashThinkingLevel,
       debateMode: payload.mode || 'off',
@@ -485,6 +503,11 @@ export async function askPrismatix(
       },
       body: JSON.stringify(payload),
       ...(signal ? { signal } : {}),
+    }).then(response => {
+      // Rejections carry release identity too, including a gateway 401.
+      const tariff = response.headers.get('X-Prismatix-Tariff');
+      if (tariff) noteServerTariffVersion(tariff);
+      return response;
     });
 
     // PX07: 409 disambiguation. `duplicate_request` is surfaced as a typed error
@@ -495,7 +518,7 @@ export async function askPrismatix(
       try {
         parsed = JSON.parse(text) as Record<string, unknown>;
       } catch {
-        throw new RouterApiError(status, `http_${status}`, `Router returned ${status}: ${text}`);
+        throw new RouterApiError(status, `http_${status}`, `Router returned ${status}`);
       }
       const code = String(parsed?.code ?? parsed?.error ?? `http_${status}`);
       if (status === 409 && code === 'duplicate_request') {
@@ -506,19 +529,7 @@ export async function askPrismatix(
       if (parsed?.error === 'video_not_ready') {
         throw new RouterApiError(status, 'video_not_ready', 'One or more videos are still processing. Please wait and try again.');
       }
-      const retryAfterHeader = headers?.get('Retry-After');
-      let retryAfterSeconds: number | undefined;
-      if (retryAfterHeader) {
-        const trimmed = retryAfterHeader.trim();
-        if (/^\d+$/.test(trimmed)) {
-          retryAfterSeconds = parseInt(trimmed, 10);
-        } else {
-          const parsedDate = Date.parse(trimmed);
-          if (!Number.isNaN(parsedDate)) {
-            retryAfterSeconds = Math.max(0, Math.ceil((parsedDate - Date.now()) / 1000));
-          }
-        }
-      }
+      let retryAfterSeconds = parseRetryAfter(headers?.get('Retry-After'));
       if (retryAfterSeconds === undefined) {
         if (typeof parsed?.retry_after === 'number' && Number.isFinite(parsed.retry_after)) {
           retryAfterSeconds = parsed.retry_after;
@@ -533,6 +544,7 @@ export async function askPrismatix(
         : `Router returned ${status}`;
       throw new RouterApiError(status, code, message, {
         retryAfterSeconds,
+        provider: typeof parsed?.provider === 'string' && isProviderId(parsed.provider) ? parsed.provider : undefined,
         executionId: typeof parsed?.executionId === 'string' ? parsed.executionId : undefined,
       });
     };
@@ -541,18 +553,23 @@ export async function askPrismatix(
 
     if (!response.ok) {
       const errorText = await response.text();
-      devError('[smartFetch] Router Error:', response.status, errorText);
+      devError('[smartFetch] Router Error:', response.status);
       
-      if (response.status === 401) {
-        devWarn('[smartFetch] 401 from router, retrying once with latest session');
-        accessToken = await getAccessToken(scope?.userId);
+      if (rejectedBeforeAdmission(response, errorText)) {
+        if (!scope?.userId) throw new Error('Session expired. Please sign in again.');
+        const latest = await getAccessToken(scope.userId);
+        if (latest === accessToken) {
+          await signOutLocal('router-session-expired', scope.userId, accessToken);
+          throw new Error('Session expired. Please sign in again.');
+        }
+        accessToken = latest;
         response = await doFetch(accessToken);
 
         if (!response.ok) {
           const retryText = await response.text();
-          devError('[smartFetch] Router Error (after retry):', response.status, retryText);
-          if (response.status === 401) {
-            await signOutLocal('router-401-after-retry', scope?.userId);
+          devError('[smartFetch] Router Error (after retry):', response.status);
+          if (rejectedBeforeAdmission(response, retryText)) {
+            await signOutLocal('router-401-after-retry', scope.userId, accessToken);
             throw new Error('Session expired. Please sign in again.');
           }
           throwRouterError(response.status, retryText, response.headers);
@@ -576,8 +593,6 @@ export async function askPrismatix(
     const memoryHits = memoryHitsRaw !== null && /^\d+$/.test(memoryHitsRaw) ? Number(memoryHitsRaw) : undefined;
     // PX06: execution identity for the terminal receipt correlation/lookup.
     const executionId = response.headers.get('X-Prismatix-Execution-Id') || undefined;
-    // PX02 release identity: record the server tariff version for skew detection.
-    noteServerTariffVersion(response.headers.get('X-Prismatix-Tariff'));
     const routeDecisionHeader = response.headers.get('X-Route-Decision');
     const routeInfo = parseRouteDecisionHeader(routeDecisionHeader);
     // Use only an identified catalog model. The request selection is not proof
@@ -667,7 +682,7 @@ export async function askPrismatix(
       memoryHits,
     };
   } catch (error) {
-    devError('[smartFetch] Error:', error);
+    devError('[smartFetch] Request failed', error instanceof RouterApiError ? error.status : undefined);
     throw error;
   }
 }
@@ -695,9 +710,9 @@ export async function askPrismatixSync(
     modelOverride,
     geminiFlashThinkingLevel,
     debateOptions,
-    undefined,
+    scope?.attachmentRefs?.find(ref => ref.kind === 'image' && ref.available)?.storageRef ?? undefined,
     signal,
-    undefined,
+    scope?.attachmentRefs,
     routingProfile,
     spendCapUsd,
     scope,

@@ -140,7 +140,7 @@ export async function readRouterStream(
       const cost = json.cost as { finalUsd?: unknown } | undefined;
       const usage = json.usage as { final_cost_usd?: unknown; cost_usd?: unknown } | undefined;
       const finalUsd = Number(cost?.finalUsd ?? usage?.final_cost_usd ?? usage?.cost_usd);
-      if (Number.isFinite(finalUsd)) {
+      if (Number.isFinite(finalUsd) && finalUsd >= 0) {
         streamedFinalUsd = finalUsd;
       }
       if (Array.isArray(json.debate_participants) && json.debate_participants.length > 0) {
@@ -154,10 +154,10 @@ export async function readRouterStream(
 
   const processEvents = (events: SseEvent[]) => {
     for (const event of events) {
-      if (event.comment) continue;
+      if (isDoneReceived || event.comment) continue;
       if (isDoneData(event)) {
         isDoneReceived = true;
-        continue;
+        break;
       }
       if (!event.data) continue;
       try {
@@ -189,9 +189,16 @@ export async function readRouterStream(
       }
 
       callbacks.onContentUpdate(assistantContent, [...thinkingLog]);
+      if (isDoneReceived) {
+        // End the read at the terminal marker. A server that leaves the socket
+        // open must not hold the composer or append data after completion.
+        void reader.cancel('complete').catch(() => {});
+        break;
+      }
     }
   } catch (err) {
     streamError = err;
+    void reader.cancel('stream_error').catch(() => {});
   } finally {
     if (signal) {
       signal.removeEventListener('abort', onAbort);
@@ -227,7 +234,7 @@ export async function readRouterStream(
     terminationStatus = 'cancelled';
   } else if (streamError) {
     terminationStatus = 'error';
-  } else if (isDoneReceived) {
+  } else if (isDoneReceived && (assistantContent.trim() || receipt)) {
     terminationStatus = 'completed';
   } else {
     terminationStatus = 'interrupted';

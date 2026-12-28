@@ -2,7 +2,7 @@
 // F10: Conversation export and portability modal with progress, provenance, and partial-failure reporting.
 
 import React, { useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { WorkspaceDialog } from './WorkspaceDialog';
 import {
   downloadFile,
   formatConversationJson,
@@ -16,7 +16,7 @@ import {
 import '../styles/KnowledgeWorkspace.css';
 
 interface ExportModalProps {
-  isOpen: boolean;
+  hasEarlierMessages: boolean;
   onClose: () => void;
   currentConversation: ExportableConversation | null;
   onFetchAllConversations?: (
@@ -26,7 +26,7 @@ interface ExportModalProps {
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
-  isOpen,
+  hasEarlierMessages,
   onClose,
   currentConversation,
   onFetchAllConversations,
@@ -37,7 +37,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [progressInfo, setProgressInfo] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  if (!isOpen) return null;
+  React.useLayoutEffect(() => () => abortControllerRef.current?.abort(), []);
 
   const handleExportCurrentMd = () => {
     if (!currentConversation) return;
@@ -45,7 +45,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const filename = sanitizeFilename(currentConversation.title, 'md');
     downloadFile(md, filename, 'text/markdown;charset=utf-8');
     setStatusMessage('Exported chat as Markdown.');
-    setTimeout(() => onClose(), 800);
+    setErrorMessage(null);
   };
 
   const handleExportCurrentJson = () => {
@@ -54,12 +54,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const filename = sanitizeFilename(currentConversation.title, 'json');
     downloadFile(json, filename, 'application/json;charset=utf-8');
     setStatusMessage('Exported chat as JSON.');
-    setTimeout(() => onClose(), 800);
+    setErrorMessage(null);
   };
 
   const handleCancelExport = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
+      abortControllerRef.current = null;
       setIsExportingAll(false);
       setProgressInfo(null);
       setStatusMessage('Export cancelled.');
@@ -67,7 +68,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleExportBulk = async () => {
-    if (!onFetchAllConversations) return;
+    if (!onFetchAllConversations || abortControllerRef.current) return;
     setIsExportingAll(true);
     setStatusMessage(null);
     setErrorMessage(null);
@@ -78,6 +79,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
     try {
       const res = await onFetchAllConversations((progress) => {
+        if (abortController.signal.aborted) return;
         if (progress.stage === 'listing') {
           setProgressInfo(`Found ${progress.conversationsLoaded} conversations…`);
         } else if (progress.stage === 'messages') {
@@ -86,13 +88,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         }
       }, abortController.signal);
 
-      if (abortController.signal.aborted) {
-        setStatusMessage('Export cancelled.');
+      if (abortController.signal.aborted) return;
+      if (!Array.isArray(res) && (!res.isComplete || res.partialErrors.length)) {
+        setErrorMessage('Some conversations could not be loaded. No archive was downloaded. Retry the export.');
         return;
       }
 
       const allChats: ExportableConversation[] = Array.isArray(res) ? res : res.conversations;
-      const partialErrors = !Array.isArray(res) ? res.partialErrors : [];
 
       if (allChats.length === 0) {
         setStatusMessage('No conversations available to export.');
@@ -103,36 +105,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       const filename = sanitizeFilename('prismatix_all_chats', 'json');
       downloadFile(json, filename, 'application/json;charset=utf-8');
 
-      if (partialErrors.length > 0) {
-        setErrorMessage(
-          `Exported ${allChats.length} conversations. Note: ${partialErrors.length} conversation(s) could not be loaded and were recorded in export errors.`
-        );
-      } else {
-        setStatusMessage(`Successfully exported ${allChats.length} conversations archive.`);
-        setTimeout(() => onClose(), 1500);
-      }
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Bulk export failed');
+      setStatusMessage(`Started a download of ${allChats.length} saved conversations.`);
+    } catch {
+      if (!abortController.signal.aborted) setErrorMessage('Could not export your conversations. Retry the export.');
     } finally {
-      setIsExportingAll(false);
-      setProgressInfo(null);
+      if (abortControllerRef.current === abortController && !abortController.signal.aborted) {
+        abortControllerRef.current = null;
+        setIsExportingAll(false);
+        setProgressInfo(null);
+      }
     }
   };
 
-  const modalContent = (
-    <div className='knowledge-modal-backdrop' onClick={onClose}>
+  return (
+    <WorkspaceDialog label='Export Chat' onClose={onClose} returnTo='history'>
       <div
         className='knowledge-modal-card'
-        role='dialog'
-        aria-label='Export Chat'
-        onClick={(e) => e.stopPropagation()}
       >
         <div className='knowledge-modal-header'>
-          <h3>Export & Portability</h3>
+          <h2>Export & Portability</h2>
           <button
             type='button'
             className='btn-secondary'
             style={{ border: 'none', padding: '0.2rem 0.5rem', fontSize: '1.2rem' }}
+            aria-label='Close export dialog'
             onClick={onClose}
           >
             ×
@@ -141,11 +137,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         <div className='knowledge-modal-body'>
           {statusMessage && (
-            <div
+            <div role='status'
               style={{
-                background: 'rgba(78, 205, 196, 0.15)',
+                background: 'var(--color-surface-success)',
                 border: '1px solid rgba(78, 205, 196, 0.3)',
-                color: 'var(--color-primary, #4ecdc4)',
+                color: 'var(--color-content-on-success)',
                 padding: '0.5rem 0.75rem',
                 borderRadius: '6px',
                 fontSize: '0.85rem',
@@ -157,11 +153,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           )}
 
           {errorMessage && (
-            <div
+            <div role='alert'
               style={{
-                background: 'rgba(239, 68, 68, 0.15)',
+                background: 'var(--color-surface-error)',
                 border: '1px solid rgba(239, 68, 68, 0.3)',
-                color: '#f87171',
+                color: 'var(--color-content-on-error)',
                 padding: '0.5rem 0.75rem',
                 borderRadius: '6px',
                 fontSize: '0.85rem',
@@ -195,7 +191,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   style={{
                     background: 'transparent',
                     border: '1px solid rgba(239, 68, 68, 0.4)',
-                    color: '#f87171',
+                    color: 'var(--color-content-on-error)',
                     borderRadius: '4px',
                     padding: '0.2rem 0.5rem',
                     fontSize: '0.75rem',
@@ -209,9 +205,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           )}
 
           <div className='export-section'>
-            <h4>Active Conversation</h4>
+            <h3>Active Conversation</h3>
             <p className='export-desc'>
-              Export the currently opened conversation including model provenance and execution receipts:
+              {currentConversation
+                ? 'Download the messages currently loaded, with available model and cost details. Attachment files are excluded.'
+                : 'Open a conversation to download its messages.'}
+              {currentConversation && hasEarlierMessages && <strong> Earlier messages are outside this download. Load them first or use the account archive.</strong>}
             </p>
             <div className='export-buttons-row'>
               <button
@@ -234,9 +233,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
 
           <div className='export-section' style={{ marginTop: '1.5rem', borderTop: '1px solid var(--color-border, rgba(255, 255, 255, 0.1))', paddingTop: '1rem' }}>
-            <h4>All Conversations Archive</h4>
+            <h3>All Conversations Archive</h3>
             <p className='export-desc'>
-              Paginates through and downloads your complete conversation history across all projects:
+              Download your saved messages across projects, including attachment names. Files and unsaved replies are excluded.
             </p>
             <button
               type='button'
@@ -250,8 +249,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
-
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };

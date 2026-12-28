@@ -207,7 +207,11 @@ const SearchSession: React.FC<Omit<GlobalSearchModalProps, 'isOpen'>> = ({
 
           {error && (
             <div className='search-state-message error' role='alert'>
-              ⚠️ {error}
+              <p>{error}</p>
+              <button type="button" className="search-load-more-btn"
+                onClick={() => void executeSearch(query, results.length, results.length > 0)}>
+                Retry search
+              </button>
             </div>
           )}
 
@@ -259,7 +263,7 @@ const SearchSession: React.FC<Omit<GlobalSearchModalProps, 'isOpen'>> = ({
               ))}
             </div>
           )}
-          {hasMore && (
+          {hasMore && !error && (
             <div className='search-load-more-row'>
               <button
                 type='button'

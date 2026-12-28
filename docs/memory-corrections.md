@@ -1,0 +1,20 @@
+# Atomic memory corrections
+
+A correction replaces one current fact with a new manual fact. Its source must belong to the authenticated subject, remain active and have no elapsed expiry. A destination with the same owner and stored fingerprint is a conflict, even when the matching item is forgotten, superseded, expired or the source itself. Wording equivalence follows PostgreSQL's existing generated column and database locale.
+
+## Compatibility and failure handling
+
+- The memory Edge Function obtains the subject from the authenticated session and calls `public.memory_correct(uuid, uuid, text)`. The service role alone among API roles can execute it. The wrapper runs with the caller's privileges and delegates to the existing `public.memory_control` security-definer function. The old correction entry point gets the same protection. Other supported actions retain their existing semantics.
+- Migration `20261228014828_atomic_memory_corrections.sql` replaces the function in place and adds the wrapper. It changes no table definitions, RLS policies or existing rows. The function reads `memory_sources`, locks the owned `memory_items` row, records suppressed source messages in `prismatix_internal.memory_suppressed_sources` and inserts a replacement linked by `supersedes_id`. The existing unique index arbitrates simultaneous inserts. The final expiry check uses the wall clock to account for lock waits.
+- A missing, foreign or stale source or a collision aborts all changes with SQLSTATE `PT409` and message `memory_conflict`. This also rolls back any source suppression. Foreign and missing IDs have the same response. The old correction path previously raised `P0002` for missing or foreign IDs. Forget still uses `P0002`.
+- The Edge Function translates that precise conflict to HTTP 409. A missing wrapper or unconfirmed result fails closed. A client that missed the reply should refresh and check the saved fact before deciding what to do with the draft. Retrying an already committed correction against the superseded ID returns a conflict.
+
+## Rollout and verification
+
+Before an approved rollout, confirm the existing `memory_control(uuid,text,uuid,text,boolean,boolean)` is restricted to the service role among API roles. Save its definition with `pg_get_functiondef` and record its owner and grants. Verify the unique index covers `(user_id, fingerprint)` and check for schema drift. Apply the database change first and confirm PostgREST sees the new signature before updating the Edge Function. During version skew, older clients may display a generic error on conflicts. A newer handler against an older database cannot perform corrections.
+
+Use a disposable database with the project schema and synthetic accounts. Run `tests/integration/memory_storage.sql` inside a transaction and roll it back. Check both API role restrictions and service-role execution. To check contention, hold an edit or forget open in one session and attempt a correction on the same ID in a second session. Confirm that the second operation waits. After the first commits, expect the conflict and no second replacement. After a rollback, expect the still-active source to accept a distinct correction. Repeat with a competing insert of the same target wording, and verify the original and its source links survive rejection. Check separate-owner controls, post-save retrieval, expired sources, conflicting hidden targets and lost acknowledgments.
+
+## Rollback
+
+Prefer retaining the atomic database function when reverting a client or handler. If a database rollback is necessary, suspend corrections first and confirm no callers require the wrapper. In one separately approved transaction, drop only `public.memory_correct(uuid,uuid,text)` without cascade and restore the saved `memory_control` definition with `CREATE OR REPLACE FUNCTION`. Verify ownership and grants again. Reverting the old function reintroduces unsafe correction behavior, so leave corrections disabled until a safe replacement is available. A schema rollback does not undo previously saved facts. Never replay the entire historical memory migration to restore one function.

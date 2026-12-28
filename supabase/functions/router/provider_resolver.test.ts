@@ -6,11 +6,11 @@ const route = servingRouteFixture('openrouter', 'openai/gpt-6.2-sol');
 
 describe('BYOK-only provider resolution', () => {
   it.each([
-    ['revoked key', async () => null],
-    ['empty decrypted key', async () => '  '],
-    ['decrypt failure', async () => { throw new Error('fake decrypt failure'); }],
+    ['revoked key', () => Promise.resolve(null)],
+    ['empty decrypted key', () => Promise.resolve('  ')],
+    ['decrypt failure', () => Promise.reject(new Error('fake decrypt failure'))],
   ])('never dispatches after %s', async (_label, fetchRouteKey) => {
-    const dispatch = vi.fn(async (key: string) => key);
+    const dispatch = vi.fn((key: string) => Promise.resolve(key));
     const resolver = createProviderResolver({ providers: [providerRow(route)] }, {
       globalEnabled: () => true,
       fetchRouteKey,

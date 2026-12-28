@@ -26,6 +26,8 @@ export interface ImportPreview {
 export interface ImportOptions {
   skipExisting?: boolean;
   assignProjectId?: string | null;
+  accountId?: string;
+  signal?: AbortSignal;
 }
 
 export interface ImportResult {
@@ -37,7 +39,8 @@ export interface ImportResult {
 }
 
 function isUuid(val: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
+  return typeof val === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
 }
 
 function generateUuid(): string {
@@ -67,13 +70,15 @@ export function normalizeImportConversations(
     const first = parsed[0] as Record<string, unknown>;
 
     // 1. Claude export: array of objects with chat_messages
-    if ('chat_messages' in first) {
+    if (first && typeof first === 'object' && 'chat_messages' in first) {
+      if (parsed.some(c => !c || !Array.isArray(c.chat_messages))) return null;
       conversationsList = (parsed as any[]).map((c, i) => ({
         id: typeof c.uuid === 'string' && isUuid(c.uuid) ? c.uuid : generateUuid(),
         title: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : `Claude Conversation ${i + 1}`,
         createdAt: typeof c.created_at === 'string' ? c.created_at : new Date().toISOString(),
         messages: Array.isArray(c.chat_messages)
           ? c.chat_messages
+              .filter((m: any) => m && (m.sender === 'human' || m.sender === 'assistant'))
               .map((m: any) => ({
                 role: m.sender === 'human' ? 'user' : 'assistant',
                 content: typeof m.text === 'string' ? m.text : '',
@@ -85,7 +90,8 @@ export function normalizeImportConversations(
     }
 
     // 2. ChatGPT export: array of objects with mapping or create_time
-    if ('mapping' in first || ('title' in first && 'create_time' in first)) {
+    if (first && typeof first === 'object' && ('mapping' in first || ('title' in first && 'create_time' in first))) {
+      if (parsed.some(c => !c || typeof c.mapping !== 'object' || !c.mapping)) return null;
       conversationsList = (parsed as any[]).map((c, i) => {
         const msgs: ExportableMessage[] = [];
         if (c.mapping && typeof c.mapping === 'object') {
@@ -103,7 +109,8 @@ export function normalizeImportConversations(
         return {
           id: typeof c.id === 'string' && isUuid(c.id) ? c.id : generateUuid(),
           title: typeof c.title === 'string' && c.title.trim() ? c.title.trim() : `ChatGPT Conversation ${i + 1}`,
-          createdAt: typeof c.create_time === 'number' ? new Date(c.create_time * 1000).toISOString() : new Date().toISOString(),
+          createdAt: typeof c.create_time === 'number' && Number.isFinite(new Date(c.create_time * 1000).getTime())
+            ? new Date(c.create_time * 1000).toISOString() : undefined,
           messages: msgs,
         };
       });
@@ -113,7 +120,8 @@ export function normalizeImportConversations(
     conversationsList = parsed as ExportableConversation[];
   } else {
     const obj = parsed as Record<string, unknown>;
-    if (typeof obj.version === 'string') version = obj.version;
+    if (typeof obj.exportVersion === 'string') version = obj.exportVersion;
+    else if (typeof obj.version === 'string') version = obj.version;
     if (Array.isArray(obj.conversations)) {
       conversationsList = obj.conversations as ExportableConversation[];
     } else if (obj.conversation && typeof obj.conversation === 'object') {
@@ -125,7 +133,35 @@ export function normalizeImportConversations(
     }
   }
 
+  // Native downloads nest projects and token counts. Accept older flat
+  // archives too. Never use arbitrary imported fields as a database row.
+  for (const conv of conversationsList) {
+    if (!conv || typeof conv !== 'object') continue;
+    const project = (conv as { project?: { id?: unknown; name?: unknown } }).project;
+    if (typeof project?.id === 'string') conv.projectId = project.id;
+    if (typeof project?.name === 'string') conv.projectName = project.name;
+    if (!Array.isArray(conv.messages)) continue;
+    for (const message of conv.messages) {
+      if (!message || typeof message !== 'object') continue;
+      const tokens = (message as { tokens?: { promptTokens?: number; completionTokens?: number; totalTokens?: number } }).tokens;
+      if (tokens) {
+        message.promptTokens = tokens.promptTokens;
+        message.completionTokens = tokens.completionTokens;
+        message.totalTokens = tokens.totalTokens;
+      }
+    }
+  }
   return { version, conversations: conversationsList };
+}
+
+function textMessages(messages: unknown): ExportableMessage[] {
+  if (!Array.isArray(messages)) return [];
+  return messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') &&
+    typeof m.content === 'string' && m.content.trim().length > 0);
+}
+
+function tokenCount(value?: number) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 /**
@@ -177,10 +213,15 @@ export function previewConversationImport(rawJson: string): ImportPreview {
 
     const title = typeof conv.title === 'string' && conv.title.trim() ? conv.title.trim() : `Imported Conversation ${i + 1}`;
     const rawMessages = Array.isArray(conv.messages) ? conv.messages : [];
-    const validMessages = rawMessages.filter(
-      (m): m is ExportableMessage =>
-        Boolean(m) && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string',
-    );
+    const validMessages = textMessages(rawMessages);
+    if (!validMessages.length) {
+      warnings.push(`Conversation "${title}" contains no supported text messages and will be skipped.`);
+      continue;
+    }
+    if (validMessages.length !== rawMessages.length)
+      warnings.push(`Conversation "${title}" omits ${rawMessages.length - validMessages.length} empty or unsupported messages.`);
+    if (validMessages.some(message => message.attachments?.length))
+      warnings.push(`Conversation "${title}" includes attachment references. Only message text will be restored.`);
 
     if (validMessages.length > 1000) {
       warnings.push(`Conversation "${title}" has ${validMessages.length} messages (exceeds the 1,000-message limit). Only the first 1,000 messages will be imported.`);
@@ -193,21 +234,22 @@ export function previewConversationImport(rawJson: string): ImportPreview {
 
     totalMessages += Math.min(validMessages.length, 1000);
 
-    if (conv.projectName) {
+    if (typeof conv.projectName === 'string' && conv.projectName) {
       projectsMap.set(conv.projectName, { id: conv.projectId || undefined, name: conv.projectName });
     }
 
     validatedConvs.push({
       id: typeof conv.id === 'string' && isUuid(conv.id) ? conv.id : generateUuid(),
       title,
-      messageCount: validMessages.length,
-      createdAt: conv.createdAt,
-      projectName: conv.projectName,
+      messageCount: Math.min(validMessages.length, 1000),
+      createdAt: typeof conv.createdAt === 'string' ? conv.createdAt : undefined,
+      projectName: typeof conv.projectName === 'string' ? conv.projectName : null,
     });
   }
 
   return {
     valid: validatedConvs.length > 0,
+    error: validatedConvs.length ? undefined : 'No conversations contain supported text messages.',
     version,
     totalConversations: validatedConvs.length,
     totalMessages,
@@ -241,7 +283,7 @@ export async function executeConversationImport(
     data: { user },
   } = await client.auth.getUser();
 
-  if (!user) {
+  if (!user || (options.accountId && user.id !== options.accountId)) {
     return {
       success: false,
       importedConversations: 0,
@@ -272,16 +314,30 @@ export async function executeConversationImport(
   let skippedConversations = 0;
   const errors: string[] = [];
 
-  // Fetch existing conversation IDs to prevent collisions
-  const { data: existingRows } = await client
-    .from('conversations')
-    .select('id')
-    .eq('user_id', user.id);
+  // The RPC updates an existing owned chat. Check precisely the IDs in
+  // the archive in bounded queries, including accounts with >1,000 chats.
+  const ids = [...new Set(rawList.filter(conv => conv && isUuid(conv.id)).map(conv => conv.id))];
+  const existingIds = new Set<string>();
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    if (options.signal?.aborted) break;
+    const { data, error } = await client.from('conversations').select('id')
+      .in('id', ids.slice(offset, offset + 50)).eq('user_id', user.id);
+    if (error || !Array.isArray(data)) {
+      return { success:false, importedConversations, importedMessages, skippedConversations,
+        errors:['Could not check existing conversations. No changes made.'] };
+    }
+    for (const row of data) existingIds.add(row.id);
+  }
 
-  const existingIds = new Set((existingRows || []).map((r) => r.id));
-
-  for (const conv of rawList) {
+  for (const [index,conv] of rawList.entries()) {
     try {
+      if (options.signal?.aborted) {
+        errors.push('Import stopped. Conversations already imported are still saved.');
+        break;
+      }
+      if (!conv || typeof conv !== 'object') continue;
+      const boundedMessages = textMessages(conv.messages).slice(0, 1000);
+      if (!boundedMessages.length) continue;
       let targetConvId = conv.id && isUuid(conv.id) ? conv.id : generateUuid();
 
       if (existingIds.has(targetConvId)) {
@@ -294,14 +350,10 @@ export async function executeConversationImport(
         }
       }
 
-      const convTitle = conv.title?.trim() || 'Imported Chat';
+      const convTitle = (typeof conv.title === 'string' && conv.title.trim()) || `Imported Conversation ${index + 1}`;
       const projectId = options.assignProjectId !== undefined ? options.assignProjectId : conv.projectId || null;
 
       const isReKeyed = targetConvId !== conv.id;
-      const rawMessages = Array.isArray(conv.messages) ? conv.messages : [];
-      const filteredMessages = rawMessages.filter((msg) => msg && typeof msg.content === 'string' && msg.content.trim().length > 0);
-      const boundedMessages = filteredMessages.slice(0, 1000);
-
       const messagesPayload = boundedMessages.map((msg) => {
         const isLong = msg.content.length > 100000;
         const boundedContent = isLong
@@ -310,17 +362,25 @@ export async function executeConversationImport(
 
         return {
           id: (!isReKeyed && msg.id && isUuid(msg.id)) ? msg.id : generateUuid(),
-          role: msg.role === 'assistant' ? 'assistant' : 'user',
+          role: msg.role,
           content: boundedContent,
           model: msg.model || null,
-          tokenCount: (msg.promptTokens || 0) + (msg.completionTokens || 0),
+          tokenCount: msg.totalTokens !== undefined ? tokenCount(msg.totalTokens) :
+            tokenCount(msg.promptTokens) + tokenCount(msg.completionTokens),
           createdAt: msg.createdAt || new Date().toISOString(),
-          cost: msg.cost || null,
+          cost: (!msg.costStatus || msg.costStatus === 'settled') && typeof msg.cost === 'number' &&
+            Number.isFinite(msg.cost) && msg.cost >= 0 ? msg.cost : null,
           truncated: isLong || undefined,
         };
       });
 
-      // Call secure server RPC to persist conversation and messages atomically
+      // Auth can change during a bulk operation. Each RPC is atomic for a
+      // single chat. Do not submit another after a close or account switch.
+      const current = await client.auth.getUser();
+      if (current.error || current.data.user?.id !== user.id || options.signal?.aborted) {
+        errors.push('Import stopped. Check your account before continuing.');
+        break;
+      }
       const { data: rpcData, error: rpcErr } = await client.rpc('px16_import_conversation', {
         p_conversation: {
           id: targetConvId,
@@ -340,7 +400,12 @@ export async function executeConversationImport(
       const res = rpcData as { success?: boolean; conversation_id?: string; messages_count?: number } | null;
       if (res?.success) {
         importedConversations++;
-        importedMessages += (res.messages_count || 0);
+        const count = typeof res.messages_count === 'number' && Number.isSafeInteger(res.messages_count) &&
+          res.messages_count >= 0 ? res.messages_count : undefined;
+        importedMessages += count ?? 0;
+        if (count !== messagesPayload.length) {
+          errors.push(`"${convTitle}" confirmed ${count ?? 'an unknown number'} of ${messagesPayload.length} messages. Check for duplicates before retrying.`);
+        }
         existingIds.add(res.conversation_id || targetConvId);
       } else {
         errors.push(`Failed to import conversation "${convTitle}": unexpected server response`);
@@ -351,7 +416,7 @@ export async function executeConversationImport(
   }
 
   return {
-    success: importedConversations > 0 && errors.length === 0,
+    success: importedConversations + skippedConversations > 0 && errors.length === 0,
     importedConversations,
     importedMessages,
     skippedConversations,
