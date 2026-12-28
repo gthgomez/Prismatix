@@ -36,7 +36,7 @@ function sectionIndex(provider: ProviderState): number {
 }
 
 function inventoryNote(provider: ProviderState, count: number, outdated: boolean): string {
-  if (!provider.hasKey) return '';
+  if (!provider.hasKey) return provider.id === 'brave' ? '' : 'No verified model inventory. Connect a key to check available models.';
   if (provider.id === 'brave') return hasRejectedKey(provider) ? 'Replace the key to restore search.' : '';
   if (hasRejectedKey(provider)) return 'Replace the key below to restore access. Chat is blocked on this connection.';
   if (provider.status === 'restricted' || provider.inventoryStatus === 'restricted') {
@@ -316,7 +316,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
           const note = inventoryNote(provider, providerRoutes.length, plugins.outdatedProviders?.has(provider.id) ?? false);
           const invalid = invalidDraft === provider.id;
           const malformedDraft = draft.length > 0 && !wellFormedProviderKey(draft);
-          const refreshedAt = provider.lastSuccessfulRefresh && Date.parse(provider.lastSuccessfulRefresh);
+          const refreshedAt = provider.hasKey && provider.lastSuccessfulRefresh && Date.parse(provider.lastSuccessfulRefresh);
           const noteId = `${titleId}-${provider.id}`;
 
           return (
@@ -379,7 +379,7 @@ export const ProviderSettings: React.FC<ProviderSettingsProps> = ({ plugins, pre
                       </time>
                     )}
                   </div>
-                  {providerRoutes.length > 0 && (
+                  {provider.hasKey && providerRoutes.length > 0 && (
                     <ul className='provider-card-note provider-route-list' aria-label={`${provider.label} account models`} tabIndex={0}>
                       {providerRoutes.map((route) => (
                         <li key={route.id}>{route.name} · {route.upstreamId} · {routeFunding(route)}</li>

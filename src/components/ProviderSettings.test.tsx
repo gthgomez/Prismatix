@@ -100,6 +100,26 @@ describe('ProviderSettings', () => {
     expect(plugins.setKey).not.toHaveBeenCalled();
   });
 
+  it('explains missing model access after disconnect even with stale refresh metadata', () => {
+    const plugins = makePlugins({
+      ...makeProvider(false),
+      id: 'openai',
+      label: 'OpenAI',
+      lastSuccessfulRefresh: '2026-01-01T00:00:00Z',
+    });
+    plugins.providers.push({ ...makeProvider(false), id: 'brave', label: 'Brave' });
+    roots.push(renderInto(document.createElement('div'),
+      <ProviderSettings plugins={plugins} preferences={makePreferences()} onClose={vi.fn()} />,
+    ));
+    const card = document.querySelector('[data-provider="openai"]');
+    expect(card?.textContent).toContain('No verified model inventory');
+    expect(card?.querySelector('time')).toBeNull();
+    expect(card?.querySelector('[role="switch"]')?.hasAttribute('disabled')).toBe(true);
+    const search = document.querySelector('[data-provider="brave"]');
+    expect(search).not.toBeNull();
+    expect(search?.textContent).not.toContain('model inventory');
+  });
+
   it('allows connecting OpenCode Zen as an account provider', () => {
     const container = document.createElement('div');
     roots.push(
